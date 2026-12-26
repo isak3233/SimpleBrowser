@@ -1,0 +1,19 @@
+! Title: SimpleBrowser Swedish Site Polish
+! Description: Small built-in cosmetic rules for Expressen and Aftonbladet to hide residual empty ad containers and lonely "Annons" labels.
+! License: Same as SimpleBrowser
+!
+! Expressen: hide residual empty ad wrappers/slots
+expressen.se##[data-ad-slot]
+expressen.se##[class*="ad-wrapper"]
+expressen.se##[class*="ad-container"]
+
+! Aftonbladet: hide residual empty Advertory panorama/insider/integration wrappers
+aftonbladet.se##[data-ad-slot]
+aftonbladet.se##[class*="ad-wrapper"]
+aftonbladet.se##[class*="ad-container"]
+aftonbladet.se##.advertory-aftonbladet-panorama-wrapper__toppanorama
+aftonbladet.se##.advertory-aftonbladet-panorama-wrapper
+aftonbladet.se##.advertory-aftonbladet-panorama
+aftonbladet.se##.advertory-aftonbladet-integration-wrapper
+aftonbladet.se##.advertory-aftonbladet-insider-wrapper
+aftonbladet.se##.advertory-aftonbladet-insider

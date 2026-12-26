@@ -1,0 +1,420 @@
+import { NativeLinkArea } from "../native_link.slint";
+import { TwitchTheme } from "theme.slint";
+
+export { TwitchTheme }
+
+export enum TwitchStatus {
+    loading,
+    live,
+    offline,
+    error,
+}
+
+export enum ChatTokenKind {
+    text,
+    image,
+    mention,
+}
+
+export struct ChatToken {
+    kind: ChatTokenKind,
+    text: string,
+    image: image,
+    width: length,
+    height: length,
+}
+
+export struct ChatLine {
+    id: string,
+    name: string,
+    name-color: color,
+    badges: [image],
+    tokens: [ChatToken],
+    is-action: bool,
+    is-system: bool,
+    system-text: string,
+    reply-to: string,
+    deleted: bool,
+    login: string,
+    is-highlight: bool,
+    can-reply: bool,
+}
+
+export struct QualityOption {
+    id: string,
+    name: string,
+}
+
+export struct StreamCardInfo {
+    login: string,
+    name: string,
+    title: string,
+    game: string,
+    viewers: string,
+    live: bool,
+    thumbnail: image,
+    has-thumbnail: bool,
+    avatar: image,
+    has-avatar: bool,
+    tags: [string],
+}
+
+export struct SidebarChannel {
+    login: string,
+    name: string,
+    game: string,
+    viewers: string,
+    live: bool,
+    avatar: image,
+    has-avatar: bool,
+}
+
+export struct CategoryInfo {
+    slug: string,
+    name: string,
+    viewers: string,
+    tags: [string],
+    art: image,
+    has-art: bool,
+}
+
+export struct EmoteItem {
+    name: string,
+    image: image,
+    has-image: bool,
+}
+
+export enum TwitchView {
+    home,
+    following,
+    categories,
+    channels,
+    category,
+    search,
+}
+
+export enum TwitchLoginState {
+    logged-out,
+    needs-client-id,
+    requesting,
+    waiting,
+    error,
+    logged-in,
+}
+
+export global TwitchShell {
+    in-out property <bool> sidebar-collapsed: false;
+    in property <[SidebarChannel]> followed: [];
+    in property <[SidebarChannel]> recommended: [];
+    in property <string> user-name: "";
+    in property <image> user-avatar;
+    in property <bool> has-user-avatar: false;
+    in-out property <string> query: "";
+    // True while a text field of a Twitch page has focus: single-key shortcuts must leave it alone.
+    in-out property <bool> text-focused: false;
+
+    callback open-home();
+    callback open-following();
+    callback open-browse();
+    callback open-all-channels();
+    callback open-category(string);
+    callback search(string);
+    callback open-channel(string);
+    callback open-as-web();
+    callback login();
+    callback logout();
+}
+
+export global TwitchLogin {
+    in property <TwitchLoginState> state: TwitchLoginState.logged-out;
+    in property <string> user-code: "";
+    in property <string> message: "";
+    in-out property <string> client-id-text: "";
+
+    callback submit-client-id(string);
+    callback open-verification();
+    callback copy-code();
+    callback cancel();
+    callback open-help();
+}
+
+export global TwitchChannel {
+    // --- Existing Phase 3 properties ---
+    in property <TwitchStatus> status: TwitchStatus.loading;
+    in property <string> message: "";
+    in property <string> name: "";
+    in property <string> title: "";
+    in property <string> game: "";
+    in property <string> viewers: "";
+    in property <string> uptime: "";
+    in property <image> avatar;
+    in property <bool> has-avatar: false;
+    in property <[QualityOption]> qualities;
+    in property <string> quality-id: "";
+    in property <bool> paused: false;
+    in property <bool> awaiting-play: false;
+    in property <float> volume: 0.8; /* 0..1 */
+    in property <bool> muted: false;
+    in property <[ChatLine]> chat;
+    in property <string> chat-status: "";
+    in-out property <bool> chat-visible: true;
+    out property <bool> chat-at-bottom: true;
+
+    // Rect of the video area, relative to the page. The mpv child window covers exactly this.
+    out property <length> video-x: 0px;
+    out property <length> video-y: 0px;
+    out property <length> video-width: 0px;
+    out property <length> video-height: 0px;
+
+    in property <bool> theater: false; /* video + chat, no navigation, sidebar or info row */
+    in property <bool> fullscreen: false; /* the video fills the window */
+    in property <string> url: ""; /* what "Dela" copies */
+    in-out property <bool> quality-menu-open: false;
+    in property <int> chat-revision: 0;
+    in property <int> chat-session: 0;
+
+    // --- Phase 4 properties (safe defaults) ---
+    in property <string> login: "";
+    in property <string> followers: "";
+    in property <string> description: "";
+    in property <[string]> tags: [];
+    in property <bool> partner: false;
+    in property <bool> following: false;
+    in property <bool> following-known: false;
+    // With a web session the button follows and unfollows itself.
+    in property <bool> follow-toggle: false;
+    in property <bool> following-busy: false;
+    in property <string> follow-error: "";
+    // Channel points; "" = nothing to show.
+    in property <string> points: "";
+    in property <image> points-icon;
+    in property <bool> points-has-icon: false;
+    in property <bool> claim-available: false; /* "Hämta bonus" */
+    in property <bool> show-control-bar: false;
+    in property <bool> chat-can-send: false;
+    in property <bool> chat-sending: false;
+    in property <string> chat-error: "";
+    in-out property <string> chat-input: "";
+    in property <string> reply-name: "";
+    in property <string> reply-text: "";
+    in-out property <bool> emote-picker-open: false;
+    in-out property <string> emote-query: "";
+    in property <[EmoteItem]> emotes: [];
+    // The picker's group: 0 = all, 1 = this channel, 2 = global.
+    in-out property <int> emote-group: 0;
+
+    // --- Existing Phase 3 callbacks ---
+    callback select-quality(string);
+    callback toggle-pause();
+    callback set-volume(float);
+    callback toggle-mute();
+    callback toggle-fullscreen();
+    callback open-as-web();
+    callback retry();
+    callback layout-changed();
+
+    // --- Phase 4 callbacks ---
+    callback send-chat(string);
+    callback begin-reply(string);
+    callback cancel-reply();
+    callback emote-picker-toggled(bool);
+    callback emote-search(string);
+    callback emotes-visible(int, int);
+    callback open-game();
+    callback toggle-following();
+    callback claim-points();
+
+    // Internal helpers used by TwitchChannelPage / TwitchChat to keep `out` properties read-only from Rust.
+    public function update-video-rect(x: length, y: length, w: length, h: length) {
+        if (root.video-x != x || root.video-y != y || root.video-width != w || root.video-height != h) {
+            root.video-x = x;
+            root.video-y = y;
+            root.video-width = w;
+            root.video-height = h;
+            root.layout-changed();
+        }
+    }
+
+    public function set-chat-at-bottom(at-bottom: bool) {
+        if (root.chat-at-bottom != at-bottom) {
+            root.chat-at-bottom = at-bottom;
+        }
+    }
+}
+
+export global TwitchHome {
+    in property <bool> loading: false;
+    in property <string> message: "";
+    in property <[StreamCardInfo]> streams;
+    in property <TwitchView> view: TwitchView.home;
+    in property <StreamCardInfo> featured;
+    in property <bool> has-featured: false;
+    in property <[CategoryInfo]> categories: [];
+    in property <CategoryInfo> category;
+    // Live channels shown on the home view before "Visa mer" (rounded up to whole rows).
+    in property <int> home-stream-limit: 10;
+    in property <bool> can-load-more: false;
+    // Changes when the lists show another tab or page: visible cards report themselves again.
+    in property <int> image-session: 0;
+
+    callback refresh();
+    callback load-more();
+    // A card is (about to be) on screen: kind 0 = stream, 1 = category; columns of its grid.
+    callback image-wanted(int, int, int);
+}
+
+// Reusable animated spinner: ONLY instantiate inside `if loading` so idle CPU stays 0 %.
+export component TwitchSpinner inherits Rectangle {
+    in property <color> spinner-color: TwitchTheme.accent;
+    width: 24px;
+    height: 24px;
+    background: transparent;
+
+    property <float> phase: mod(animation-tick() / 1ms, 900) / 900.0;
+
+    for i in 8 : Rectangle {
+        property <angle> theta: i * 45deg;
+        property <float> dist: mod(root.phase * 8.0 - i + 8.0, 8.0);
+        property <float> dot-opacity: max(0.16, 1.0 - dist * 0.115);
+
+        x: root.width / 2 + (root.width * 0.34) * cos(theta) - 2px;
+        y: root.height / 2 + (root.height * 0.34) * sin(theta) - 2px;
+        width: 4px;
+        height: 4px;
+        border-radius: 2px;
+        background: root.spinner-color;
+        opacity: dot-opacity;
+    }
+}
+
+// Twitch-style 30px pill button (primary purple or secondary dark surface).
+export component TwitchActionButton inherits Rectangle {
+    in property <string> destination;
+    in property <bool> force-web;
+    in property <string> label;
+    in property <image> icon;
+    in property <bool> has-icon: false;
+    in property <bool> primary: false;
+    in property <bool> enabled: true;
+    in property <string> accessible-name: label;
+    callback clicked();
+
+    height: TwitchTheme.button-height;
+    border-radius: TwitchTheme.radius-pill;
+    opacity: root.enabled ? 1.0 : 0.5;
+    background: !root.enabled
+        ? (root.primary ? TwitchTheme.accent : TwitchTheme.bg-button-secondary)
+        : (root.primary
+            ? (touch.pressed ? TwitchTheme.accent-pressed : (touch.has-hover ? TwitchTheme.accent-hover : TwitchTheme.accent))
+            : (touch.pressed ? TwitchTheme.bg-button-secondary-active : (touch.has-hover ? TwitchTheme.bg-button-secondary-hover : TwitchTheme.bg-button-secondary)));
+
+    animate background { duration: 90ms; }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 6px;
+        alignment: center;
+
+        if root.has-icon : Image {
+            width: 15px;
+            height: 15px;
+            y: (parent.height - self.height) / 2;
+            source: root.icon;
+            colorize: #ffffff;
+            image-fit: contain;
+        }
+
+        if root.label != "" : Text {
+            text: root.label;
+            color: TwitchTheme.text-primary;
+            font-family: TwitchTheme.font-family;
+            font-size: 13px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := NativeLinkArea {
+        destination: root.destination;
+        force-web: root.force-web;
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        accessible-role: button;
+        accessible-label: root.accessible-name;
+        activate => { root.clicked(); }
+    }
+}
+
+// Compact rounded tag pill (as on Twitch stream cards, category cards, and channel info).
+export component TwitchTagPill inherits Rectangle {
+    in property <string> label;
+
+    height: 20px;
+    border-radius: 10px;
+    background: tag-touch.has-hover ? TwitchTheme.bg-tag-hover : TwitchTheme.bg-tag;
+    horizontal-stretch: 0;
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            color: TwitchTheme.text-secondary;
+            font-family: TwitchTheme.font-family;
+            font-size: 12px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+
+    tag-touch := TouchArea {
+        mouse-cursor: default;
+    }
+}
+
+// Reusable circular avatar with clean coloured fallback when no image is loaded.
+export component TwitchAvatar inherits Rectangle {
+    in property <image> avatar;
+    in property <bool> has-avatar: false;
+    in property <string> fallback-name: "";
+    in property <length> size: 30px;
+    in property <bool> dimmed: false;
+
+    width: root.size;
+    height: root.size;
+    border-radius: root.size / 2;
+    background: TwitchTheme.bg-button-secondary;
+    clip: true;
+
+    if root.has-avatar : Image {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        source: root.avatar;
+        image-fit: cover;
+        opacity: root.dimmed ? 0.5 : 1.0;
+    }
+
+    if !root.has-avatar : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: #3a2d5c;
+        opacity: root.dimmed ? 0.5 : 1.0;
+
+        Image {
+            x: (parent.width - parent.width * 0.56) / 2;
+            y: (parent.height - parent.height * 0.56) / 2;
+            width: parent.width * 0.56;
+            height: parent.height * 0.56;
+            source: @image-url("icons/user.svg");
+            colorize: TwitchTheme.link;
+            image-fit: contain;
+        }
+    }
+}

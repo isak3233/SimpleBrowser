@@ -1,0 +1,1170 @@
+import { NativeLinkArea } from "../native_link.slint";
+import { ListView } from "std-widgets.slint";
+import { TwitchTheme } from "theme.slint";
+import {
+    TwitchHome,
+    TwitchShell,
+    TwitchLogin,
+    TwitchLoginState,
+    TwitchView,
+    StreamCardInfo,
+    CategoryInfo,
+    TwitchSpinner,
+    TwitchActionButton,
+    TwitchTagPill,
+} from "types.slint";
+import { TwitchTopNav, TwitchSidebar } from "shell.slint";
+import { TwitchLoginPanel } from "login_panel.slint";
+import {
+    TwitchStreamCard,
+    TwitchCategoryCard,
+    TwitchFeaturedHero,
+} from "cards.slint";
+
+component BrowseTab inherits Rectangle {
+    in property <string> destination;
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 36px;
+    width: tab-txt.preferred-width + 4px;
+    background: transparent;
+
+    tab-txt := Text {
+        x: 2px;
+        y: 0px;
+        height: 30px;
+        text: root.label;
+        color: (root.active || tab-touch.has-hover) ? TwitchTheme.link : TwitchTheme.text-primary;
+        font-family: TwitchTheme.font-family;
+        font-size: 18px;
+        font-weight: 600;
+        vertical-alignment: center;
+    }
+
+    if root.active : Rectangle {
+        x: 0px;
+        y: parent.height - 2px;
+        width: parent.width;
+        height: 2px;
+        background: TwitchTheme.border-focus;
+    }
+
+    tab-touch := NativeLinkArea {
+        destination: root.destination;
+        mouse-cursor: pointer;
+        accessible-role: button;
+        accessible-label: root.label;
+        activate => { root.clicked(); }
+    }
+}
+
+// Reports a card that got on screen (new, or now showing another item) so that its image loads.
+component ImageWanted inherits Rectangle {
+    in property <int> kind;
+    in property <int> index: -1;
+    in property <int> columns: 1;
+    property <int> key: self.index + TwitchHome.image-session * 4096;
+
+    width: 0px;
+    height: 0px;
+
+    function report() {
+        if (self.index >= 0) {
+            TwitchHome.image-wanted(self.kind, self.index, self.columns);
+        }
+    }
+
+    init => { self.report(); }
+    changed key => { self.report(); }
+}
+
+component LoadMoreRow inherits HorizontalLayout {
+    callback clicked();
+
+    spacing: 12px;
+    alignment: stretch;
+
+    Rectangle {
+        horizontal-stretch: 1;
+        height: 1px;
+        y: 13px;
+        background: TwitchTheme.border-subtle;
+    }
+
+    Rectangle {
+        horizontal-stretch: 0;
+        height: 26px;
+        border-radius: TwitchTheme.radius-sm;
+        background: more-btn-touch.has-hover ? TwitchTheme.bg-hover : transparent;
+
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            spacing: 4px;
+            alignment: center;
+
+            Text {
+                text: "Visa mer";
+                color: TwitchTheme.link;
+                font-family: TwitchTheme.font-family;
+                font-size: 13px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+
+            Image {
+                width: 14px;
+                height: 14px;
+                y: (parent.height - self.height) / 2;
+                source: @image-url("icons/chevron-down.svg");
+                colorize: TwitchTheme.link;
+                image-fit: contain;
+            }
+        }
+
+        more-btn-touch := TouchArea {
+            mouse-cursor: pointer;
+            accessible-role: button;
+            accessible-label: "Visa fler kanaler";
+            clicked => { root.clicked(); }
+        }
+    }
+
+    Rectangle {
+        horizontal-stretch: 1;
+        height: 1px;
+        y: 13px;
+        background: TwitchTheme.border-subtle;
+    }
+}
+
+export component TwitchHomePage inherits Rectangle {
+    background: TwitchTheme.bg-page;
+    clip: true;
+
+    property <bool> is-home: TwitchHome.view == TwitchView.home;
+    property <bool> is-following: TwitchHome.view == TwitchView.following;
+    property <bool> is-categories: TwitchHome.view == TwitchView.categories;
+    property <bool> is-channels: TwitchHome.view == TwitchView.channels;
+    property <bool> is-category: TwitchHome.view == TwitchView.category;
+    property <bool> is-search: TwitchHome.view == TwitchView.search;
+
+    property <int> nav-active: root.is-following
+        ? 1
+        : ((root.is-categories || root.is-channels || root.is-category) ? 2 : 0);
+
+    property <bool> login-open: TwitchLogin.state != TwitchLoginState.logged-out;
+    property <bool> auto-collapse-sidebar: root.width < 1000px;
+
+    property <length> content-w: max(220px, root.width - sidebar.computed-width);
+    property <length> page-pad: root.content-w < 640px ? 16px : 28px;
+    property <length> inner-w: max(200px, root.content-w - root.page-pad * 2 - 10px);
+    property <length> card-gap: 12px;
+
+    // Stream grid columns (1..5 responsive)
+    property <int> stream-cols: clamp(floor((root.inner-w + root.card-gap) / 292px), 1, 5);
+    property <length> stream-card-w: max(
+        180px,
+        floor((root.inner-w - root.card-gap * (root.stream-cols - 1)) / 1px / root.stream-cols) * 1px
+    );
+    property <int> stream-count: TwitchHome.streams.length;
+    // The home view shows whole rows up to its limit; the grid views show everything.
+    property <int> shown-count: root.is-home
+        ? min(root.stream-count, ceil(TwitchHome.home-stream-limit / root.stream-cols) * root.stream-cols)
+        : root.stream-count;
+    property <int> stream-rows: root.shown-count > 0 ? ceil(root.shown-count / root.stream-cols) : 0;
+    property <bool> has-more: TwitchHome.can-load-more || root.shown-count < root.stream-count;
+
+    // Category 3:4 box-art grid columns (2..8 responsive)
+    property <int> cat-cols: clamp(floor((root.inner-w + root.card-gap) / 180px), 2, 8);
+    property <length> cat-card-w: max(
+        118px,
+        floor((root.inner-w - root.card-gap * (root.cat-cols - 1)) / 1px / root.cat-cols) * 1px
+    );
+    property <int> cat-count: TwitchHome.categories.length;
+    property <int> cat-rows: root.cat-count > 0 ? ceil(root.cat-count / root.cat-cols) : 0;
+
+    // Home virtualised row indexing:
+    // [featured?] -> [streams-heading, stream rows..., load-more?] -> [categories-heading, category rows...]
+    property <int> home-feat-rows: (root.is-home && TwitchHome.has-featured) ? 1 : 0;
+    property <int> home-stream-hdr-row: root.home-feat-rows;
+    property <int> home-stream-start: root.stream-count > 0 ? (root.home-stream-hdr-row + 1) : root.home-stream-hdr-row;
+    property <int> home-load-more-row: root.stream-count > 0 ? (root.home-stream-start + root.stream-rows) : -1;
+    property <int> home-cat-hdr-row: root.stream-count > 0 ? (root.home-load-more-row + (root.has-more ? 1 : 0)) : root.home-feat-rows;
+    property <int> home-cat-start: root.cat-count > 0 ? (root.home-cat-hdr-row + 1) : root.home-cat-hdr-row;
+    // One row of categories on the home view.
+    property <int> home-total-rows: root.home-cat-start + min(1, root.cat-rows);
+
+    // Whether the current view has any primary content to display
+    property <bool> has-view-content: root.is-categories
+        ? (root.cat-count > 0)
+        : (root.is-home
+            ? (TwitchHome.has-featured || root.stream-count > 0 || root.cat-count > 0)
+            : (root.stream-count > 0));
+
+    public function focus-search() {
+        top-nav.focus-search();
+    }
+
+    // === LEFT SIDEBAR (240px / 50px collapsed / 0px if empty) ===
+    sidebar := TwitchSidebar {
+        x: 0px;
+        y: TwitchTheme.nav-height;
+        height: max(0px, root.height - TwitchTheme.nav-height);
+        auto-collapse: root.auto-collapse-sidebar;
+    }
+
+    // === MAIN CONTENT AREA ===
+    Rectangle {
+        x: sidebar.computed-width;
+        y: TwitchTheme.nav-height;
+        width: root.content-w;
+        height: max(0px, root.height - TwitchTheme.nav-height);
+        background: TwitchTheme.bg-page;
+        clip: true;
+
+        VerticalLayout {
+            spacing: 0px;
+            padding: 0px;
+
+            // Non-blocking error/status banner when content is already visible
+            if TwitchHome.message != "" && root.has-view-content : Rectangle {
+                height: 38px;
+                vertical-stretch: 0;
+                background: #2b1d20;
+
+                HorizontalLayout {
+                    padding-left: root.page-pad;
+                    padding-right: root.page-pad;
+                    spacing: 10px;
+                    alignment: stretch;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: TwitchHome.message;
+                        color: TwitchTheme.text-primary;
+                        font-family: TwitchTheme.font-family;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    if TwitchHome.loading : TwitchSpinner {
+                        width: 16px;
+                        height: 16px;
+                        y: (parent.height - self.height) / 2;
+                    }
+                }
+            }
+
+            // === VIEW-SPECIFIC HEADER (Browse / Following / Category / Search) ===
+            if root.is-categories || root.is-channels : Rectangle {
+                vertical-stretch: 0;
+                height: browse-hdr.preferred-height;
+                background: TwitchTheme.bg-page;
+
+                browse-hdr := VerticalLayout {
+                    padding-left: root.page-pad;
+                    padding-right: root.page-pad;
+                    padding-top: 22px;
+                    padding-bottom: 12px;
+                    spacing: 14px;
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        alignment: stretch;
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: "Bläddra";
+                            color: TwitchTheme.text-primary;
+                            font-family: TwitchTheme.font-family;
+                            font-size: root.content-w < 640px ? 28px : 36px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+
+                        if TwitchHome.loading && root.has-view-content : TwitchSpinner {
+                            width: 20px;
+                            height: 20px;
+                            y: (parent.height - self.height) / 2;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 20px;
+                        alignment: start;
+
+                        BrowseTab {
+                            label: "Kategorier";
+                            active: root.is-categories;
+                            destination: "https://www.twitch.tv/directory";
+                            clicked => { TwitchShell.open-browse(); }
+                        }
+
+                        BrowseTab {
+                            label: "Livekanaler";
+                            active: root.is-channels;
+                            destination: "https://www.twitch.tv/directory/all";
+                            clicked => { TwitchShell.open-all-channels(); }
+                        }
+                    }
+                }
+            }
+
+            if root.is-following : Rectangle {
+                vertical-stretch: 0;
+                height: fol-hdr.preferred-height;
+                background: TwitchTheme.bg-page;
+
+                fol-hdr := VerticalLayout {
+                    padding-left: root.page-pad;
+                    padding-right: root.page-pad;
+                    padding-top: 22px;
+                    padding-bottom: 12px;
+                    spacing: 10px;
+
+                    Text {
+                        text: "Följer";
+                        color: TwitchTheme.text-primary;
+                        font-family: TwitchTheme.font-family;
+                        font-size: root.content-w < 640px ? 28px : 36px;
+                        font-weight: 700;
+                    }
+
+                    BrowseTab {
+                        label: "Livekanaler";
+                        active: true;
+                    }
+                }
+            }
+
+            if root.is-category : Rectangle {
+                vertical-stretch: 0;
+                height: cat-hero.preferred-height;
+                background: TwitchTheme.bg-page;
+
+                cat-hero := VerticalLayout {
+                    padding-left: root.page-pad;
+                    padding-right: root.page-pad;
+                    padding-top: 20px;
+                    padding-bottom: 12px;
+                    spacing: 16px;
+
+                    HorizontalLayout {
+                        spacing: 18px;
+                        alignment: start;
+
+                        // 3:4 category box art
+                        Rectangle {
+                            width: root.content-w < 600px ? 90px : 132px;
+                            height: root.content-w < 600px ? 120px : 176px;
+                            horizontal-stretch: 0;
+                            background: TwitchTheme.bg-sidebar;
+                            clip: true;
+
+                            if TwitchHome.category.has-art : Image {
+                                width: parent.width;
+                                height: parent.height;
+                                source: TwitchHome.category.art;
+                                image-fit: cover;
+                            }
+
+                            if !TwitchHome.category.has-art : Text {
+                                x: 8px;
+                                width: parent.width - 16px;
+                                text: TwitchHome.category.name;
+                                color: TwitchTheme.text-secondary;
+                                font-family: TwitchTheme.font-family;
+                                font-size: 13px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            spacing: 8px;
+
+                            Text {
+                                text: TwitchHome.category.name != "" ? TwitchHome.category.name : "Kategori";
+                                color: TwitchTheme.text-primary;
+                                font-family: TwitchTheme.font-family;
+                                font-size: root.content-w < 600px ? 24px : 34px;
+                                font-weight: 700;
+                                overflow: elide;
+                            }
+
+                            if TwitchHome.category.viewers != "" : HorizontalLayout {
+                                spacing: 5px;
+                                alignment: start;
+
+                                Text {
+                                    text: TwitchHome.category.viewers;
+                                    color: TwitchTheme.text-primary;
+                                    font-family: TwitchTheme.font-family;
+                                    font-size: 14px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+
+                                Text {
+                                    text: "tittare";
+                                    color: TwitchTheme.text-secondary;
+                                    font-family: TwitchTheme.font-family;
+                                    font-size: 14px;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            if TwitchHome.category.tags.length > 0 : FlexboxLayout {
+                                flex-direction: row;
+                                flex-wrap: wrap;
+                                spacing-horizontal: 6px;
+                                spacing-vertical: 6px;
+
+                                for tag in TwitchHome.category.tags : TwitchTagPill {
+                                    label: tag;
+                                }
+                            }
+                        }
+                    }
+
+                    BrowseTab {
+                        label: "Livekanaler";
+                        active: true;
+                    }
+                }
+            }
+
+            if root.is-search : Rectangle {
+                vertical-stretch: 0;
+                height: search-hdr.preferred-height;
+                background: TwitchTheme.bg-page;
+
+                search-hdr := VerticalLayout {
+                    padding-left: root.page-pad;
+                    padding-right: root.page-pad;
+                    padding-top: 20px;
+                    padding-bottom: 10px;
+                    spacing: 4px;
+
+                    Text {
+                        text: TwitchShell.query != ""
+                            ? ("Sökresultat för \"" + TwitchShell.query + "\"")
+                            : "Sökresultat";
+                        color: TwitchTheme.text-primary;
+                        font-family: TwitchTheme.font-family;
+                        font-size: 24px;
+                        font-weight: 700;
+                        overflow: elide;
+                    }
+
+                    Text {
+                        text: root.stream-count > 0
+                            ? "Kanaler"
+                            : "Inga matchande kanaler";
+                        color: TwitchTheme.text-secondary;
+                        font-family: TwitchTheme.font-family;
+                        font-size: 13.5px;
+                    }
+                }
+            }
+
+            // === SCROLLABLE BODY / STATES ===
+            Rectangle {
+                vertical-stretch: 1;
+                background: TwitchTheme.bg-page;
+                clip: true;
+
+                // Loading state (no content yet)
+                if TwitchHome.loading && !root.has-view-content : VerticalLayout {
+                    alignment: center;
+                    spacing: 14px;
+                    padding: 32px;
+
+                    HorizontalLayout {
+                        alignment: center;
+                        TwitchSpinner {
+                            width: 30px;
+                            height: 30px;
+                            spinner-color: TwitchTheme.accent;
+                        }
+                    }
+
+                    Text {
+                        text: TwitchHome.message != ""
+                            ? TwitchHome.message
+                            : "Hämtar direktsändningar…";
+                        color: TwitchTheme.text-secondary;
+                        font-family: TwitchTheme.font-family;
+                        font-size: 14px;
+                        horizontal-alignment: center;
+                    }
+                }
+
+                // Logged-out Following state
+                if !TwitchHome.loading && root.is-following && TwitchShell.user-name == "" && !root.has-view-content : VerticalLayout {
+                    alignment: center;
+                    padding: 32px;
+
+                    HorizontalLayout {
+                        alignment: center;
+
+                        Rectangle {
+                            width: min(440px, max(240px, root.content-w - 48px));
+                            border-radius: TwitchTheme.radius-md;
+                            background: TwitchTheme.bg-surface;
+                            border-width: 1px;
+                            border-color: TwitchTheme.border-subtle;
+
+                            VerticalLayout {
+                                padding: 28px;
+                                spacing: 14px;
+                                alignment: center;
+
+                                HorizontalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 46px;
+                                        height: 46px;
+                                        border-radius: 23px;
+                                        background: #9147ff24;
+
+                                        Image {
+                                            x: 13px;
+                                            y: 13px;
+                                            width: 20px;
+                                            height: 20px;
+                                            source: @image-url("icons/heart.svg");
+                                            colorize: TwitchTheme.link;
+                                            image-fit: contain;
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    text: "Logga in för att se kanaler du följer";
+                                    color: TwitchTheme.text-primary;
+                                    font-family: TwitchTheme.font-family;
+                                    font-size: 17px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    wrap: word-wrap;
+                                }
+
+                                Text {
+                                    text: "När du är inloggad visas dina följda livekanaler både här och i sidopanelen.";
+                                    color: TwitchTheme.text-secondary;
+                                    font-family: TwitchTheme.font-family;
+                                    font-size: 13px;
+                                    horizontal-alignment: center;
+                                    wrap: word-wrap;
+                                }
+
+                                HorizontalLayout {
+                                    alignment: center;
+                                    spacing: 8px;
+
+                                    TwitchActionButton {
+                                        label: "Logga in";
+                                        primary: true;
+                                        clicked => { TwitchShell.login(); }
+                                    }
+
+                                    TwitchActionButton {
+                                        label: "Bläddra kanaler";
+                                        destination: "https://www.twitch.tv/directory";
+                                        clicked => { TwitchShell.open-browse(); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Generic empty / error state
+                if !TwitchHome.loading && !root.has-view-content && !(root.is-following && TwitchShell.user-name == "") : VerticalLayout {
+                    alignment: center;
+                    padding: 32px;
+
+                    HorizontalLayout {
+                        alignment: center;
+
+                        Rectangle {
+                            width: min(440px, max(240px, root.content-w - 48px));
+                            border-radius: TwitchTheme.radius-md;
+                            background: TwitchTheme.bg-surface;
+                            border-width: 1px;
+                            border-color: TwitchTheme.border-subtle;
+
+                            VerticalLayout {
+                                padding: 26px;
+                                spacing: 14px;
+                                alignment: center;
+
+                                HorizontalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 44px;
+                                        height: 44px;
+                                        border-radius: 22px;
+                                        background: TwitchTheme.bg-hover;
+
+                                        Image {
+                                            x: 12px;
+                                            y: 12px;
+                                            width: 20px;
+                                            height: 20px;
+                                            source: TwitchHome.message != ""
+                                                ? @image-url("../icons/error.svg")
+                                                : @image-url("icons/search.svg");
+                                            colorize: TwitchHome.message != "" ? TwitchTheme.danger : TwitchTheme.text-secondary;
+                                            image-fit: contain;
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    text: TwitchHome.message != ""
+                                        ? "Kunde inte hämta innehåll"
+                                        : "Inga direktsändningar hittades";
+                                    color: TwitchTheme.text-primary;
+                                    font-family: TwitchTheme.font-family;
+                                    font-size: 17px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    wrap: word-wrap;
+                                }
+
+                                Text {
+                                    text: TwitchHome.message != ""
+                                        ? TwitchHome.message
+                                        : "Prova ett annat sökord eller uppdatera sidan.";
+                                    color: TwitchTheme.text-secondary;
+                                    font-family: TwitchTheme.font-family;
+                                    font-size: 13px;
+                                    horizontal-alignment: center;
+                                    wrap: word-wrap;
+                                }
+
+                                FlexboxLayout {
+                                    flex-wrap: wrap;
+                                    alignment: center;
+                                    spacing: 8px;
+
+                                    TwitchActionButton {
+                                        label: "Försök igen";
+                                        primary: true;
+                                        clicked => { TwitchHome.refresh(); }
+                                    }
+
+                                    TwitchActionButton {
+                                        label: "Öppna som webbsida";
+                                        icon: @image-url("icons/external-link.svg");
+                                        has-icon: true;
+                                        force-web: true;
+                                        clicked => { TwitchShell.open-as-web(); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // === HOME VIEW (virtualised ListView: featured hero + Livekanaler + Kategorier) ===
+                if root.is-home && root.has-view-content : home-box := Rectangle {
+                    width: parent.width;
+                    height: parent.height;
+                    background: transparent;
+
+                    property <length> max-scroll: max(0px, home-list.content-height - home-list.visible-height);
+                    property <bool> scrollable: self.max-scroll > 2px;
+
+                    home-list := ListView {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+
+                        for row-i in root.home-total-rows : Rectangle {
+                            property <bool> is-feat: root.home-feat-rows == 1 && row-i == 0;
+                            property <bool> is-str-hdr: root.stream-count > 0 && row-i == root.home-stream-hdr-row;
+                            property <bool> is-str-row: root.stream-count > 0 && row-i >= root.home-stream-start && row-i < root.home-stream-start + root.stream-rows;
+                            property <bool> is-more: root.stream-count > 0 && root.has-more && row-i == root.home-load-more-row;
+                            property <bool> is-cat-hdr: root.cat-count > 0 && row-i == root.home-cat-hdr-row;
+                            property <bool> is-cat-row: root.cat-count > 0 && row-i >= root.home-cat-start && row-i < root.home-cat-start + root.cat-rows;
+
+                            width: home-list.visible-width;
+                            height: self.is-feat
+                                ? feat-wrap.preferred-height
+                                : (self.is-str-hdr
+                                    ? str-hdr-wrap.preferred-height
+                                    : (self.is-str-row
+                                        ? str-row-wrap.preferred-height
+                                        : (self.is-more
+                                            ? more-wrap.preferred-height
+                                            : (self.is-cat-hdr
+                                                ? cat-hdr-wrap.preferred-height
+                                                : cat-row-wrap.preferred-height))));
+                            background: transparent;
+
+                            // Featured Hero row
+                            feat-wrap := VerticalLayout {
+                                visible: parent.is-feat;
+                                padding-left: root.page-pad;
+                                padding-right: root.page-pad + 10px;
+                                padding-top: 20px;
+                                padding-bottom: 18px;
+
+                                if parent.is-feat : TwitchFeaturedHero {
+                                    width: root.inner-w;
+                                    info: TwitchHome.featured;
+                                    clicked => { TwitchShell.open-channel(TwitchHome.featured.login); }
+                                }
+                            }
+
+                            // "Livekanaler" section heading
+                            str-hdr-wrap := HorizontalLayout {
+                                visible: parent.is-str-hdr;
+                                padding-left: root.page-pad;
+                                padding-right: root.page-pad + 10px;
+                                padding-top: root.home-feat-rows > 0 ? 4px : 20px;
+                                padding-bottom: 8px;
+                                alignment: stretch;
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: "Livekanaler";
+                                    color: TwitchTheme.text-primary;
+                                    font-family: TwitchTheme.font-family;
+                                    font-size: 18px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+
+                                if TwitchHome.loading : TwitchSpinner {
+                                    width: 18px;
+                                    height: 18px;
+                                    y: (parent.height - self.height) / 2;
+                                }
+                            }
+
+                            // Stream cards row
+                            str-row-wrap := HorizontalLayout {
+                                visible: parent.is-str-row;
+                                padding-left: root.page-pad;
+                                padding-right: root.page-pad + 10px;
+                                padding-bottom: 14px;
+                                spacing: root.card-gap;
+                                alignment: start;
+
+                                if parent.is-str-row : HorizontalLayout {
+                                    spacing: root.card-gap;
+                                    alignment: start;
+
+                                    for col-i in root.stream-cols : Rectangle {
+                                        property <int> s-idx: (row-i - root.home-stream-start) * root.stream-cols + col-i;
+                                        width: root.stream-card-w;
+                                        height: self.s-idx < root.shown-count ? sc.height : 0px;
+                                        background: transparent;
+
+                                        ImageWanted {
+                                            kind: 0;
+                                            index: parent.s-idx < root.shown-count ? parent.s-idx : -1;
+                                            columns: root.stream-cols;
+                                        }
+
+                                        sc := TwitchStreamCard {
+                                            visible: parent.s-idx < root.shown-count;
+                                            card-width: root.stream-card-w;
+                                            info: parent.s-idx < root.shown-count
+                                                ? TwitchHome.streams[parent.s-idx]
+                                                : { login: "", name: "" };
+                                            clicked => {
+                                                if (parent.s-idx < root.shown-count) {
+                                                    TwitchShell.open-channel(TwitchHome.streams[parent.s-idx].login);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Twitch-style "Visa mer v" centered divider
+                            more-wrap := VerticalLayout {
+                                visible: parent.is-more;
+                                padding-left: root.page-pad;
+                                padding-right: root.page-pad + 10px;
+                                padding-top: 2px;
+                                padding-bottom: 16px;
+
+                                LoadMoreRow {
+                                    clicked => { TwitchHome.load-more(); }
+                                }
+                            }
+
+                            // "Kategorier" section heading
+                            cat-hdr-wrap := HorizontalLayout {
+                                visible: parent.is-cat-hdr;
+                                padding-left: root.page-pad;
+                                padding-right: root.page-pad + 10px;
+                                padding-top: 4px;
+                                padding-bottom: 8px;
+                                alignment: stretch;
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: "Kategorier";
+                                    color: TwitchTheme.text-primary;
+                                    font-family: TwitchTheme.font-family;
+                                    font-size: 18px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            // Category cards row
+                            cat-row-wrap := HorizontalLayout {
+                                visible: parent.is-cat-row;
+                                padding-left: root.page-pad;
+                                padding-right: root.page-pad + 10px;
+                                padding-bottom: 16px;
+                                spacing: root.card-gap;
+                                alignment: start;
+
+                                if parent.is-cat-row : HorizontalLayout {
+                                    spacing: root.card-gap;
+                                    alignment: start;
+
+                                    for col-i in root.cat-cols : Rectangle {
+                                        property <int> c-idx: (row-i - root.home-cat-start) * root.cat-cols + col-i;
+                                        width: root.cat-card-w;
+                                        height: self.c-idx < root.cat-count ? cc.height : 0px;
+                                        background: transparent;
+
+                                        ImageWanted {
+                                            kind: 1;
+                                            index: parent.c-idx < root.cat-count ? parent.c-idx : -1;
+                                            columns: root.cat-cols;
+                                        }
+
+                                        cc := TwitchCategoryCard {
+                                            visible: parent.c-idx < root.cat-count;
+                                            card-width: root.cat-card-w;
+                                            info: parent.c-idx < root.cat-count
+                                                ? TwitchHome.categories[parent.c-idx]
+                                                : { slug: "", name: "", viewers: "", tags: [], has-art: false };
+                                            clicked => {
+                                                if (parent.c-idx < root.cat-count) {
+                                                    TwitchShell.open-category(TwitchHome.categories[parent.c-idx].slug);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Slim dark overlay scrollbar
+                    if home-box.scrollable : Rectangle {
+                        x: parent.width - 8px;
+                        y: 6px;
+                        width: 6px;
+                        height: max(24px, parent.height - 12px);
+                        background: transparent;
+
+                        property <length> thumb-h: clamp(
+                            self.height * (home-list.visible-height / max(1px, home-list.content-height)),
+                            28px,
+                            self.height
+                        );
+                        property <length> track-travel: max(1px, self.height - thumb-h);
+                        property <float> ratio: clamp(-home-list.content-y / max(1px, home-box.max-scroll), 0.0, 1.0);
+
+                        Rectangle {
+                            x: 1px;
+                            y: parent.track-travel * parent.ratio;
+                            width: 4px;
+                            height: parent.thumb-h;
+                            border-radius: 2px;
+                            background: h-sb.pressed
+                                ? TwitchTheme.text-secondary
+                                : (h-sb.has-hover ? #7a7a88cc : #53535faa);
+                        }
+
+                        h-sb := TouchArea {
+                            mouse-cursor: pointer;
+                            property <length> drag-y: 0px;
+                            property <length> drag-cy: 0px;
+                            pointer-event(ev) => {
+                                if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
+                                    self.drag-y = self.mouse-y;
+                                    self.drag-cy = home-list.content-y;
+                                }
+                            }
+                            moved => {
+                                if (self.pressed) {
+                                    home-list.content-y = clamp(
+                                        self.drag-cy - (self.mouse-y - self.drag-y) * (home-box.max-scroll / parent.track-travel),
+                                        -home-box.max-scroll,
+                                        0px
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // === CATEGORIES GRID VIEW (TwitchView.categories) ===
+                if root.is-categories && root.cat-count > 0 : cat-grid-box := Rectangle {
+                    width: parent.width;
+                    height: parent.height;
+                    background: transparent;
+
+                    property <length> max-scroll: max(0px, cat-list.content-height - cat-list.visible-height);
+                    property <bool> scrollable: self.max-scroll > 2px;
+
+                    cat-list := ListView {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+
+                        for row-i in root.cat-rows : Rectangle {
+                            width: cat-list.visible-width;
+                            height: cat-row.preferred-height;
+                            background: transparent;
+
+                            cat-row := HorizontalLayout {
+                                padding-left: root.page-pad;
+                                padding-right: root.page-pad + 10px;
+                                padding-top: row-i == 0 ? 6px : 0px;
+                                padding-bottom: 16px;
+                                spacing: root.card-gap;
+                                alignment: start;
+
+                                for col-i in root.cat-cols : Rectangle {
+                                    property <int> c-idx: row-i * root.cat-cols + col-i;
+                                    width: root.cat-card-w;
+                                    height: self.c-idx < root.cat-count ? cat-card.height : 0px;
+                                    background: transparent;
+
+                                    ImageWanted {
+                                        kind: 1;
+                                        index: parent.c-idx < root.cat-count ? parent.c-idx : -1;
+                                        columns: root.cat-cols;
+                                    }
+
+                                    cat-card := TwitchCategoryCard {
+                                        visible: parent.c-idx < root.cat-count;
+                                        card-width: root.cat-card-w;
+                                        info: parent.c-idx < root.cat-count
+                                            ? TwitchHome.categories[parent.c-idx]
+                                            : { slug: "", name: "", viewers: "", tags: [], has-art: false };
+                                        clicked => {
+                                            if (parent.c-idx < root.cat-count) {
+                                                TwitchShell.open-category(TwitchHome.categories[parent.c-idx].slug);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if cat-grid-box.scrollable : Rectangle {
+                        x: parent.width - 8px;
+                        y: 6px;
+                        width: 6px;
+                        height: max(24px, parent.height - 12px);
+                        background: transparent;
+
+                        property <length> thumb-h: clamp(
+                            self.height * (cat-list.visible-height / max(1px, cat-list.content-height)),
+                            28px,
+                            self.height
+                        );
+                        property <length> track-travel: max(1px, self.height - thumb-h);
+                        property <float> ratio: clamp(-cat-list.content-y / max(1px, cat-grid-box.max-scroll), 0.0, 1.0);
+
+                        Rectangle {
+                            x: 1px;
+                            y: parent.track-travel * parent.ratio;
+                            width: 4px;
+                            height: parent.thumb-h;
+                            border-radius: 2px;
+                            background: c-sb.pressed ? TwitchTheme.text-secondary : #53535faa;
+                        }
+
+                        c-sb := TouchArea {
+                            mouse-cursor: pointer;
+                            property <length> drag-y: 0px;
+                            property <length> drag-cy: 0px;
+                            pointer-event(ev) => {
+                                if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
+                                    self.drag-y = self.mouse-y;
+                                    self.drag-cy = cat-list.content-y;
+                                }
+                            }
+                            moved => {
+                                if (self.pressed) {
+                                    cat-list.content-y = clamp(
+                                        self.drag-cy - (self.mouse-y - self.drag-y) * (cat-grid-box.max-scroll / parent.track-travel),
+                                        -cat-grid-box.max-scroll,
+                                        0px
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // === STREAM GRID VIEWS (Following / Channels / Category / Search) ===
+                if !root.is-home && !root.is-categories && root.stream-count > 0 : stream-grid-box := Rectangle {
+                    width: parent.width;
+                    height: parent.height;
+                    background: transparent;
+
+                    property <length> max-scroll: max(0px, s-list.content-height - s-list.visible-height);
+                    property <bool> scrollable: self.max-scroll > 2px;
+
+                    s-list := ListView {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+
+                        // The last row is "Visa mer" while there is more to fetch.
+                        for row-i in root.stream-rows + (TwitchHome.can-load-more ? 1 : 0) : Rectangle {
+                            property <bool> is-more: row-i >= root.stream-rows;
+                            width: s-list.visible-width;
+                            height: self.is-more ? 46px : s-row.preferred-height;
+                            background: transparent;
+
+                            if self.is-more : VerticalLayout {
+                                padding-left: root.page-pad;
+                                padding-right: root.page-pad + 10px;
+                                padding-bottom: 16px;
+
+                                LoadMoreRow {
+                                    clicked => { TwitchHome.load-more(); }
+                                }
+                            }
+
+                            s-row := HorizontalLayout {
+                                visible: !parent.is-more;
+                                padding-left: root.page-pad;
+                                padding-right: root.page-pad + 10px;
+                                padding-top: row-i == 0 ? 6px : 0px;
+                                padding-bottom: 16px;
+                                spacing: root.card-gap;
+                                alignment: start;
+
+                                for col-i in root.stream-cols : Rectangle {
+                                    property <int> s-idx: row-i * root.stream-cols + col-i;
+                                    width: root.stream-card-w;
+                                    height: self.s-idx < root.stream-count ? s-card.height : 0px;
+                                    background: transparent;
+
+                                    ImageWanted {
+                                        kind: 0;
+                                        index: parent.s-idx < root.stream-count ? parent.s-idx : -1;
+                                        columns: root.stream-cols;
+                                    }
+
+                                    s-card := TwitchStreamCard {
+                                        visible: parent.s-idx < root.stream-count;
+                                        card-width: root.stream-card-w;
+                                        info: parent.s-idx < root.stream-count
+                                            ? TwitchHome.streams[parent.s-idx]
+                                            : { login: "", name: "" };
+                                        clicked => {
+                                            if (parent.s-idx < root.stream-count) {
+                                                TwitchShell.open-channel(TwitchHome.streams[parent.s-idx].login);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if stream-grid-box.scrollable : Rectangle {
+                        x: parent.width - 8px;
+                        y: 6px;
+                        width: 6px;
+                        height: max(24px, parent.height - 12px);
+                        background: transparent;
+
+                        property <length> thumb-h: clamp(
+                            self.height * (s-list.visible-height / max(1px, s-list.content-height)),
+                            28px,
+                            self.height
+                        );
+                        property <length> track-travel: max(1px, self.height - thumb-h);
+                        property <float> ratio: clamp(-s-list.content-y / max(1px, stream-grid-box.max-scroll), 0.0, 1.0);
+
+                        Rectangle {
+                            x: 1px;
+                            y: parent.track-travel * parent.ratio;
+                            width: 4px;
+                            height: parent.thumb-h;
+                            border-radius: 2px;
+                            background: s-sb.pressed ? TwitchTheme.text-secondary : #53535faa;
+                        }
+
+                        s-sb := TouchArea {
+                            mouse-cursor: pointer;
+                            property <length> drag-y: 0px;
+                            property <length> drag-cy: 0px;
+                            pointer-event(ev) => {
+                                if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
+                                    self.drag-y = self.mouse-y;
+                                    self.drag-cy = s-list.content-y;
+                                }
+                            }
+                            moved => {
+                                if (self.pressed) {
+                                    s-list.content-y = clamp(
+                                        self.drag-cy - (self.mouse-y - self.drag-y) * (stream-grid-box.max-scroll / parent.track-travel),
+                                        -stream-grid-box.max-scroll,
+                                        0px
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // === TOP NAVIGATION BAR (50px; painted above content so tooltips stay visible) ===
+    top-nav := TwitchTopNav {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        active-nav: root.nav-active;
+    }
+
+    // === IN-PAGE LOGIN PANEL OVERLAY ===
+    if root.login-open : TwitchLoginPanel {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+    }
+}

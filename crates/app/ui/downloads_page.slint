@@ -1,0 +1,745 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+export enum DownloadRowState {
+    in-progress,
+    paused,
+    completed,
+    canceled,
+    failed,
+}
+
+export struct DownloadRow {
+    id: int,
+    file-name: string,
+    host: string,
+    status-text: string,
+    size-text: string,
+    speed-text: string,
+    eta-text: string,
+    progress: float,
+    indeterminate: bool,
+    state: DownloadRowState,
+    is-dangerous: bool,
+    file-exists: bool,
+    error-text: string,
+}
+
+component DlActionButton inherits Rectangle {
+    in property <string> label;
+    in property <image> icon;
+    in property <bool> has-icon: false;
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 30px;
+    border-radius: 7px;
+    background: !root.enabled
+        ? Theme.bg-badge
+        : (root.danger
+            ? (touch.pressed ? #a82020 : (touch.has-hover ? #d93636 : #c22d2d))
+            : (root.primary
+                ? (touch.pressed ? Theme.accent-pressed : (touch.has-hover ? Theme.accent-hover : Theme.accent))
+                : (touch.pressed
+                    ? Theme.bg-surface-active
+                    : (touch.has-hover ? Theme.bg-surface-hover : Theme.bg-surface))));
+    border-width: (root.primary || root.danger) ? 0px : 1px;
+    border-color: !root.enabled
+        ? Theme.border-subtle
+        : (touch.has-hover ? Theme.border-strong : Theme.border-subtle);
+
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 11px;
+        spacing: 6px;
+        alignment: center;
+
+        if root.has-icon : Image {
+            y: (parent.height - self.height) / 2;
+            width: 13px;
+            height: 13px;
+            source: root.icon;
+            colorize: !root.enabled
+                ? Theme.text-disabled
+                : ((root.primary || root.danger) ? #ffffff : Theme.text-secondary);
+            image-fit: contain;
+        }
+
+        Text {
+            text: root.label;
+            color: !root.enabled
+                ? Theme.text-disabled
+                : ((root.primary || root.danger) ? #ffffff : Theme.text-primary);
+            font-family: Theme.font-family;
+            font-size: 12px;
+            font-weight: (root.primary || root.danger) ? 600 : 500;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        accessible-role: button;
+        accessible-label: root.label;
+        clicked => { root.clicked(); }
+    }
+}
+
+component DlIconButton inherits Rectangle {
+    in property <image> icon;
+    in property <bool> danger: false;
+    in property <string> accessible-name;
+    callback clicked();
+
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    background: touch.pressed
+        ? Theme.bg-surface-active
+        : (touch.has-hover ? Theme.bg-surface-hover : transparent);
+
+    Image {
+        x: 7px;
+        y: 7px;
+        width: 14px;
+        height: 14px;
+        source: root.icon;
+        colorize: root.danger && touch.has-hover
+            ? #ff6b6b
+            : (touch.has-hover ? Theme.text-primary : Theme.text-secondary);
+        image-fit: contain;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        accessible-role: button;
+        accessible-label: root.accessible-name;
+        clicked => { root.clicked(); }
+    }
+}
+
+component DownloadItemCard inherits Rectangle {
+    in property <DownloadRow> item;
+    callback pause();
+    callback resume();
+    callback cancel();
+    callback open();
+    callback show-in-folder();
+    callback remove();
+
+    property <bool> is-running: root.item.state == DownloadRowState.in-progress;
+    property <bool> is-paused: root.item.state == DownloadRowState.paused;
+    property <bool> is-completed: root.item.state == DownloadRowState.completed;
+    property <bool> is-active: root.is-running || root.is-paused;
+    property <bool> is-error: root.item.state == DownloadRowState.failed;
+
+    height: root.is-active ? 94px : 78px;
+    background: transparent;
+
+    Rectangle {
+        x: 0px;
+        y: 3px;
+        width: max(0px, parent.width - 10px);
+        height: parent.height - 6px;
+        border-radius: Theme.radius-md;
+        background: Theme.bg-card;
+        border-width: 1px;
+        border-color: root.is-running
+            ? #5a3830
+            : (root.is-error ? #6b3030 : Theme.border-subtle);
+
+        VerticalLayout {
+            padding-left: 14px;
+            padding-right: 12px;
+            padding-top: 10px;
+            padding-bottom: 10px;
+            spacing: 8px;
+
+            HorizontalLayout {
+                spacing: 12px;
+                alignment: stretch;
+
+                // Leading download status icon
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    width: 34px;
+                    height: 34px;
+                    border-radius: 17px;
+                    horizontal-stretch: 0;
+                    background: Theme.bg-badge;
+                    border-width: 1px;
+                    border-color: root.is-running ? Theme.accent : Theme.border-subtle;
+
+                    Image {
+                        x: 9px;
+                        y: 9px;
+                        width: 16px;
+                        height: 16px;
+                        source: root.is-completed
+                            ? @image-url("icons/check.svg")
+                            : (root.is-error
+                                ? @image-url("icons/error.svg")
+                                : (root.is-paused
+                                    ? @image-url("icons/pause.svg")
+                                    : @image-url("icons/download.svg")));
+                        colorize: root.is-completed
+                            ? Theme.secure-icon
+                            : (root.is-error
+                                ? #ff7b7b
+                                : (root.is-running ? Theme.accent : Theme.text-secondary));
+                        image-fit: contain;
+                    }
+                }
+
+                // File name + metadata line
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 3px;
+                    alignment: center;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+
+                        Text {
+                            text: root.item.file-name;
+                            color: (root.is-completed && !root.item.file-exists)
+                                ? Theme.text-muted
+                                : Theme.text-primary;
+                            font-family: Theme.font-family;
+                            font-size: 13.5px;
+                            font-weight: 500;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+
+                        if root.item.is-dangerous && root.is-completed && root.item.file-exists : Rectangle {
+                            y: (parent.height - self.height) / 2;
+                            height: 18px;
+                            width: warn-lbl.preferred-width + 12px;
+                            border-radius: 9px;
+                            background: #422a1e;
+                            border-width: 1px;
+                            border-color: #7d4c2c;
+                            horizontal-stretch: 0;
+
+                            warn-lbl := Text {
+                                text: "Körbar fil";
+                                color: #ffb380;
+                                font-family: Theme.font-family;
+                                font-size: 10.5px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+
+                        if root.item.host != "" : Text {
+                            text: root.item.host;
+                            color: Theme.text-muted;
+                            font-family: Theme.font-family;
+                            font-size: 11.5px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        if root.item.size-text != "" : Text {
+                            text: "•  " + root.item.size-text;
+                            color: Theme.text-secondary;
+                            font-family: Theme.font-family;
+                            font-size: 11.5px;
+                            vertical-alignment: center;
+                        }
+
+                        if root.is-running && root.item.speed-text != "" : Text {
+                            text: "•  " + root.item.speed-text;
+                            color: Theme.text-secondary;
+                            font-family: Theme.font-family;
+                            font-size: 11.5px;
+                            vertical-alignment: center;
+                        }
+
+                        if root.is-running && root.item.eta-text != "" : Text {
+                            text: "•  " + root.item.eta-text;
+                            color: Theme.text-muted;
+                            font-family: Theme.font-family;
+                            font-size: 11.5px;
+                            vertical-alignment: center;
+                        }
+
+                        if !root.is-running && root.item.status-text != "" : Text {
+                            text: "•  " + root.item.status-text;
+                            color: root.is-error ? #ff8a80 : Theme.text-muted;
+                            font-family: Theme.font-family;
+                            font-size: 11.5px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                // Row actions
+                HorizontalLayout {
+                    horizontal-stretch: 0;
+                    spacing: 6px;
+                    alignment: end;
+
+                    if root.is-running : DlActionButton {
+                        y: (parent.height - self.height) / 2;
+                        label: "Pausa";
+                        icon: @image-url("icons/pause.svg");
+                        has-icon: true;
+                        clicked => { root.pause(); }
+                    }
+
+                    if root.is-paused : DlActionButton {
+                        y: (parent.height - self.height) / 2;
+                        label: "Återuppta";
+                        icon: @image-url("icons/play.svg");
+                        has-icon: true;
+                        primary: true;
+                        clicked => { root.resume(); }
+                    }
+
+                    if root.is-active : DlActionButton {
+                        y: (parent.height - self.height) / 2;
+                        label: "Avbryt";
+                        clicked => { root.cancel(); }
+                    }
+
+                    if root.is-completed && root.item.file-exists : DlActionButton {
+                        y: (parent.height - self.height) / 2;
+                        label: "Öppna";
+                        clicked => { root.open(); }
+                    }
+
+                    if root.is-completed : DlActionButton {
+                        y: (parent.height - self.height) / 2;
+                        label: "Visa i mappen";
+                        clicked => { root.show-in-folder(); }
+                    }
+
+                    if !root.is-active : DlIconButton {
+                        y: (parent.height - self.height) / 2;
+                        icon: @image-url("icons/trash.svg");
+                        danger: true;
+                        accessible-name: "Ta bort från listan";
+                        clicked => { root.remove(); }
+                    }
+                }
+            }
+
+            // Progress bar while in-progress or paused
+            if root.is-active : Rectangle {
+                height: 5px;
+                border-radius: 2.5px;
+                background: Theme.bg-input;
+                clip: true;
+
+                Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: root.item.indeterminate
+                        ? parent.width * 0.35
+                        : parent.width * clamp(root.item.progress, 0.0, 1.0);
+                    height: parent.height;
+                    border-radius: 2.5px;
+                    background: root.is-paused ? Theme.text-muted : Theme.accent;
+                }
+            }
+        }
+    }
+}
+
+export component DownloadsPage inherits Rectangle {
+    in property <[DownloadRow]> rows: [];
+    in-out property <string> search-query: "";
+    in property <int> total-count: 0;
+    in property <int> active-count: 0;
+    in property <string> download-dir-display: "";
+    in property <string> status-message: "";
+    in property <int> focus-search-seq: 0;
+
+    property <int> confirm-open-id: -1;
+    property <string> confirm-open-name: "";
+
+    changed focus-search-seq => {
+        if (root.focus-search-seq > 0) {
+            search-input.focus();
+        }
+    }
+
+    callback search-changed(string);
+    callback pause-download(int);
+    callback resume-download(int);
+    callback cancel-download(int);
+    callback open-download(int);
+    callback show-in-folder(int);
+    callback remove-download(int);
+    callback clear-finished();
+    callback open-download-folder();
+
+    background: Theme.bg-window;
+
+    HorizontalLayout {
+        alignment: center;
+        padding-left: 24px;
+        padding-right: 24px;
+        padding-top: 22px;
+        padding-bottom: 16px;
+
+        VerticalLayout {
+            width: min(860px, max(420px, root.width - 48px));
+            spacing: 14px;
+
+            // Header bar
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: stretch;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: start;
+                    horizontal-stretch: 1;
+
+                    Rectangle {
+                        y: (parent.height - self.height) / 2;
+                        width: 32px;
+                        height: 32px;
+                        border-radius: 8px;
+                        background: Theme.bg-card;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+
+                        Image {
+                            x: 8px;
+                            y: 8px;
+                            width: 16px;
+                            height: 16px;
+                            source: @image-url("icons/download.svg");
+                            colorize: Theme.accent;
+                            image-fit: contain;
+                        }
+                    }
+
+                    Text {
+                        text: "Nedladdningar";
+                        color: Theme.text-primary;
+                        font-family: Theme.font-family;
+                        font-size: 21px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+
+                    if root.total-count > 0 : Rectangle {
+                        y: (parent.height - self.height) / 2;
+                        height: 22px;
+                        width: dl-count-lbl.preferred-width + 16px;
+                        border-radius: 11px;
+                        background: Theme.bg-badge;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+
+                        dl-count-lbl := Text {
+                            text: root.active-count > 0
+                                ? (root.active-count + " pågår")
+                                : (root.total-count + (root.total-count == 1 ? " fil" : " filer"));
+                            color: root.active-count > 0 ? Theme.accent : Theme.text-muted;
+                            font-family: Theme.font-family;
+                            font-size: 11.5px;
+                            font-weight: root.active-count > 0 ? 600 : 400;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                DlActionButton {
+                    y: (parent.height - self.height) / 2;
+                    label: "Öppna mapp";
+                    icon: @image-url("icons/external-link.svg");
+                    has-icon: true;
+                    clicked => { root.open-download-folder(); }
+                }
+
+                DlActionButton {
+                    y: (parent.height - self.height) / 2;
+                    label: "Rensa listan";
+                    icon: @image-url("icons/trash.svg");
+                    has-icon: true;
+                    enabled: root.total-count > root.active-count;
+                    clicked => {
+                        root.confirm-open-id = -1;
+                        root.clear-finished();
+                    }
+                }
+            }
+
+            if root.download-dir-display != "" : Text {
+                text: "Sparar i: " + root.download-dir-display;
+                color: Theme.text-muted;
+                font-family: Theme.font-family;
+                font-size: 11.5px;
+                overflow: elide;
+            }
+
+            // In-page confirmation for opening dangerous file types (.exe, .msi, .bat, .ps1, …)
+            if root.confirm-open-id >= 0 : Rectangle {
+                border-radius: 10px;
+                background: #2f201e;
+                border-width: 1px;
+                border-color: #a83c3c;
+
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 10px;
+
+                    Text {
+                        text: "Bekräfta öppning av fil";
+                        color: Theme.text-primary;
+                        font-family: Theme.font-family;
+                        font-size: 14px;
+                        font-weight: 600;
+                    }
+
+                    Text {
+                        text: "\"" + root.confirm-open-name + "\" har en filtyp som kan köra kod på datorn. Öppna bara filer från källor du litar på.";
+                        color: Theme.text-secondary;
+                        font-family: Theme.font-family;
+                        font-size: 12.5px;
+                        wrap: word-wrap;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+
+                        DlActionButton {
+                            label: "Avbryt";
+                            clicked => {
+                                root.confirm-open-id = -1;
+                                root.confirm-open-name = "";
+                            }
+                        }
+
+                        DlActionButton {
+                            label: "Öppna ändå";
+                            danger: true;
+                            clicked => {
+                                root.open-download(root.confirm-open-id);
+                                root.confirm-open-id = -1;
+                                root.confirm-open-name = "";
+                            }
+                        }
+                    }
+                }
+            }
+
+            if root.status-message != "" : Text {
+                text: root.status-message;
+                color: #ff8a80;
+                font-family: Theme.font-family;
+                font-size: 12.5px;
+                wrap: word-wrap;
+            }
+
+            // Search input
+            Rectangle {
+                height: 38px;
+                border-radius: 9px;
+                background: search-input.has-focus ? Theme.bg-input-focus : Theme.bg-input;
+                border-width: search-input.has-focus ? 2px : 1px;
+                border-color: search-input.has-focus
+                    ? Theme.accent
+                    : (search-hover.has-hover ? Theme.border-strong : Theme.border-subtle);
+
+                search-hover := TouchArea {
+                    enabled: !search-input.has-focus;
+                    mouse-cursor: text;
+                    clicked => { search-input.focus(); }
+                }
+
+                Image {
+                    x: 12px;
+                    y: (parent.height - 15px) / 2;
+                    width: 15px;
+                    height: 15px;
+                    source: @image-url("icons/search.svg");
+                    colorize: search-input.has-focus ? Theme.accent : Theme.text-muted;
+                    image-fit: contain;
+                }
+
+                if root.search-query == "" : Text {
+                    x: 36px;
+                    y: 0px;
+                    width: max(0px, parent.width - 68px);
+                    height: parent.height;
+                    text: "Sök i nedladdningar…";
+                    color: Theme.text-muted;
+                    font-family: Theme.font-family;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                FocusScope {
+                    x: 36px;
+                    y: 0px;
+                    width: max(0px, parent.width - 68px);
+                    height: parent.height;
+
+                    key-pressed(ev) => {
+                        if (ev.text == Key.Escape) {
+                            if (root.search-query != "") {
+                                root.search-query = "";
+                                root.search-changed("");
+                            } else {
+                                search-input.clear-focus();
+                            }
+                            return accept;
+                        }
+                        return reject;
+                    }
+
+                    search-input := TextInput {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        text <=> root.search-query;
+                        color: Theme.text-primary;
+                        selection-background-color: Theme.accent;
+                        selection-foreground-color: #ffffff;
+                        font-family: Theme.font-family;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                        single-line: true;
+                        accessible-role: text-input;
+                        accessible-label: "Sök i nedladdningar";
+
+                        edited => {
+                            root.search-changed(self.text);
+                        }
+                    }
+                }
+
+                if root.search-query != "" : Rectangle {
+                    x: parent.width - 30px;
+                    y: (parent.height - 22px) / 2;
+                    width: 22px;
+                    height: 22px;
+                    border-radius: 5px;
+                    background: clear-q-touch.has-hover ? Theme.bg-surface-hover : transparent;
+
+                    Image {
+                        x: 5px;
+                        y: 5px;
+                        width: 12px;
+                        height: 12px;
+                        source: @image-url("icons/close.svg");
+                        colorize: Theme.text-secondary;
+                        image-fit: contain;
+                    }
+
+                    clear-q-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        accessible-role: button;
+                        accessible-label: "Rensa sökfält";
+                        clicked => {
+                            root.search-query = "";
+                            root.search-changed("");
+                        }
+                    }
+                }
+            }
+
+            // Empty state or virtualised download list
+            if root.rows.length == 0 : Rectangle {
+                vertical-stretch: 1;
+                background: transparent;
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 10px;
+
+                    HorizontalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 44px;
+                            height: 44px;
+                            border-radius: 22px;
+                            background: Theme.bg-card;
+
+                            Image {
+                                x: 12px;
+                                y: 12px;
+                                width: 20px;
+                                height: 20px;
+                                source: @image-url("icons/download.svg");
+                                colorize: Theme.text-muted;
+                                image-fit: contain;
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: root.search-query != ""
+                            ? "Inga träffar för \"" + root.search-query + "\""
+                            : "Inga nedladdningar ännu";
+                        color: Theme.text-primary;
+                        font-family: Theme.font-family;
+                        font-size: 15px;
+                        font-weight: 500;
+                        horizontal-alignment: center;
+                    }
+
+                    Text {
+                        text: root.search-query != ""
+                            ? "Prova ett annat sökord eller rensa filtret."
+                            : "Filer du laddar ner visas här med förlopp och snabbval.";
+                        color: Theme.text-muted;
+                        font-family: Theme.font-family;
+                        font-size: 12.5px;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+
+            if root.rows.length > 0 : ListView {
+                vertical-stretch: 1;
+
+                for item in root.rows : DownloadItemCard {
+                    item: item;
+                    pause => { root.pause-download(item.id); }
+                    resume => { root.resume-download(item.id); }
+                    cancel => { root.cancel-download(item.id); }
+                    open => {
+                        if (item.is-dangerous) {
+                            root.confirm-open-id = item.id;
+                            root.confirm-open-name = item.file-name;
+                        } else {
+                            root.open-download(item.id);
+                        }
+                    }
+                    show-in-folder => { root.show-in-folder(item.id); }
+                    remove => {
+                        if (root.confirm-open-id == item.id) {
+                            root.confirm-open-id = -1;
+                            root.confirm-open-name = "";
+                        }
+                        root.remove-download(item.id);
+                    }
+                }
+            }
+        }
+    }
+}

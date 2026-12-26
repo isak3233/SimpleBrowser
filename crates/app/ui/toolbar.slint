@@ -1,0 +1,519 @@
+import { Theme } from "theme.slint";
+
+component NavIconButton inherits Rectangle {
+    in property <image> icon;
+    in property <bool> enabled: true;
+    in property <string> accessible-name;
+    callback clicked();
+
+    width: 30px;
+    height: 30px;
+    horizontal-stretch: 0;
+    border-radius: Theme.radius-sm;
+    background: !root.enabled
+        ? transparent
+        : (touch.pressed
+            ? Theme.bg-surface-active
+            : (touch.has-hover ? Theme.bg-surface-hover : transparent));
+
+    animate background { duration: 90ms; }
+
+    Image {
+        x: (parent.width - 15px) / 2;
+        y: (parent.height - 15px) / 2;
+        width: 15px;
+        height: 15px;
+        source: root.icon;
+        colorize: root.enabled
+            ? (touch.has-hover ? Theme.text-primary : Theme.text-secondary)
+            : Theme.text-disabled;
+        image-fit: contain;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        accessible-role: button;
+        accessible-label: root.accessible-name;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component Toolbar inherits Rectangle {
+    in-out property <string> address-text;
+    in property <bool> can-go-back: false;
+    in property <bool> can-go-forward: false;
+    in property <bool> loading: false;
+    in property <bool> secure: false;
+    in property <string> ram-text: "";
+    in property <string> ram-details: "";
+    in-out property <bool> ram-expanded: false;
+    in property <bool> adblock-visible: false;
+    in property <bool> adblock-active: true;
+    in property <int> adblock-blocked-count: 0;
+    in property <string> adblock-site: "";
+    in property <bool> preview-address-focused: false;
+    in property <bool> bookmarkable: false;
+    in property <bool> bookmarked: false;
+    in property <bool> menu-open: false;
+    in property <bool> suggestions-open: false;
+    in property <bool> downloads-active: false;
+    in property <float> downloads-progress: 0.0;
+    out property <bool> address-focused: address-input.has-focus;
+    out property <length> address-bar-x: addr-pill.absolute-position.x;
+    out property <length> address-bar-y: addr-pill.absolute-position.y;
+    out property <length> address-bar-width: addr-pill.width;
+    out property <length> address-bar-height: addr-pill.height;
+    out property <length> menu-button-x: menu-btn.absolute-position.x;
+    out property <length> menu-button-y: menu-btn.absolute-position.y;
+    out property <length> menu-button-width: menu-btn.width;
+    out property <length> menu-button-height: menu-btn.height;
+
+    callback navigate(string);
+    callback address-edited(string);
+    callback address-focus-changed(bool);
+    callback address-key-down();
+    callback address-key-up();
+    callback address-shift-delete();
+    callback address-dismiss-suggestions();
+    callback address-cancelled();
+    callback go-back();
+    callback go-forward();
+    callback reload();
+    callback stop-loading();
+    callback toggle-adblock-site();
+    callback toggle-bookmark();
+    callback toggle-menu();
+
+    // Snapshot of the committed URL so Escape cleanly restores it.
+    property <string> saved-url: root.address-text;
+    property <bool> suppress-focus-select: false;
+    property <bool> addr-focused: address-input.has-focus || root.preview-address-focused;
+    property <string> adblock-count-text: root.adblock-blocked-count > 99 ? "99+" : root.adblock-blocked-count;
+
+    // Responsive RAM badge visibility: hide first at narrow widths so NOTHING ever clips (500..2560 px).
+    property <bool> show-ram-badge: root.width >= 590px && (root.ram-text != "" || root.ram-details != "");
+    property <bool> show-ram-details: root.ram-expanded && root.ram-details != "" && root.width >= 760px;
+    property <length> max-ram-badge-width: max(64px, root.width - 460px);
+
+    public function focus-address() {
+        root.saved-url = root.address-text;
+        address-input.focus();
+        address-input.select-all();
+    }
+
+    public function clear-address-focus() {
+        address-input.clear-focus();
+    }
+
+    public function set-address-typed(txt: string) {
+        root.suppress-focus-select = true;
+        address-input.focus();
+        root.suppress-focus-select = false;
+        root.address-text = txt;
+        address-input.clear-selection();
+    }
+
+    // Keep saved-url synced whenever Rust updates address-text while unfocused
+    changed address-text => {
+        if (!address-input.has-focus) {
+            root.saved-url = root.address-text;
+        }
+    }
+
+    height: Theme.toolbar-height;
+    background: Theme.bg-surface;
+
+    HorizontalLayout {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        padding-left: 8px;
+        padding-right: 10px;
+        padding-top: 6px;
+        padding-bottom: 7px;
+        spacing: 6px;
+        alignment: stretch;
+
+        // Navigation buttons (Back, Forward, Reload/Stop)
+        HorizontalLayout {
+            horizontal-stretch: 0;
+            spacing: 2px;
+            alignment: center;
+
+            NavIconButton {
+                icon: @image-url("icons/back.svg");
+                enabled: root.can-go-back;
+                accessible-name: "Bakåt";
+                clicked => { root.go-back(); }
+            }
+
+            NavIconButton {
+                icon: @image-url("icons/forward.svg");
+                enabled: root.can-go-forward;
+                accessible-name: "Framåt";
+                clicked => { root.go-forward(); }
+            }
+
+            NavIconButton {
+                icon: root.loading ? @image-url("icons/stop.svg") : @image-url("icons/reload.svg");
+                enabled: true;
+                accessible-name: root.loading ? "Stoppa inläsning" : "Ladda om";
+                clicked => {
+                    if (root.loading) {
+                        root.stop-loading();
+                    } else {
+                        root.reload();
+                    }
+                }
+            }
+        }
+
+        // Rounded pill address field
+        addr-pill := Rectangle {
+            horizontal-stretch: 1;
+            min-width: 140px;
+            height: 31px;
+            border-radius: Theme.radius-pill;
+            background: root.addr-focused
+                ? Theme.bg-input-focus
+                : (addr-hover.has-hover ? Theme.bg-input-hover : Theme.bg-input);
+            border-width: root.addr-focused ? 2px : 1px;
+            border-color: root.addr-focused
+                ? Theme.accent
+                : (addr-hover.has-hover ? Theme.border-strong : Theme.border-subtle);
+
+            animate border-color { duration: 110ms; }
+            animate background { duration: 110ms; }
+
+            addr-hover := TouchArea {
+                enabled: !address-input.has-focus;
+                mouse-cursor: text;
+                clicked => {
+                    root.focus-address();
+                }
+            }
+
+            // Security / search icon on the left
+            Image {
+                x: 11px;
+                y: (parent.height - 14px) / 2;
+                width: 14px;
+                height: 14px;
+                source: root.secure ? @image-url("icons/lock.svg") : @image-url("icons/search.svg");
+                colorize: root.secure ? Theme.secure-icon : Theme.text-muted;
+                image-fit: contain;
+            }
+
+            // Placeholder when address bar is empty
+            if root.address-text == "" : Text {
+                x: 32px;
+                y: 0px;
+                width: max(0px, parent.width - (root.bookmarkable ? 64px : 46px));
+                height: parent.height;
+                text: "Sök eller ange webbadress";
+                color: Theme.text-muted;
+                font-family: Theme.font-family;
+                font-size: 13px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            // FocusScope catches suggestion navigation keys and Escape bubbled from TextInput
+            FocusScope {
+                x: 32px;
+                y: 0px;
+                width: max(0px, parent.width - (root.bookmarkable ? 64px : 46px));
+                height: parent.height;
+
+                key-pressed(ev) => {
+                    if (ev.text == Key.DownArrow) {
+                        root.address-key-down();
+                        return accept;
+                    }
+                    if (ev.text == Key.UpArrow) {
+                        root.address-key-up();
+                        return accept;
+                    }
+                    if (ev.text == Key.Delete && ev.modifiers.shift && root.suggestions-open) {
+                        root.address-shift-delete();
+                        return accept;
+                    }
+                    if (ev.text == Key.Escape) {
+                        if (root.suggestions-open) {
+                            root.address-dismiss-suggestions();
+                            return accept;
+                        }
+                        root.address-text = root.saved-url;
+                        address-input.clear-focus();
+                        root.address-cancelled();
+                        return accept;
+                    }
+                    return reject;
+                }
+
+                address-input := TextInput {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    text <=> root.address-text;
+                    color: Theme.text-primary;
+                    selection-background-color: Theme.accent;
+                    selection-foreground-color: #ffffff;
+                    font-family: Theme.font-family;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                    single-line: true;
+                    accessible-role: text-input;
+                    accessible-label: "Adressfält";
+
+                    changed has-focus => {
+                        if (self.has-focus) {
+                            root.saved-url = root.address-text;
+                            if (!root.suppress-focus-select) {
+                                self.select-all();
+                            }
+                        }
+                        root.address-focus-changed(self.has-focus);
+                    }
+
+                    edited => {
+                        root.address-edited(self.text);
+                    }
+
+                    accepted => {
+                        root.saved-url = self.text;
+                        root.navigate(root.saved-url);
+                        self.clear-focus();
+                    }
+                }
+            }
+
+            // Star bookmark button inside the right edge of the address field (Ctrl+D)
+            if root.bookmarkable : Rectangle {
+                x: parent.width - 30px;
+                y: (parent.height - 24px) / 2;
+                width: 24px;
+                height: 24px;
+                border-radius: 12px;
+                background: star-touch.pressed
+                    ? Theme.bg-surface-active
+                    : (star-touch.has-hover ? Theme.bg-surface-hover : transparent);
+
+                animate background { duration: 90ms; }
+
+                Image {
+                    x: (parent.width - 14px) / 2;
+                    y: (parent.height - 14px) / 2;
+                    width: 14px;
+                    height: 14px;
+                    source: root.bookmarked
+                        ? @image-url("icons/star-filled.svg")
+                        : @image-url("icons/star.svg");
+                    colorize: root.bookmarked
+                        ? Theme.accent
+                        : (star-touch.has-hover ? Theme.text-primary : Theme.text-muted);
+                    image-fit: contain;
+                }
+
+                star-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    accessible-role: button;
+                    accessible-label: root.bookmarked ? "Ta bort bokmärke" : "Lägg till bokmärke";
+                    clicked => { root.toggle-bookmark(); }
+                }
+            }
+        }
+
+        // Adblock shield button (hidden on new-tab/video/error or when globally off; toggles current site)
+        if root.adblock-visible : Rectangle {
+            horizontal-stretch: 0;
+            height: 28px;
+            min-width: 30px;
+            border-radius: 14px;
+            background: shield-touch.pressed
+                ? Theme.bg-surface-active
+                : (shield-touch.has-hover
+                    ? (root.adblock-active ? Theme.bg-badge-hover : Theme.bg-surface-hover)
+                    : (root.adblock-active ? Theme.bg-badge : transparent));
+            border-width: 1px;
+            border-color: root.adblock-active && root.adblock-blocked-count > 0
+                ? #5a3830
+                : Theme.border-subtle;
+            clip: true;
+
+            animate background { duration: 90ms; }
+            animate border-color { duration: 110ms; }
+
+            HorizontalLayout {
+                padding-left: root.adblock-active && root.adblock-blocked-count > 0 ? 8px : 7px;
+                padding-right: root.adblock-active && root.adblock-blocked-count > 0 ? 9px : 7px;
+                spacing: 5px;
+                alignment: center;
+
+                Image {
+                    width: 15px;
+                    height: 15px;
+                    y: (parent.height - self.height) / 2;
+                    horizontal-stretch: 0;
+                    source: root.adblock-active
+                        ? @image-url("icons/shield.svg")
+                        : @image-url("icons/shield-off.svg");
+                    colorize: root.adblock-active
+                        ? Theme.accent
+                        : (shield-touch.has-hover ? Theme.text-secondary : Theme.text-muted);
+                    image-fit: contain;
+                }
+
+                if root.adblock-active && root.adblock-blocked-count > 0 : Text {
+                    text: root.adblock-count-text;
+                    color: Theme.text-primary;
+                    font-family: Theme.font-family;
+                    font-size: 11.5px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+            }
+
+            shield-touch := TouchArea {
+                mouse-cursor: pointer;
+                accessible-role: button;
+                accessible-label: root.adblock-active
+                    ? (root.adblock-blocked-count > 0
+                        ? "Annonsblockering på för " + root.adblock-site + " (" + root.adblock-count-text + " blockerade). Klicka för att pausa"
+                        : "Annonsblockering på för " + root.adblock-site + ". Klicka för att pausa")
+                    : "Annonsblockering pausad för " + root.adblock-site + ". Klicka för att aktivera";
+                clicked => {
+                    root.toggle-adblock-site();
+                }
+            }
+        }
+
+        // Compact RAM badge (clicks toggle inline ram-details; never clips, hides first on narrow windows)
+        if root.show-ram-badge : Rectangle {
+            horizontal-stretch: 0;
+            height: 28px;
+            max-width: root.max-ram-badge-width;
+            border-radius: 14px;
+            background: ram-touch.pressed
+                ? Theme.bg-surface-active
+                : (ram-touch.has-hover ? Theme.bg-badge-hover : Theme.bg-badge);
+            border-width: 1px;
+            border-color: root.show-ram-details ? Theme.accent : Theme.border-subtle;
+            clip: true;
+
+            animate background { duration: 90ms; }
+            animate border-color { duration: 110ms; }
+
+            HorizontalLayout {
+                padding-left: 9px;
+                padding-right: 10px;
+                spacing: 6px;
+                alignment: center;
+
+                // Small status dot
+                Rectangle {
+                    width: 6px;
+                    height: 6px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 3px;
+                    background: root.show-ram-details ? Theme.accent : Theme.secure-icon;
+                    horizontal-stretch: 0;
+                }
+
+                Text {
+                    text: root.show-ram-details ? root.ram-details : root.ram-text;
+                    color: root.show-ram-details ? Theme.text-primary : Theme.text-secondary;
+                    font-family: Theme.font-family;
+                    font-size: 11.5px;
+                    font-weight: 500;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+
+            ram-touch := TouchArea {
+                mouse-cursor: pointer;
+                accessible-role: button;
+                accessible-label: root.show-ram-details ? "Dölj minnesdetaljer" : "Visa minnesdetaljer";
+                clicked => {
+                    root.ram-expanded = !root.ram-expanded;
+                }
+            }
+        }
+
+        // Main menu button (three lines) at the far right of the toolbar
+        menu-btn := Rectangle {
+            width: 30px;
+            height: 30px;
+            horizontal-stretch: 0;
+            border-radius: Theme.radius-sm;
+            background: (menu-touch.pressed || root.menu-open)
+                ? Theme.bg-surface-active
+                : (menu-touch.has-hover ? Theme.bg-surface-hover : transparent);
+
+            animate background { duration: 90ms; }
+
+            Image {
+                x: (parent.width - 15px) / 2;
+                y: (parent.height - 15px) / 2;
+                width: 15px;
+                height: 15px;
+                source: @image-url("icons/menu.svg");
+                colorize: (menu-touch.has-hover || root.menu-open)
+                    ? Theme.text-primary
+                    : Theme.text-secondary;
+                image-fit: contain;
+            }
+
+            // Small progress indicator on the menu button while downloads are active
+            if root.downloads-active : Rectangle {
+                x: 4px;
+                y: parent.height - 4px;
+                width: parent.width - 8px;
+                height: 2.5px;
+                border-radius: 1.25px;
+                background: Theme.bg-input;
+                clip: true;
+
+                Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: root.downloads-progress < 0.0
+                        ? parent.width * 0.45
+                        : parent.width * clamp(root.downloads-progress, 0.08, 1.0);
+                    height: parent.height;
+                    border-radius: 1.25px;
+                    background: Theme.accent;
+                }
+            }
+
+            if root.downloads-active : Rectangle {
+                x: parent.width - 7px;
+                y: 3px;
+                width: 5px;
+                height: 5px;
+                border-radius: 2.5px;
+                background: Theme.accent;
+            }
+
+            menu-touch := TouchArea {
+                mouse-cursor: pointer;
+                accessible-role: button;
+                accessible-label: "Meny";
+                clicked => { root.toggle-menu(); }
+            }
+        }
+    }
+
+    // Crisp 1px bottom hairline separating toolbar from content area
+    Rectangle {
+        x: 0px;
+        y: parent.height - 1px;
+        width: parent.width;
+        height: 1px;
+        background: Theme.divider-chrome;
+    }
+}

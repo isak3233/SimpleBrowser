@@ -1,0 +1,559 @@
+import { NativeLinkArea } from "native_link.slint";
+import { Theme } from "theme.slint";
+
+export enum PopupMode {
+    suggestions,
+    menu,
+}
+
+export enum SuggestionKind {
+    bookmark,
+    history,
+    search,
+}
+
+export struct SuggestionItem {
+    kind: SuggestionKind,
+    url: string,
+    title-before: string,
+    title-match: string,
+    title-after: string,
+    url-before: string,
+    url-match: string,
+    url-after: string,
+    deletable: bool,
+}
+
+export struct MenuState {
+    update-ready: bool,
+    bookmark-bar-visible: bool,
+    is-web-tab: bool,
+    zoom-percent: int,
+}
+
+component SuggestionRow inherits Rectangle {
+    in property <SuggestionItem> item;
+    in property <bool> selected: false;
+    callback activate();
+    callback delete-clicked();
+
+    height: 44px;
+    border-radius: Theme.radius-sm;
+    background: row-touch.pressed
+        ? Theme.bg-surface-active
+        : ((root.selected || row-touch.has-hover) ? Theme.bg-surface-hover : transparent);
+
+    // Subtle left accent indicator when selected via keyboard
+    if root.selected : Rectangle {
+        x: 2px;
+        y: 9px;
+        width: 3px;
+        height: parent.height - 18px;
+        border-radius: 1.5px;
+        background: Theme.accent;
+    }
+
+    row-touch := NativeLinkArea {
+        destination: root.item.url;
+        mouse-cursor: pointer;
+        accessible-role: button;
+        accessible-label: root.item.title-before + root.item.title-match + root.item.title-after;
+        activate => { root.activate(); }
+    }
+
+    // Left kind icon
+    Rectangle {
+        x: 10px;
+        y: (parent.height - 26px) / 2;
+        width: 26px;
+        height: 26px;
+        border-radius: 13px;
+        background: root.selected ? Theme.bg-input : Theme.bg-badge;
+
+        Image {
+            x: 6px;
+            y: 6px;
+            width: 14px;
+            height: 14px;
+            source: root.item.kind == SuggestionKind.bookmark
+                ? @image-url("icons/star-filled.svg")
+                : (root.item.kind == SuggestionKind.history
+                    ? @image-url("icons/clock.svg")
+                    : @image-url("icons/search.svg"));
+            colorize: root.item.kind == SuggestionKind.bookmark
+                ? Theme.accent
+                : (root.item.kind == SuggestionKind.history
+                    ? Theme.text-secondary
+                    : Theme.text-muted);
+            image-fit: contain;
+        }
+    }
+
+    // Two-line text block (Title + Muted URL with bold matched spans)
+    Rectangle {
+        x: 44px;
+        y: 4px;
+        width: max(0px, parent.width - (root.item.deletable ? 76px : 54px));
+        height: parent.height - 8px;
+        clip: true;
+
+        // Line 1: Title
+        HorizontalLayout {
+            x: 0px;
+            y: 1px;
+            width: parent.width;
+            height: 18px;
+            spacing: 0px;
+            alignment: start;
+
+            if root.item.title-before != "" : Text {
+                text: root.item.title-before;
+                color: Theme.text-primary;
+                font-family: Theme.font-family;
+                font-size: 13px;
+                font-weight: 400;
+                vertical-alignment: center;
+                overflow: root.item.title-match == "" && root.item.title-after == "" ? elide : clip;
+            }
+            if root.item.title-match != "" : Text {
+                text: root.item.title-match;
+                color: #ffffff;
+                font-family: Theme.font-family;
+                font-size: 13px;
+                font-weight: 700;
+                vertical-alignment: center;
+                overflow: root.item.title-after == "" ? elide : clip;
+            }
+            if root.item.title-after != "" : Text {
+                text: root.item.title-after;
+                color: Theme.text-primary;
+                font-family: Theme.font-family;
+                font-size: 13px;
+                font-weight: 400;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+        }
+
+        // Line 2: URL / search hint in muted color
+        HorizontalLayout {
+            x: 0px;
+            y: 19px;
+            width: parent.width;
+            height: 16px;
+            spacing: 0px;
+            alignment: start;
+
+            if root.item.url-before != "" : Text {
+                text: root.item.url-before;
+                color: root.item.kind == SuggestionKind.search ? Theme.text-muted : Theme.text-secondary;
+                font-family: Theme.font-family;
+                font-size: 11.5px;
+                font-weight: 400;
+                vertical-alignment: center;
+                overflow: root.item.url-match == "" && root.item.url-after == "" ? elide : clip;
+            }
+            if root.item.url-match != "" : Text {
+                text: root.item.url-match;
+                color: Theme.text-primary;
+                font-family: Theme.font-family;
+                font-size: 11.5px;
+                font-weight: 700;
+                vertical-alignment: center;
+                overflow: root.item.url-after == "" ? elide : clip;
+            }
+            if root.item.url-after != "" : Text {
+                text: root.item.url-after;
+                color: root.item.kind == SuggestionKind.search ? Theme.text-muted : Theme.text-secondary;
+                font-family: Theme.font-family;
+                font-size: 11.5px;
+                font-weight: 400;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+        }
+    }
+
+    // Delete button for history entries (visible on hover or keyboard selection)
+    if root.item.deletable : Rectangle {
+        x: parent.width - 28px;
+        y: (parent.height - 22px) / 2;
+        width: 22px;
+        height: 22px;
+        border-radius: 5px;
+        visible: root.selected || row-touch.has-hover || del-touch.has-hover;
+        background: del-touch.pressed
+            ? Theme.bg-surface-active
+            : (del-touch.has-hover ? Theme.bg-input : transparent);
+
+        Image {
+            x: 5px;
+            y: 5px;
+            width: 12px;
+            height: 12px;
+            source: @image-url("icons/close.svg");
+            colorize: del-touch.has-hover ? Theme.text-primary : Theme.text-muted;
+            image-fit: contain;
+        }
+
+        del-touch := TouchArea {
+            mouse-cursor: pointer;
+            accessible-role: button;
+            accessible-label: "Ta bort från historik";
+            clicked => { root.delete-clicked(); }
+        }
+    }
+}
+
+component MenuItemRow inherits Rectangle {
+    in property <string> destination;
+    in property <string> label;
+    in property <string> shortcut: "";
+    in property <image> icon;
+    in property <bool> has-icon: true;
+    in property <bool> icon-accent: false;
+    in property <bool> enabled: true;
+    in property <bool> destructive: false;
+    callback clicked();
+
+    height: 32px;
+    border-radius: Theme.radius-sm;
+    background: !root.enabled
+        ? transparent
+        : (touch.pressed
+            ? Theme.bg-surface-active
+            : (touch.has-hover ? Theme.bg-surface-hover : transparent));
+
+    touch := NativeLinkArea {
+        destination: root.destination;
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        accessible-role: button;
+        accessible-label: root.label;
+        activate => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 10px;
+        alignment: stretch;
+
+        Rectangle {
+            width: 16px;
+            height: 16px;
+            y: (parent.height - self.height) / 2;
+            horizontal-stretch: 0;
+
+            if root.has-icon : Image {
+                x: 0px;
+                y: 0px;
+                width: 16px;
+                height: 16px;
+                source: root.icon;
+                colorize: !root.enabled
+                    ? Theme.text-disabled
+                    : (root.icon-accent
+                        ? Theme.accent
+                        : (root.destructive && touch.has-hover
+                            ? #ff6b6b
+                            : (touch.has-hover ? Theme.text-primary : Theme.text-secondary)));
+                image-fit: contain;
+            }
+        }
+
+        Text {
+            text: root.label;
+            color: !root.enabled
+                ? Theme.text-disabled
+                : (root.destructive && touch.has-hover ? #ff8585 : Theme.text-primary);
+            font-family: Theme.font-family;
+            font-size: 13px;
+            font-weight: 400;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+
+        if root.shortcut != "" : Text {
+            text: root.shortcut;
+            color: root.enabled ? Theme.text-muted : Theme.text-disabled;
+            font-family: Theme.font-family;
+            font-size: 11.5px;
+            font-weight: 400;
+            vertical-alignment: center;
+            horizontal-stretch: 0;
+        }
+    }
+}
+
+component MenuDivider inherits Rectangle {
+    height: 9px;
+    background: transparent;
+
+    Rectangle {
+        x: 6px;
+        y: 4px;
+        width: parent.width - 12px;
+        height: 1px;
+        background: Theme.border-subtle;
+    }
+}
+
+component ZoomButton inherits Rectangle {
+    in property <image> icon;
+    in property <bool> enabled: true;
+    in property <string> accessible-name;
+    callback clicked();
+
+    width: 26px;
+    height: 24px;
+    border-radius: 5px;
+    background: !root.enabled
+        ? transparent
+        : (touch.pressed
+            ? Theme.bg-surface-active
+            : (touch.has-hover ? Theme.bg-surface-hover : Theme.bg-input));
+    border-width: 1px;
+    border-color: root.enabled ? Theme.border-subtle : transparent;
+
+    Image {
+        x: (parent.width - 12px) / 2;
+        y: (parent.height - 12px) / 2;
+        width: 12px;
+        height: 12px;
+        source: root.icon;
+        colorize: root.enabled ? Theme.text-primary : Theme.text-disabled;
+        image-fit: contain;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        accessible-role: button;
+        accessible-label: root.accessible-name;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component PopupWindow inherits Window {
+    title: "SimpleBrowserPopup";
+    no-frame: true;
+    background: Theme.bg-surface;
+    default-font-family: Theme.font-family;
+
+    in property <PopupMode> mode: PopupMode.suggestions;
+    in property <[SuggestionItem]> suggestions: [];
+    in property <int> selected-index: -1;
+    in property <MenuState> menu-state: {
+        update-ready: false,
+        bookmark-bar-visible: false,
+        is-web-tab: true,
+        zoom-percent: 100,
+    };
+
+    callback suggestion-clicked(int /* index */);
+    callback suggestion-delete(int /* index */);
+
+    callback menu-new-tab();
+    callback menu-history();
+    callback menu-bookmarks();
+    callback menu-toggle-bookmark-bar();
+    callback menu-find-in-page();
+    callback menu-zoom-out();
+    callback menu-zoom-reset();
+    callback menu-zoom-in();
+    callback menu-print();
+    callback menu-downloads();
+    callback menu-settings();
+    callback menu-exit();
+    callback menu-restart();
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: Theme.bg-surface;
+
+        if root.mode == PopupMode.suggestions : VerticalLayout {
+            padding: 6px;
+            spacing: 2px;
+            alignment: start;
+
+            for item[idx] in root.suggestions : SuggestionRow {
+                item: item;
+                selected: idx == root.selected-index;
+                activate => { root.suggestion-clicked(idx); }
+                delete-clicked => { root.suggestion-delete(idx); }
+            }
+        }
+
+        if root.mode == PopupMode.menu : VerticalLayout {
+            padding: 6px;
+            spacing: 0px;
+            alignment: start;
+
+            MenuItemRow {
+                label: "Ny flik";
+                shortcut: "Ctrl+T";
+                icon: @image-url("icons/plus.svg");
+                clicked => { root.menu-new-tab(); }
+            }
+
+            MenuDivider {}
+
+            MenuItemRow {
+                label: "Historik";
+                shortcut: "Ctrl+H";
+                icon: @image-url("icons/clock.svg");
+                destination: "simple://historik";
+                clicked => { root.menu-history(); }
+            }
+
+            MenuItemRow {
+                label: "Bokmärken";
+                shortcut: "Ctrl+Shift+O";
+                icon: @image-url("icons/star.svg");
+                destination: "simple://bokmarken";
+                clicked => { root.menu-bookmarks(); }
+            }
+
+            MenuItemRow {
+                label: "Visa bokmärkesfältet";
+                shortcut: "Ctrl+Shift+B";
+                icon: @image-url("icons/check.svg");
+                has-icon: root.menu-state.bookmark-bar-visible;
+                icon-accent: true;
+                clicked => { root.menu-toggle-bookmark-bar(); }
+            }
+
+            MenuDivider {}
+
+            MenuItemRow {
+                label: "Hitta på sidan";
+                shortcut: "Ctrl+F";
+                icon: @image-url("icons/search.svg");
+                enabled: root.menu-state.is-web-tab;
+                clicked => { root.menu-find-in-page(); }
+            }
+
+            // Zoom control row (- 100 % +)
+            Rectangle {
+                height: 34px;
+                background: transparent;
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 8px;
+                    alignment: stretch;
+
+                    Text {
+                        text: "Zoom";
+                        color: root.menu-state.is-web-tab ? Theme.text-primary : Theme.text-disabled;
+                        font-family: Theme.font-family;
+                        font-size: 13px;
+                        font-weight: 400;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 4px;
+                        alignment: center;
+                        horizontal-stretch: 0;
+
+                        ZoomButton {
+                            y: (parent.height - self.height) / 2;
+                            icon: @image-url("icons/minus.svg");
+                            enabled: root.menu-state.is-web-tab && root.menu-state.zoom-percent > 25;
+                            accessible-name: "Zooma ut";
+                            clicked => { root.menu-zoom-out(); }
+                        }
+
+                        Rectangle {
+                            y: (parent.height - self.height) / 2;
+                            width: 48px;
+                            height: 24px;
+                            border-radius: 5px;
+                            background: !root.menu-state.is-web-tab
+                                ? transparent
+                                : (zoom-reset-touch.pressed
+                                    ? Theme.bg-surface-active
+                                    : (zoom-reset-touch.has-hover ? Theme.bg-surface-hover : transparent));
+
+                            Text {
+                                text: root.menu-state.zoom-percent + " %";
+                                color: root.menu-state.is-web-tab ? Theme.text-primary : Theme.text-disabled;
+                                font-family: Theme.font-family;
+                                font-size: 12px;
+                                font-weight: 500;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            zoom-reset-touch := TouchArea {
+                                enabled: root.menu-state.is-web-tab;
+                                mouse-cursor: root.menu-state.is-web-tab ? pointer : default;
+                                accessible-role: button;
+                                accessible-label: "Återställ zoom till 100 procent";
+                                clicked => { root.menu-zoom-reset(); }
+                            }
+                        }
+
+                        ZoomButton {
+                            y: (parent.height - self.height) / 2;
+                            icon: @image-url("icons/plus.svg");
+                            enabled: root.menu-state.is-web-tab && root.menu-state.zoom-percent < 500;
+                            accessible-name: "Zooma in";
+                            clicked => { root.menu-zoom-in(); }
+                        }
+                    }
+                }
+            }
+
+            MenuItemRow {
+                label: "Skriv ut";
+                shortcut: "Ctrl+P";
+                icon: @image-url("icons/print.svg");
+                enabled: root.menu-state.is-web-tab;
+                clicked => { root.menu-print(); }
+            }
+
+            MenuItemRow {
+                label: "Nedladdningar";
+                shortcut: "Ctrl+J";
+                icon: @image-url("icons/download.svg");
+                destination: "simple://nedladdningar";
+                clicked => { root.menu-downloads(); }
+            }
+
+            MenuItemRow {
+                label: "Inställningar";
+                shortcut: "Ctrl+,";
+                icon: @image-url("icons/settings.svg");
+                destination: "simple://installningar";
+                clicked => { root.menu-settings(); }
+            }
+
+            MenuDivider {}
+
+            if root.menu-state.update-ready : MenuItemRow {
+                label: "Starta om och uppdatera";
+                icon: @image-url("icons/download.svg");
+                clicked => { root.menu-restart(); }
+            }
+
+            MenuItemRow {
+                label: "Avsluta";
+                shortcut: "Alt+F4";
+                icon: @image-url("icons/exit.svg");
+                destructive: true;
+                clicked => { root.menu-exit(); }
+            }
+        }
+    }
+}

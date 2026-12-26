@@ -1,0 +1,111 @@
+import { Theme } from "theme.slint";
+
+export component ErrorPage inherits Rectangle {
+    in property <string> error-text: "";
+    callback reload();
+
+    background: Theme.bg-window;
+
+    VerticalLayout {
+        padding: 32px;
+        alignment: center;
+
+        HorizontalLayout {
+            alignment: center;
+
+            Rectangle {
+                width: min(460px, max(260px, root.width - 48px));
+                border-radius: 12px;
+                background: Theme.bg-card;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+
+                VerticalLayout {
+                    padding: 28px;
+                    spacing: 16px;
+                    alignment: center;
+
+                    HorizontalLayout {
+                        alignment: center;
+
+                        Rectangle {
+                            width: 48px;
+                            height: 48px;
+                            border-radius: 24px;
+                            background: Theme.bg-surface-hover;
+
+                            Image {
+                                x: 12px;
+                                y: 12px;
+                                width: 24px;
+                                height: 24px;
+                                source: @image-url("icons/error.svg");
+                                colorize: Theme.accent;
+                                image-fit: contain;
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: "Sidan kunde inte laddas";
+                        color: Theme.text-primary;
+                        font-family: Theme.font-family;
+                        font-size: 19px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+
+                    Text {
+                        text: root.error-text != ""
+                            ? root.error-text
+                            : "Ett fel inträffade när sidan skulle hämtas. Kontrollera adressen eller din nätverksanslutning.";
+                        color: Theme.text-secondary;
+                        font-family: Theme.font-family;
+                        font-size: 13px;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+
+                    HorizontalLayout {
+                        alignment: center;
+                        padding-top: 6px;
+
+                        Rectangle {
+                            height: 36px;
+                            border-radius: 8px;
+                            background: retry-touch.pressed
+                                ? Theme.accent-pressed
+                                : (retry-touch.has-hover ? Theme.accent-hover : Theme.accent);
+
+                            animate background { duration: 100ms; }
+
+                            HorizontalLayout {
+                                padding-left: 20px;
+                                padding-right: 20px;
+                                alignment: center;
+
+                                Text {
+                                    text: "Försök igen";
+                                    color: #ffffff;
+                                    font-family: Theme.font-family;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            retry-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                accessible-role: button;
+                                accessible-label: "Försök igen";
+                                clicked => { root.reload(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

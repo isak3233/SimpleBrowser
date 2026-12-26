@@ -1,0 +1,535 @@
+export { NativeLinks } from "native_link.slint";
+import { Theme, TabInfo, PageKind } from "theme.slint";
+import { TabStrip } from "tab_strip.slint";
+import { Toolbar } from "toolbar.slint";
+import { NewTabPage } from "new_tab_page.slint";
+import { ErrorPage } from "error_page.slint";
+import {
+    TwitchTheme,
+    TwitchStatus,
+    ChatTokenKind,
+    ChatToken,
+    ChatLine,
+    QualityOption,
+    StreamCardInfo,
+    SidebarChannel,
+    CategoryInfo,
+    EmoteItem,
+    TwitchView,
+    TwitchLoginState,
+    TwitchShell,
+    TwitchLogin,
+    TwitchChannel,
+    TwitchHome,
+} from "twitch/types.slint";
+import { TwitchChannelPage } from "twitch/channel_page.slint";
+import { TwitchHomePage } from "twitch/home_page.slint";
+import {
+    PopupWindow,
+    PopupMode,
+    SuggestionKind,
+    SuggestionItem,
+    MenuState,
+} from "popup.slint";
+import {
+    HistoryPage,
+    HistoryRow,
+    HistoryClearRange,
+} from "history_page.slint";
+import {
+    BookmarksPage,
+    BookmarkItem,
+} from "bookmarks_page.slint";
+import {
+    BookmarkBar,
+    Fas5PagesPreviewWindow,
+} from "bookmark_bar.slint";
+import {
+    SettingsPage,
+    SettingsData,
+} from "settings_page.slint";
+import { UpdateNotice, UpdateView } from "update.slint";
+import {
+    DownloadsPage,
+    DownloadRow,
+    DownloadRowState,
+} from "downloads_page.slint";
+
+export {
+    TabInfo,
+    PageKind,
+    TwitchTheme,
+    TwitchStatus,
+    ChatTokenKind,
+    ChatToken,
+    ChatLine,
+    QualityOption,
+    StreamCardInfo,
+    SidebarChannel,
+    CategoryInfo,
+    EmoteItem,
+    TwitchView,
+    TwitchLoginState,
+    TwitchShell,
+    TwitchLogin,
+    TwitchChannel,
+    TwitchHome,
+    PopupWindow,
+    PopupMode,
+    SuggestionKind,
+    SuggestionItem,
+    MenuState,
+    HistoryRow,
+    HistoryClearRange,
+    BookmarkItem,
+    Fas5PagesPreviewWindow,
+    SettingsData,
+    UpdateView,
+    DownloadRow,
+    DownloadRowState,
+}
+
+export component MainWindow inherits Window {
+    title: "SimpleBrowser";
+    background: Theme.bg-window;
+    default-font-family: Theme.font-family;
+    min-width: 500px;
+    min-height: 360px;
+
+    // --- Phase 1 contract properties (exact names & types) ---
+    in property <[TabInfo]> tabs;
+    in property <int> active-tab-id: -1;
+    in-out property <string> address-text: "";
+    in property <PageKind> page-kind: PageKind.new-tab;
+    in property <bool> can-go-back: false;
+    in property <bool> can-go-forward: false;
+    in property <bool> loading: false;
+    in property <bool> secure: false;
+    in property <string> error-text: "";
+    in property <string> ram-text: "";
+    in property <string> ram-details: "";
+    in property <bool> window-maximized: false;
+    in property <bool> fullscreen: false;
+    in property <bool> bookmark-bar-visible: false;
+    in property <bool> close-confirm-visible: false;
+    in property <int> close-confirm-count: 0;
+    out property <length> chrome-height: root.fullscreen
+        ? (root.close-confirm-visible ? 40px : 0px)
+        : (Theme.tab-strip-height
+            + Theme.toolbar-height
+            + (root.bookmark-bar-visible ? Theme.bookmark-bar-height : 0px)
+            + (UpdateView.notice != "" ? 32px : 0px)
+            + (root.close-confirm-visible ? 40px : 0px));
+    out property <bool> address-focused: bar.address-focused;
+    out property <length> address-bar-x: bar.address-bar-x;
+    out property <length> address-bar-y: bar.address-bar-y;
+    out property <length> address-bar-width: bar.address-bar-width;
+    out property <length> address-bar-height: bar.address-bar-height;
+    out property <length> menu-button-x: bar.menu-button-x;
+    out property <length> menu-button-y: bar.menu-button-y;
+    out property <length> menu-button-width: bar.menu-button-width;
+    out property <length> menu-button-height: bar.menu-button-height;
+
+    // --- Extra out properties for Win32 chrome.rs hit-testing (logical px) ---
+    out property <length> tab-strip-height: root.fullscreen ? 0px : Theme.tab-strip-height;
+    out property <length> tabs-area-left: strip.tabs-area-left;
+    out property <length> tabs-area-right: strip.tabs-area-right;
+    out property <length> window-buttons-left: strip.window-buttons-left;
+    out property <length> window-buttons-right: strip.window-buttons-right;
+    out property <length> max-button-left: strip.max-button-left;
+    out property <length> max-button-right: strip.max-button-right;
+
+    // --- Optional state inputs (default false/-1; safe for callers to omit) ---
+    in property <bool> max-button-hovered: false;
+    in property <bool> max-button-pressed: false;
+    in-out property <bool> ram-expanded: false;
+    in property <bool> adblock-visible: false;
+    in property <bool> adblock-active: true;
+    in property <int> adblock-blocked-count: 0;
+    in property <string> adblock-site: "";
+    in property <int> preview-hover-tab-id: -1;
+    in property <bool> preview-address-focused: false;
+    in property <bool> bookmarkable: false;
+    in property <bool> bookmarked: false;
+    in property <bool> menu-open: false;
+    in property <bool> suggestions-open: false;
+    in property <[BookmarkItem]> bookmark-bar-items: [];
+    in property <[HistoryRow]> history-rows: [];
+    in-out property <string> history-search-query: "";
+    in property <int> history-total-count: 0;
+    in property <string> storage-error: "";
+    in property <[BookmarkItem]> bookmarks-page-items: [];
+    in-out property <string> bookmarks-search-query: "";
+    in property <int> page-search-focus-seq: 0;
+    // Downloads & Settings
+    in property <bool> downloads-active: false;
+    in property <float> downloads-progress: 0.0;
+    in property <[DownloadRow]> download-rows: [];
+    in-out property <string> downloads-search-query: "";
+    in property <int> downloads-total-count: 0;
+    in property <int> downloads-active-count: 0;
+    in property <string> downloads-dir-display: "";
+    in property <string> downloads-status-message: "";
+    in property <SettingsData> settings-data;
+    in property <[string]> adblock-paused-sites: [];
+    in property <bool> settings-read-only: false;
+    // Twitch settings slot (filled by GLUE, hidden by default)
+    in property <bool> twitch-section-visible: false;
+    in-out property <string> twitch-client-id: "";
+    in property <string> twitch-user: "";
+    in property <string> twitch-status: "";
+    in property <bool> twitch-web: false;
+
+    // --- Phase 1 contract callbacks & functions (exact names & signatures) ---
+    callback new-tab();
+    callback close-tab(int);
+    callback activate-tab(int);
+    callback toggle-tab-mute(int);
+    callback move-tab(int, int);
+    callback navigate(string);
+    callback address-edited(string);
+    callback address-focus-changed(bool);
+    callback address-key-down();
+    callback address-key-up();
+    callback address-shift-delete();
+    callback address-dismiss-suggestions();
+    callback address-cancelled();
+    callback go-back();
+    callback go-forward();
+    callback reload();
+    callback stop-loading();
+    callback toggle-adblock-site();
+    callback toggle-bookmark();
+    callback toggle-menu();
+    callback open-url(string);
+    callback open-bookmarks-page();
+    callback history-search-changed(string);
+    callback history-delete-url(string);
+    callback history-clear(HistoryClearRange);
+    callback bookmarks-search-changed(string);
+    callback bookmark-rename(int, string);
+    callback bookmark-delete(int);
+    callback bookmark-move-up(int);
+    callback bookmark-move-down(int);
+    callback downloads-search-changed(string);
+    callback download-pause(int);
+    callback download-resume(int);
+    callback download-cancel(int);
+    callback download-open(int);
+    callback download-show-in-folder(int);
+    callback download-remove(int);
+    callback downloads-clear-finished();
+    callback downloads-open-folder();
+    callback confirm-close-with-downloads();
+    callback cancel-close-with-downloads();
+    callback settings-set-search-engine(string);
+    callback settings-set-custom-search-url(string);
+    callback settings-set-startup-mode(string);
+    callback settings-set-startup-url(string);
+    callback settings-set-new-tab-mode(string);
+    callback settings-set-new-tab-url(string);
+    callback settings-set-adblock-enabled(bool);
+    callback settings-remove-adblock-site(string);
+    callback settings-set-bookmark-bar-visible(bool);
+    callback settings-pick-download-dir();
+    callback settings-reset-download-dir();
+    callback settings-set-ask-where-to-save(bool);
+    callback settings-set-suspend-minutes(int);
+    callback settings-set-default-zoom(int);
+    callback settings-clear-browsing-data(bool, bool, bool, HistoryClearRange);
+    callback settings-open-data-dir();
+    callback twitch-save-client-id(string);
+    callback twitch-login();
+    callback twitch-logout();
+    callback twitch-logout-web();
+    callback twitch-connect-web();
+    callback settings-set-twitch-auto-claim(bool);
+    callback window-minimize();
+    callback window-toggle-maximize();
+    callback window-close();
+
+    public function focus-address() {
+        bar.focus-address();
+    }
+
+    public function clear-address-focus() {
+        bar.clear-address-focus();
+    }
+
+    public function set-address-typed(txt: string) {
+        bar.set-address-typed(txt);
+    }
+
+    VerticalLayout {
+        spacing: 0px;
+        padding: 0px;
+
+        strip := TabStrip {
+            visible: !root.fullscreen;
+            height: root.fullscreen ? 0px : Theme.tab-strip-height;
+            clip: true;
+            tabs: root.tabs;
+            active-tab-id: root.active-tab-id;
+            maximized: root.window-maximized;
+            max-button-hovered: root.max-button-hovered;
+            max-button-pressed: root.max-button-pressed;
+            preview-hover-tab-id: root.preview-hover-tab-id;
+
+            new-tab => { root.new-tab(); }
+            close-tab(id) => { root.close-tab(id); }
+            activate-tab(id) => { root.activate-tab(id); }
+            toggle-tab-mute(id) => { root.toggle-tab-mute(id); }
+            move-tab(id, idx) => { root.move-tab(id, idx); }
+            window-minimize => { root.window-minimize(); }
+            window-toggle-maximize => { root.window-toggle-maximize(); }
+            window-close => { root.window-close(); }
+        }
+
+        bar := Toolbar {
+            visible: !root.fullscreen;
+            height: root.fullscreen ? 0px : Theme.toolbar-height;
+            clip: true;
+            address-text <=> root.address-text;
+            can-go-back: root.can-go-back;
+            can-go-forward: root.can-go-forward;
+            loading: root.loading;
+            secure: root.secure;
+            ram-text: root.ram-text;
+            ram-details: root.ram-details;
+            ram-expanded <=> root.ram-expanded;
+            adblock-visible: root.adblock-visible;
+            adblock-active: root.adblock-active;
+            adblock-blocked-count: root.adblock-blocked-count;
+            adblock-site: root.adblock-site;
+            preview-address-focused: root.preview-address-focused;
+            bookmarkable: root.bookmarkable;
+            bookmarked: root.bookmarked;
+            menu-open: root.menu-open;
+            suggestions-open: root.suggestions-open;
+            downloads-active: root.downloads-active;
+            downloads-progress: root.downloads-progress;
+
+            navigate(raw) => { root.navigate(raw); }
+            address-edited(txt) => { root.address-edited(txt); }
+            address-focus-changed(f) => { root.address-focus-changed(f); }
+            address-key-down => { root.address-key-down(); }
+            address-key-up => { root.address-key-up(); }
+            address-shift-delete => { root.address-shift-delete(); }
+            address-dismiss-suggestions => { root.address-dismiss-suggestions(); }
+            address-cancelled => { root.address-cancelled(); }
+            go-back => { root.go-back(); }
+            go-forward => { root.go-forward(); }
+            reload => { root.reload(); }
+            stop-loading => { root.stop-loading(); }
+            toggle-adblock-site => { root.toggle-adblock-site(); }
+            toggle-bookmark => { root.toggle-bookmark(); }
+            toggle-menu => { root.toggle-menu(); }
+        }
+
+        if !root.fullscreen && root.bookmark-bar-visible : BookmarkBar {
+            bookmarks: root.bookmark-bar-items;
+            open-url(u) => { root.open-url(u); }
+            open-all-bookmarks => { root.open-bookmarks-page(); }
+        }
+
+        if !root.fullscreen && UpdateView.notice != "" : UpdateNotice {}
+
+        // In-page confirmation bar when closing with active downloads (never modal; included in chrome-height)
+        if root.close-confirm-visible : Rectangle {
+            height: 40px;
+            background: #36221e;
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 10px;
+                alignment: stretch;
+
+                Text {
+                    text: "Nedladdning pågår — "
+                        + (root.close-confirm-count == 1
+                            ? "1 aktiv nedladdning avbryts om du stänger webbläsaren."
+                            : (root.close-confirm-count + " aktiva nedladdningar avbryts om du stänger webbläsaren."));
+                    color: #f5d6cc;
+                    font-family: Theme.font-family;
+                    font-size: 12.5px;
+                    font-weight: 500;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    height: 26px;
+                    width: cancel-close-lbl.preferred-width + 20px;
+                    border-radius: 6px;
+                    background: cancel-close-touch.has-hover ? Theme.bg-surface-hover : Theme.bg-surface;
+                    border-width: 1px;
+                    border-color: Theme.border-strong;
+
+                    cancel-close-lbl := Text {
+                        text: "Avbryt";
+                        color: Theme.text-primary;
+                        font-family: Theme.font-family;
+                        font-size: 12px;
+                        font-weight: 500;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    cancel-close-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.cancel-close-with-downloads(); }
+                    }
+                }
+
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    height: 26px;
+                    width: confirm-close-lbl.preferred-width + 20px;
+                    border-radius: 6px;
+                    background: confirm-close-touch.pressed
+                        ? #a82020
+                        : (confirm-close-touch.has-hover ? #d93636 : #c22d2d);
+
+                    confirm-close-lbl := Text {
+                        text: "Stäng ändå";
+                        color: #ffffff;
+                        font-family: Theme.font-family;
+                        font-size: 12px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    confirm-close-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.confirm-close-with-downloads(); }
+                    }
+                }
+            }
+
+            Rectangle {
+                x: 0px;
+                y: parent.height - 1px;
+                width: parent.width;
+                height: 1px;
+                background: #6b3830;
+            }
+        }
+
+        // Content area below chrome-height (web/video covered by native child HWND; new-tab/error drawn by Slint)
+        Rectangle {
+            vertical-stretch: 1;
+            background: root.page-kind == PageKind.video ? Theme.video-bg : Theme.bg-window;
+
+            if root.page-kind == PageKind.new-tab : NewTabPage {
+                width: parent.width;
+                height: parent.height;
+                navigate(raw) => { root.navigate(raw); }
+            }
+
+            if root.page-kind == PageKind.error : ErrorPage {
+                width: parent.width;
+                height: parent.height;
+                error-text: root.error-text;
+                reload => { root.reload(); }
+            }
+
+            if root.page-kind == PageKind.twitch-channel : TwitchChannelPage {
+                width: parent.width;
+                height: parent.height;
+            }
+
+            if root.page-kind == PageKind.twitch-home : TwitchHomePage {
+                width: parent.width;
+                height: parent.height;
+            }
+
+            if root.page-kind == PageKind.history : HistoryPage {
+                width: parent.width;
+                height: parent.height;
+                rows: root.history-rows;
+                search-query <=> root.history-search-query;
+                total-count: root.history-total-count;
+                error-message: root.storage-error;
+                focus-search-seq: root.page-search-focus-seq;
+                search-changed(q) => { root.history-search-changed(q); }
+                open-url(u) => { root.open-url(u); }
+                delete-url(u) => { root.history-delete-url(u); }
+                clear-history(r) => { root.history-clear(r); }
+            }
+
+            if root.page-kind == PageKind.bookmarks : BookmarksPage {
+                width: parent.width;
+                height: parent.height;
+                bookmarks: root.bookmarks-page-items;
+                search-query <=> root.bookmarks-search-query;
+                focus-search-seq: root.page-search-focus-seq;
+                search-changed(q) => { root.bookmarks-search-changed(q); }
+                open-url(u) => { root.open-url(u); }
+                rename-bookmark(id, title) => { root.bookmark-rename(id, title); }
+                delete-bookmark(id) => { root.bookmark-delete(id); }
+                move-bookmark-up(id) => { root.bookmark-move-up(id); }
+                move-bookmark-down(id) => { root.bookmark-move-down(id); }
+            }
+
+            if root.page-kind == PageKind.settings : SettingsPage {
+                width: parent.width;
+                height: parent.height;
+                data: root.settings-data;
+                adblock-paused-sites: root.adblock-paused-sites;
+                read-only: root.settings-read-only;
+                twitch-section-visible: root.twitch-section-visible;
+                twitch-client-id <=> root.twitch-client-id;
+                twitch-user: root.twitch-user;
+                twitch-status: root.twitch-status;
+                twitch-web: root.twitch-web;
+                twitch-connect-web => { root.twitch-connect-web(); }
+                set-twitch-auto-claim(v) => { root.settings-set-twitch-auto-claim(v); }
+                twitch-logout-web => { root.twitch-logout-web(); }
+                twitch-save-client-id(id) => { root.twitch-save-client-id(id); }
+                twitch-login => { root.twitch-login(); }
+                twitch-logout => { root.twitch-logout(); }
+                set-search-engine(e) => { root.settings-set-search-engine(e); }
+                set-custom-search-url(u) => { root.settings-set-custom-search-url(u); }
+                set-startup-mode(m) => { root.settings-set-startup-mode(m); }
+                set-startup-url(u) => { root.settings-set-startup-url(u); }
+                set-new-tab-mode(m) => { root.settings-set-new-tab-mode(m); }
+                set-new-tab-url(u) => { root.settings-set-new-tab-url(u); }
+                set-adblock-enabled(v) => { root.settings-set-adblock-enabled(v); }
+                remove-adblock-paused-site(s) => { root.settings-remove-adblock-site(s); }
+                set-bookmark-bar-visible(v) => { root.settings-set-bookmark-bar-visible(v); }
+                pick-download-dir => { root.settings-pick-download-dir(); }
+                reset-download-dir => { root.settings-reset-download-dir(); }
+                set-ask-where-to-save(v) => { root.settings-set-ask-where-to-save(v); }
+                set-suspend-minutes(m) => { root.settings-set-suspend-minutes(m); }
+                set-default-zoom(z) => { root.settings-set-default-zoom(z); }
+                clear-browsing-data(h, c, ca, r) => { root.settings-clear-browsing-data(h, c, ca, r); }
+                open-data-dir => { root.settings-open-data-dir(); }
+            }
+
+            if root.page-kind == PageKind.downloads : DownloadsPage {
+                width: parent.width;
+                height: parent.height;
+                rows: root.download-rows;
+                search-query <=> root.downloads-search-query;
+                total-count: root.downloads-total-count;
+                active-count: root.downloads-active-count;
+                download-dir-display: root.downloads-dir-display;
+                status-message: root.downloads-status-message;
+                focus-search-seq: root.page-search-focus-seq;
+                search-changed(q) => { root.downloads-search-changed(q); }
+                pause-download(id) => { root.download-pause(id); }
+                resume-download(id) => { root.download-resume(id); }
+                cancel-download(id) => { root.download-cancel(id); }
+                open-download(id) => { root.download-open(id); }
+                show-in-folder(id) => { root.download-show-in-folder(id); }
+                remove-download(id) => { root.download-remove(id); }
+                clear-finished => { root.downloads-clear-finished(); }
+                open-download-folder => { root.downloads-open-folder(); }
+            }
+        }
+    }
+}

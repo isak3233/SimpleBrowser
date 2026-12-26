@@ -1,0 +1,1347 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { HistoryClearRange } from "history_page.slint";
+import { UpdateView } from "update.slint";
+
+export struct SettingsData {
+    search-engine: string,
+    custom-search-url: string,
+    custom-search-error: string,
+    startup-mode: string,
+    startup-url: string,
+    startup-url-error: string,
+    new-tab-mode: string,
+    new-tab-url: string,
+    new-tab-url-error: string,
+    adblock-enabled: bool,
+    adblock-env-locked: bool,
+    bookmark-bar-visible: bool,
+    download-dir: string,
+    download-dir-is-custom: bool,
+    ask-where-to-save: bool,
+    twitch-auto-claim: bool,
+    suspend-after-minutes: int,
+    suspend-env-locked: bool,
+    default-zoom-percent: int,
+    clear-data-status: string,
+    clear-data-busy: bool,
+    app-version: string,
+    data-dir: string,
+}
+
+component SettingsCard inherits Rectangle {
+    in property <string> heading;
+    in property <string> subtitle: "";
+
+    border-radius: 10px;
+    background: Theme.bg-card;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+
+        VerticalLayout {
+            spacing: 2px;
+
+            Text {
+                text: root.heading;
+                color: Theme.text-primary;
+                font-family: Theme.font-family;
+                font-size: 14.5px;
+                font-weight: 600;
+            }
+
+            if root.subtitle != "" : Text {
+                text: root.subtitle;
+                color: Theme.text-muted;
+                font-family: Theme.font-family;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+
+        @children
+    }
+}
+
+component ChoicePill inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 30px;
+    border-radius: 6px;
+    background: !root.enabled
+        ? Theme.bg-badge
+        : (root.active
+            ? Theme.bg-surface-active
+            : (touch.pressed
+                ? Theme.bg-surface-active
+                : (touch.has-hover ? Theme.bg-surface-hover : Theme.bg-input)));
+    border-width: 1px;
+    border-color: root.active
+        ? Theme.accent
+        : (touch.has-hover && root.enabled ? Theme.border-strong : Theme.border-subtle);
+
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 11px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            color: !root.enabled
+                ? Theme.text-disabled
+                : (root.active ? #ffffff : Theme.text-secondary);
+            font-family: Theme.font-family;
+            font-size: 12px;
+            font-weight: root.active ? 600 : 400;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        accessible-role: button;
+        accessible-label: root.label;
+        clicked => { root.clicked(); }
+    }
+}
+
+component ToggleSwitch inherits Rectangle {
+    in property <bool> checked: false;
+    in property <bool> enabled: true;
+    in property <string> accessible-name;
+    callback toggled(bool);
+
+    width: 40px;
+    height: 22px;
+    border-radius: 11px;
+    background: !root.enabled
+        ? Theme.bg-badge
+        : (root.checked ? Theme.accent : Theme.bg-input);
+    border-width: 1px;
+    border-color: root.checked && root.enabled ? Theme.accent : Theme.border-strong;
+
+    Rectangle {
+        x: root.checked ? parent.width - 18px : 2px;
+        y: 2px;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        background: root.enabled ? #ffffff : Theme.text-disabled;
+
+        animate x { duration: 110ms; }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        accessible-role: checkbox;
+        accessible-label: root.accessible-name;
+        clicked => { root.toggled(!root.checked); }
+    }
+}
+
+component CheckRow inherits Rectangle {
+    in property <string> label;
+    in-out property <bool> checked: true;
+
+    height: 28px;
+    background: transparent;
+
+    HorizontalLayout {
+        spacing: 9px;
+        alignment: start;
+
+        Rectangle {
+            y: (parent.height - self.height) / 2;
+            width: 16px;
+            height: 16px;
+            border-radius: 4px;
+            background: root.checked ? Theme.accent : Theme.bg-input;
+            border-width: 1px;
+            border-color: root.checked ? Theme.accent : Theme.border-strong;
+
+            if root.checked : Image {
+                x: 2px;
+                y: 2px;
+                width: 12px;
+                height: 12px;
+                source: @image-url("icons/check.svg");
+                colorize: #ffffff;
+                image-fit: contain;
+            }
+        }
+
+        Text {
+            text: root.label;
+            color: Theme.text-primary;
+            font-family: Theme.font-family;
+            font-size: 13px;
+            vertical-alignment: center;
+        }
+    }
+
+    TouchArea {
+        mouse-cursor: pointer;
+        accessible-role: checkbox;
+        accessible-label: root.label;
+        clicked => { root.checked = !root.checked; }
+    }
+}
+
+component SettingsButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 31px;
+    border-radius: 7px;
+    background: !root.enabled
+        ? Theme.bg-badge
+        : (root.danger
+            ? (touch.pressed ? #a82020 : (touch.has-hover ? #d93636 : #c22d2d))
+            : (root.primary
+                ? (touch.pressed ? Theme.accent-pressed : (touch.has-hover ? Theme.accent-hover : Theme.accent))
+                : (touch.pressed
+                    ? Theme.bg-surface-active
+                    : (touch.has-hover ? Theme.bg-surface-hover : Theme.bg-surface))));
+    border-width: (root.primary || root.danger) ? 0px : 1px;
+    border-color: touch.has-hover && root.enabled ? Theme.border-strong : Theme.border-subtle;
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            color: !root.enabled
+                ? Theme.text-disabled
+                : ((root.primary || root.danger) ? #ffffff : Theme.text-primary);
+            font-family: Theme.font-family;
+            font-size: 12.5px;
+            font-weight: (root.primary || root.danger) ? 600 : 500;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        accessible-role: button;
+        accessible-label: root.label;
+        clicked => { root.clicked(); }
+    }
+}
+
+component SettingsTextField inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    in property <bool> enabled: true;
+    callback accepted(string);
+
+    height: 34px;
+    border-radius: 7px;
+    background: input.has-focus ? Theme.bg-input-focus : Theme.bg-input;
+    border-width: input.has-focus ? 2px : 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.border-subtle;
+
+    if root.text == "" : Text {
+        x: 10px;
+        y: 0px;
+        width: max(0px, parent.width - 20px);
+        height: parent.height;
+        text: root.placeholder;
+        color: Theme.text-muted;
+        font-family: Theme.font-family;
+        font-size: 12.5px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    input := TextInput {
+        x: 10px;
+        y: 0px;
+        width: max(0px, parent.width - 20px);
+        height: parent.height;
+        text <=> root.text;
+        enabled: root.enabled;
+        color: root.enabled ? Theme.text-primary : Theme.text-disabled;
+        selection-background-color: Theme.accent;
+        selection-foreground-color: #ffffff;
+        font-family: Theme.font-family;
+        font-size: 12.5px;
+        vertical-alignment: center;
+        single-line: true;
+
+        accepted => { root.accepted(self.text); }
+    }
+}
+
+export component SettingsPage inherits Rectangle {
+    in property <SettingsData> data: {
+        search-engine: "google",
+        custom-search-url: "",
+        custom-search-error: "",
+        startup-mode: "continue",
+        startup-url: "",
+        startup-url-error: "",
+        new-tab-mode: "search_page",
+        new-tab-url: "",
+        new-tab-url-error: "",
+        adblock-enabled: true,
+        adblock-env-locked: false,
+        bookmark-bar-visible: false,
+        download-dir: "",
+        download-dir-is-custom: false,
+        ask-where-to-save: false,
+        twitch-auto-claim: true,
+        suspend-after-minutes: 5,
+        suspend-env-locked: false,
+        default-zoom-percent: 100,
+        clear-data-status: "",
+        clear-data-busy: false,
+        app-version: "0.1.0",
+        data-dir: "",
+    };
+    in property <[string]> adblock-paused-sites: [];
+    in property <bool> read-only: false;
+
+    // --- Twitch slot (filled by GLUE, hidden by default) ---
+    in property <bool> twitch-section-visible: false;
+    in-out property <string> twitch-client-id: "";
+    in property <string> twitch-user: "";
+    in property <string> twitch-status: "";
+    in property <bool> twitch-web: false;
+    callback twitch-connect-web();
+    callback set-twitch-auto-claim(bool);
+    callback twitch-save-client-id(string);
+    callback twitch-login();
+    callback twitch-logout();
+    callback twitch-logout-web();
+
+    // Settings callbacks
+    callback set-search-engine(string);
+    callback set-custom-search-url(string);
+    callback set-startup-mode(string);
+    callback set-startup-url(string);
+    callback set-new-tab-mode(string);
+    callback set-new-tab-url(string);
+    callback set-adblock-enabled(bool);
+    callback remove-adblock-paused-site(string);
+    callback set-bookmark-bar-visible(bool);
+    callback pick-download-dir();
+    callback reset-download-dir();
+    callback set-ask-where-to-save(bool);
+    callback set-suspend-minutes(int);
+    callback set-default-zoom(int);
+    callback clear-browsing-data(bool, bool, bool, HistoryClearRange);
+    callback open-data-dir();
+
+    // Local draft strings synced from Rust when data updates
+    property <string> draft-custom-search: root.data.custom-search-url;
+    property <string> draft-startup-url: root.data.startup-url;
+    property <string> draft-new-tab-url: root.data.new-tab-url;
+
+    // Clear browsing data form state
+    property <bool> clear-history-checked: true;
+    property <bool> clear-cookies-checked: true;
+    property <bool> clear-cache-checked: true;
+    property <HistoryClearRange> clear-range: HistoryClearRange.all;
+    property <bool> clear-confirm-armed: false;
+    property <bool> licenses-open: false;
+
+    // A draft is replaced only when its saved value changes, so that choosing something else
+    // on the page does not throw away a half-typed address.
+    property <string> saved-custom-search: root.data.custom-search-url;
+    property <string> saved-startup-url: root.data.startup-url;
+    property <string> saved-new-tab-url: root.data.new-tab-url;
+    changed saved-custom-search => { root.draft-custom-search = root.saved-custom-search; }
+    changed saved-startup-url => { root.draft-startup-url = root.saved-startup-url; }
+    changed saved-new-tab-url => { root.draft-new-tab-url = root.saved-new-tab-url; }
+
+    background: Theme.bg-window;
+
+    ScrollView {
+        width: parent.width;
+        height: parent.height;
+
+        HorizontalLayout {
+            alignment: center;
+            padding-left: 24px;
+            padding-right: 24px;
+            padding-top: 22px;
+            padding-bottom: 36px;
+
+            VerticalLayout {
+                width: min(820px, max(420px, root.width - 64px));
+                spacing: 16px;
+
+                // Page header
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: start;
+
+                    Rectangle {
+                        y: (parent.height - self.height) / 2;
+                        width: 32px;
+                        height: 32px;
+                        border-radius: 8px;
+                        background: Theme.bg-card;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+
+                        Image {
+                            x: 8px;
+                            y: 8px;
+                            width: 16px;
+                            height: 16px;
+                            source: @image-url("icons/settings.svg");
+                            colorize: Theme.accent;
+                            image-fit: contain;
+                        }
+                    }
+
+                    Text {
+                        text: "Inställningar";
+                        color: Theme.text-primary;
+                        font-family: Theme.font-family;
+                        font-size: 21px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                }
+
+                if root.read-only : Rectangle {
+                    border-radius: 8px;
+                    background: #332420;
+                    border-width: 1px;
+                    border-color: #7d4c2c;
+
+                    HorizontalLayout {
+                        padding: 12px;
+                        Text {
+                            text: "Skrivskyddat läge: ändringar sparas inte till disk i det här fönstret.";
+                            color: #ffb380;
+                            font-family: Theme.font-family;
+                            font-size: 12.5px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // 1. Sökmotor
+                SettingsCard {
+                    heading: "Sökmotor";
+                    subtitle: "Används i adressfältet, i förslag och på sidan för ny flik.";
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+
+                        ChoicePill {
+                            label: "Google";
+                            active: root.data.search-engine == "google";
+                            clicked => { root.set-search-engine("google"); }
+                        }
+                        ChoicePill {
+                            label: "DuckDuckGo";
+                            active: root.data.search-engine == "duckduckgo";
+                            clicked => { root.set-search-engine("duckduckgo"); }
+                        }
+                        ChoicePill {
+                            label: "Bing";
+                            active: root.data.search-engine == "bing";
+                            clicked => { root.set-search-engine("bing"); }
+                        }
+                        ChoicePill {
+                            label: "Brave Search";
+                            active: root.data.search-engine == "brave";
+                            clicked => { root.set-search-engine("brave"); }
+                        }
+                        ChoicePill {
+                            label: "Startpage";
+                            active: root.data.search-engine == "startpage";
+                            clicked => { root.set-search-engine("startpage"); }
+                        }
+                        ChoicePill {
+                            label: "Egen";
+                            active: root.data.search-engine == "custom";
+                            clicked => { root.set-search-engine("custom"); }
+                        }
+                    }
+
+                    if root.data.search-engine == "custom" : VerticalLayout {
+                        spacing: 6px;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            SettingsTextField {
+                                horizontal-stretch: 1;
+                                text <=> root.draft-custom-search;
+                                placeholder: "https://exempel.se/search?q=%s";
+                                accepted(t) => { root.set-custom-search-url(t); }
+                            }
+
+                            SettingsButton {
+                                label: "Spara";
+                                primary: true;
+                                clicked => { root.set-custom-search-url(root.draft-custom-search); }
+                            }
+                        }
+
+                        if root.data.custom-search-error != "" : Text {
+                            text: root.data.custom-search-error;
+                            color: #ff8a80;
+                            font-family: Theme.font-family;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // 2. Vid start & Ny flik
+                SettingsCard {
+                    heading: "Vid start och ny flik";
+
+                    VerticalLayout {
+                        spacing: 8px;
+
+                        Text {
+                            text: "Vid start av SimpleBrowser";
+                            color: Theme.text-secondary;
+                            font-family: Theme.font-family;
+                            font-size: 12.5px;
+                            font-weight: 500;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+
+                            ChoicePill {
+                                label: "Fortsätt där jag slutade";
+                                active: root.data.startup-mode == "continue";
+                                clicked => { root.set-startup-mode("continue"); }
+                            }
+                            ChoicePill {
+                                label: "Öppna ny flik";
+                                active: root.data.startup-mode == "new_tab";
+                                clicked => { root.set-startup-mode("new_tab"); }
+                            }
+                            ChoicePill {
+                                label: "Specifik sida";
+                                active: root.data.startup-mode == "custom_url";
+                                clicked => { root.set-startup-mode("custom_url"); }
+                            }
+                        }
+
+                        if root.data.startup-mode == "custom_url" : VerticalLayout {
+                            spacing: 6px;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+
+                                SettingsTextField {
+                                    horizontal-stretch: 1;
+                                    text <=> root.draft-startup-url;
+                                    placeholder: "https://sv.wikipedia.org";
+                                    accepted(t) => { root.set-startup-url(t); }
+                                }
+
+                                SettingsButton {
+                                    label: "Spara";
+                                    primary: true;
+                                    clicked => { root.set-startup-url(root.draft-startup-url); }
+                                }
+                            }
+
+                            if root.data.startup-url-error != "" : Text {
+                                text: root.data.startup-url-error;
+                                color: #ff8a80;
+                                font-family: Theme.font-family;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                    VerticalLayout {
+                        spacing: 8px;
+
+                        Text {
+                            text: "Sida för ny flik";
+                            color: Theme.text-secondary;
+                            font-family: Theme.font-family;
+                            font-size: 12.5px;
+                            font-weight: 500;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+
+                            ChoicePill {
+                                label: "Söksida";
+                                active: root.data.new-tab-mode == "search_page";
+                                clicked => { root.set-new-tab-mode("search_page"); }
+                            }
+                            ChoicePill {
+                                label: "Egen adress";
+                                active: root.data.new-tab-mode == "custom_url";
+                                clicked => { root.set-new-tab-mode("custom_url"); }
+                            }
+                        }
+
+                        if root.data.new-tab-mode == "custom_url" : VerticalLayout {
+                            spacing: 6px;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+
+                                SettingsTextField {
+                                    horizontal-stretch: 1;
+                                    text <=> root.draft-new-tab-url;
+                                    placeholder: "https://example.com";
+                                    accepted(t) => { root.set-new-tab-url(t); }
+                                }
+
+                                SettingsButton {
+                                    label: "Spara";
+                                    primary: true;
+                                    clicked => { root.set-new-tab-url(root.draft-new-tab-url); }
+                                }
+                            }
+
+                            if root.data.new-tab-url-error != "" : Text {
+                                text: root.data.new-tab-url-error;
+                                color: #ff8a80;
+                                font-family: Theme.font-family;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+
+                // 3. Utseende och zoom
+                SettingsCard {
+                    heading: "Utseende och visning";
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        alignment: stretch;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+
+                            Text {
+                                text: "Visa bokmärkesfältet";
+                                color: Theme.text-primary;
+                                font-family: Theme.font-family;
+                                font-size: 13px;
+                            }
+                            Text {
+                                text: "Visar dina bokmärken direkt under adressfältet (Ctrl+Shift+B).";
+                                color: Theme.text-muted;
+                                font-family: Theme.font-family;
+                                font-size: 11.5px;
+                            }
+                        }
+
+                        ToggleSwitch {
+                            y: (parent.height - self.height) / 2;
+                            checked: root.data.bookmark-bar-visible;
+                            accessible-name: "Visa bokmärkesfältet";
+                            toggled(v) => { root.set-bookmark-bar-visible(v); }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        alignment: stretch;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+
+                            Text {
+                                text: "Standardzoom";
+                                color: Theme.text-primary;
+                                font-family: Theme.font-family;
+                                font-size: 13px;
+                            }
+                            Text {
+                                text: "Används för nya webbsidor och vid återställning (Ctrl+0).";
+                                color: Theme.text-muted;
+                                font-family: Theme.font-family;
+                                font-size: 11.5px;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: center;
+                            horizontal-stretch: 0;
+
+                            ChoicePill {
+                                label: "80 %";
+                                active: root.data.default-zoom-percent == 80;
+                                clicked => { root.set-default-zoom(80); }
+                            }
+                            ChoicePill {
+                                label: "90 %";
+                                active: root.data.default-zoom-percent == 90;
+                                clicked => { root.set-default-zoom(90); }
+                            }
+                            ChoicePill {
+                                label: "100 %";
+                                active: root.data.default-zoom-percent == 100;
+                                clicked => { root.set-default-zoom(100); }
+                            }
+                            ChoicePill {
+                                label: "110 %";
+                                active: root.data.default-zoom-percent == 110;
+                                clicked => { root.set-default-zoom(110); }
+                            }
+                            ChoicePill {
+                                label: "125 %";
+                                active: root.data.default-zoom-percent == 125;
+                                clicked => { root.set-default-zoom(125); }
+                            }
+                            ChoicePill {
+                                label: "150 %";
+                                active: root.data.default-zoom-percent == 150;
+                                clicked => { root.set-default-zoom(150); }
+                            }
+                        }
+                    }
+                }
+
+                // 4. Annonsblockering
+                SettingsCard {
+                    heading: "Annonsblockering";
+                    subtitle: "Ändringar gäller öppna webbsidor efter omladdning.";
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        alignment: stretch;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+
+                            Text {
+                                text: "Aktivera annonsblockering globalt";
+                                color: Theme.text-primary;
+                                font-family: Theme.font-family;
+                                font-size: 13px;
+                            }
+                            Text {
+                                text: root.data.adblock-env-locked
+                                    ? "Styrs av miljövariabeln SIMPLEBROWSER_ADBLOCK i den här sessionen."
+                                    : "Blockerar annonser och spårare lokalt med EasyList, EasyPrivacy och svenska filter.";
+                                color: Theme.text-muted;
+                                font-family: Theme.font-family;
+                                font-size: 11.5px;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        ToggleSwitch {
+                            y: (parent.height - self.height) / 2;
+                            checked: root.data.adblock-enabled;
+                            enabled: !root.data.adblock-env-locked;
+                            accessible-name: "Aktivera annonsblockering globalt";
+                            toggled(v) => { root.set-adblock-enabled(v); }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                    VerticalLayout {
+                        spacing: 6px;
+
+                        Text {
+                            text: "Webbplatser där annonsblockering är pausad";
+                            color: Theme.text-secondary;
+                            font-family: Theme.font-family;
+                            font-size: 12.5px;
+                            font-weight: 500;
+                        }
+
+                        if root.adblock-paused-sites.length == 0 : Text {
+                            text: "Inga pausade webbplatser.";
+                            color: Theme.text-muted;
+                            font-family: Theme.font-family;
+                            font-size: 12px;
+                        }
+
+                        for site in root.adblock-paused-sites : Rectangle {
+                            height: 34px;
+                            border-radius: 6px;
+                            background: Theme.bg-input;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 8px;
+                                spacing: 8px;
+                                alignment: stretch;
+
+                                Text {
+                                    text: site;
+                                    color: Theme.text-primary;
+                                    font-family: Theme.font-family;
+                                    font-size: 12.5px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                }
+
+                                SettingsButton {
+                                    y: (parent.height - self.height) / 2;
+                                    height: 24px;
+                                    label: "Ta bort";
+                                    clicked => { root.remove-adblock-paused-site(site); }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 5. Nedladdningar
+                SettingsCard {
+                    heading: "Nedladdningar";
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: stretch;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+
+                            Text {
+                                text: "Nedladdningsmapp";
+                                color: Theme.text-primary;
+                                font-family: Theme.font-family;
+                                font-size: 13px;
+                            }
+                            Text {
+                                text: root.data.download-dir;
+                                color: Theme.text-muted;
+                                font-family: Theme.font-family;
+                                font-size: 11.5px;
+                                overflow: elide;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            horizontal-stretch: 0;
+
+                            SettingsButton {
+                                y: (parent.height - self.height) / 2;
+                                label: "Byt mapp…";
+                                clicked => { root.pick-download-dir(); }
+                            }
+
+                            if root.data.download-dir-is-custom : SettingsButton {
+                                y: (parent.height - self.height) / 2;
+                                label: "Standard";
+                                clicked => { root.reset-download-dir(); }
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        alignment: stretch;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+
+                            Text {
+                                text: "Fråga var varje fil ska sparas";
+                                color: Theme.text-primary;
+                                font-family: Theme.font-family;
+                                font-size: 13px;
+                            }
+                            Text {
+                                text: "Visar Windows Spara-dialog innan varje nedladdning startar.";
+                                color: Theme.text-muted;
+                                font-family: Theme.font-family;
+                                font-size: 11.5px;
+                            }
+                        }
+
+                        ToggleSwitch {
+                            y: (parent.height - self.height) / 2;
+                            checked: root.data.ask-where-to-save;
+                            accessible-name: "Fråga var varje fil ska sparas";
+                            toggled(v) => { root.set-ask-where-to-save(v); }
+                        }
+                    }
+                }
+
+                // 6. Minne och viloläge för flikar
+                SettingsCard {
+                    heading: "Minne och flikar";
+                    subtitle: root.data.suspend-env-locked
+                        ? "Pausning styrs av miljövariabeln SIMPLEBROWSER_SUSPEND_SECS i den här sessionen."
+                        : "Pausa dolda webbflikar efter en tids inaktivitet för att spara RAM. Flikar med ljud eller pågående nedladdning pausas aldrig.";
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+
+                        ChoicePill {
+                            label: "Av";
+                            active: root.data.suspend-after-minutes == 0;
+                            enabled: !root.data.suspend-env-locked;
+                            clicked => { root.set-suspend-minutes(0); }
+                        }
+                        ChoicePill {
+                            label: "5 min";
+                            active: root.data.suspend-after-minutes == 5;
+                            enabled: !root.data.suspend-env-locked;
+                            clicked => { root.set-suspend-minutes(5); }
+                        }
+                        ChoicePill {
+                            label: "15 min";
+                            active: root.data.suspend-after-minutes == 15;
+                            enabled: !root.data.suspend-env-locked;
+                            clicked => { root.set-suspend-minutes(15); }
+                        }
+                        ChoicePill {
+                            label: "60 min";
+                            active: root.data.suspend-after-minutes == 60;
+                            enabled: !root.data.suspend-env-locked;
+                            clicked => { root.set-suspend-minutes(60); }
+                        }
+                    }
+                }
+
+                // 7. Rensa webbdata
+                SettingsCard {
+                    heading: "Rensa webbdata";
+                    subtitle: "Tar bort vald data lokalt från den här datorn.";
+
+                    VerticalLayout {
+                        spacing: 4px;
+
+                        CheckRow {
+                            label: "Historik";
+                            checked <=> root.clear-history-checked;
+                        }
+                        CheckRow {
+                            label: "Cookies och webbplatsdata";
+                            checked <=> root.clear-cookies-checked;
+                        }
+                        CheckRow {
+                            label: "Cachelagrade bilder och filer";
+                            checked <=> root.clear-cache-checked;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+
+                        ChoicePill {
+                            label: "Senaste timmen";
+                            active: root.clear-range == HistoryClearRange.last-hour;
+                            clicked => {
+                                root.clear-range = HistoryClearRange.last-hour;
+                                root.clear-confirm-armed = false;
+                            }
+                        }
+                        ChoicePill {
+                            label: "Idag";
+                            active: root.clear-range == HistoryClearRange.today;
+                            clicked => {
+                                root.clear-range = HistoryClearRange.today;
+                                root.clear-confirm-armed = false;
+                            }
+                        }
+                        ChoicePill {
+                            label: "Allt";
+                            active: root.clear-range == HistoryClearRange.all;
+                            clicked => {
+                                root.clear-range = HistoryClearRange.all;
+                                root.clear-confirm-armed = false;
+                            }
+                        }
+                    }
+
+                    if !root.clear-confirm-armed : HorizontalLayout {
+                        alignment: start;
+                        spacing: 8px;
+
+                        SettingsButton {
+                            label: root.data.clear-data-busy ? "Rensar…" : "Rensa webbdata…";
+                            primary: true;
+                            enabled: !root.data.clear-data-busy
+                                && (root.clear-history-checked || root.clear-cookies-checked || root.clear-cache-checked);
+                            clicked => { root.clear-confirm-armed = true; }
+                        }
+                    }
+
+                    if root.clear-confirm-armed : Rectangle {
+                        border-radius: 8px;
+                        background: #2f201e;
+                        border-width: 1px;
+                        border-color: #a83c3c;
+
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+
+                            Text {
+                                text: "Bekräfta rensning: vald data tas bort permanent och går inte att ångra.";
+                                color: Theme.text-primary;
+                                font-family: Theme.font-family;
+                                font-size: 12.5px;
+                                wrap: word-wrap;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: end;
+
+                                SettingsButton {
+                                    label: "Avbryt";
+                                    clicked => { root.clear-confirm-armed = false; }
+                                }
+
+                                SettingsButton {
+                                    label: "Ja, rensa nu";
+                                    danger: true;
+                                    clicked => {
+                                        root.clear-confirm-armed = false;
+                                        root.clear-browsing-data(
+                                            root.clear-history-checked,
+                                            root.clear-cookies-checked,
+                                            root.clear-cache-checked,
+                                            root.clear-range,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.data.clear-data-status != "" : Text {
+                        text: root.data.clear-data-status;
+                        color: Theme.secure-icon;
+                        font-family: Theme.font-family;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                // --- Twitch slot (filled by GLUE, hidden by default) ---
+                if root.twitch-section-visible : SettingsCard {
+                    heading: "Twitch";
+                    subtitle: "Inloggning för den inbyggda Twitch-vyn. Lämna klient-ID tomt för det inbyggda.";
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        SettingsTextField {
+                            horizontal-stretch: 1;
+                            text <=> root.twitch-client-id;
+                            placeholder: "Twitch Client ID";
+                            accepted(t) => { root.twitch-save-client-id(t); }
+                        }
+
+                        SettingsButton {
+                            label: "Spara";
+                            primary: true;
+                            clicked => { root.twitch-save-client-id(root.twitch-client-id); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: stretch;
+
+                        Text {
+                            text: root.twitch-user != ""
+                                ? ("Inloggad som " + root.twitch-user)
+                                : "Inte inloggad";
+                            color: Theme.text-secondary;
+                            font-family: Theme.font-family;
+                            font-size: 12.5px;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+
+                        if root.twitch-user == "" : SettingsButton {
+                            label: "Logga in";
+                            primary: true;
+                            clicked => { root.twitch-login(); }
+                        }
+
+                        if root.twitch-user != "" : SettingsButton {
+                            label: "Logga ut";
+                            clicked => { root.twitch-logout(); }
+                        }
+                    }
+
+                    if root.twitch-user != "" : HorizontalLayout {
+                        spacing: 10px;
+                        alignment: stretch;
+
+                        Text {
+                            text: root.twitch-web ? "Inloggad uppspelning: på" : "Inloggad uppspelning: av";
+                            color: Theme.text-secondary;
+                            font-family: Theme.font-family;
+                            font-size: 12.5px;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+
+                        if !root.twitch-web : SettingsButton {
+                            label: "Koppla uppspelning";
+                            clicked => { root.twitch-connect-web(); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        alignment: start;
+
+                        SettingsButton {
+                            label: "Logga ut även på twitch.tv";
+                            clicked => { root.twitch-logout-web(); }
+                        }
+                    }
+
+                    Text {
+                        text: "Den knappen tar också bort kakorna för twitch.tv, så att du blir utloggad på Twitchs webbsidor.";
+                        color: Theme.text-secondary;
+                        font-family: Theme.font-family;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        alignment: stretch;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+
+                            Text {
+                                text: "Hämta bonuspoäng automatiskt";
+                                color: Theme.text-primary;
+                                font-family: Theme.font-family;
+                                font-size: 13px;
+                            }
+                            Text {
+                                text: "Gäller bara strömmar som spelas i en flik. Twitch kan se automatisk hämtning som ett regelbrott.";
+                                color: Theme.text-muted;
+                                font-family: Theme.font-family;
+                                font-size: 11.5px;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        ToggleSwitch {
+                            y: (parent.height - self.height) / 2;
+                            checked: root.data.twitch-auto-claim;
+                            accessible-name: "Hämta bonuspoäng automatiskt";
+                            toggled(v) => { root.set-twitch-auto-claim(v); }
+                        }
+                    }
+
+                    if root.twitch-status != "" : Text {
+                        text: root.twitch-status;
+                        color: Theme.text-secondary;
+                        font-family: Theme.font-family;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                SettingsCard {
+                    heading: "Uppdateringar";
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        alignment: stretch;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 3px;
+
+                            Text {
+                                text: "Uppdatera automatiskt";
+                                color: Theme.text-primary;
+                                font-family: Theme.font-family;
+                                font-size: 13px;
+                                font-weight: 500;
+                            }
+
+                            Text {
+                                text: "Nya versioner hämtas från GitHub och installeras när du stänger webbläsaren.";
+                                color: Theme.text-muted;
+                                font-family: Theme.font-family;
+                                font-size: 11.5px;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        ToggleSwitch {
+                            y: (parent.height - self.height) / 2;
+                            checked: UpdateView.automatic;
+                            enabled: UpdateView.installed;
+                            accessible-name: "Uppdatera automatiskt";
+                            toggled(v) => { UpdateView.action("toggle"); }
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: 3px;
+
+                        Text {
+                            text: "Installerad version " + root.data.app-version;
+                            color: Theme.text-secondary;
+                            font-family: Theme.font-family;
+                            font-size: 12px;
+                        }
+
+                        if UpdateView.status != "" : Text {
+                            text: UpdateView.status;
+                            color: Theme.text-secondary;
+                            font-family: Theme.font-family;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        alignment: start;
+                        spacing: 8px;
+
+                        SettingsButton {
+                            label: "Sök efter uppdateringar";
+                            enabled: UpdateView.installed && !UpdateView.busy;
+                            clicked => { UpdateView.action("check"); }
+                        }
+
+                        if UpdateView.available : SettingsButton {
+                            label: "Ladda ner";
+                            primary: true;
+                            clicked => { UpdateView.action("download"); }
+                        }
+
+                        if UpdateView.ready : SettingsButton {
+                            label: "Starta om och uppdatera";
+                            primary: true;
+                            clicked => { UpdateView.action("restart"); }
+                        }
+                    }
+                }
+
+                // 8. Om SimpleBrowser
+                SettingsCard {
+                    heading: "Om SimpleBrowser";
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        alignment: stretch;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 3px;
+
+                            Text {
+                                text: "SimpleBrowser " + root.data.app-version;
+                                color: Theme.text-primary;
+                                font-family: Theme.font-family;
+                                font-size: 13px;
+                                font-weight: 500;
+                            }
+
+                            Text {
+                                text: "Datamapp: " + root.data.data-dir;
+                                color: Theme.text-muted;
+                                font-family: Theme.font-family;
+                                font-size: 11.5px;
+                                overflow: elide;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            horizontal-stretch: 0;
+
+                            SettingsButton {
+                                y: (parent.height - self.height) / 2;
+                                label: "Öppna datamapp";
+                                clicked => { root.open-data-dir(); }
+                            }
+
+                            SettingsButton {
+                                y: (parent.height - self.height) / 2;
+                                label: root.licenses-open ? "Dölj licenser" : "Licenser";
+                                clicked => { root.licenses-open = !root.licenses-open; }
+                            }
+                        }
+                    }
+
+                    if root.licenses-open : Rectangle {
+                        border-radius: 8px;
+                        background: Theme.bg-input;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 6px;
+
+                            Text {
+                                text: "SimpleBrowser använder komponenter med öppen källkod och systembibliotek:";
+                                color: Theme.text-primary;
+                                font-family: Theme.font-family;
+                                font-size: 12px;
+                                font-weight: 500;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: "• Slint (GPLv3 / Royalty-Free / Commercial) — gränssnitt (mjukvarurenderare)\n• Microsoft Edge WebView2 & wry (Apache-2.0 / MIT) — webbläsarmotor\n• libmpv (LGPLv2.1+ / GPLv2+) — videouppspelning\n• adblock-rust (MPL-2.0) — lokal annonsblockering\n• EasyList, EasyPrivacy, Frellwit's Swedish Filter, uAssets — externa filterlistor";
+                                color: Theme.text-secondary;
+                                font-family: Theme.font-family;
+                                font-size: 11.5px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

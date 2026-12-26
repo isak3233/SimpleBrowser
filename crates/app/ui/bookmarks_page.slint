@@ -1,0 +1,552 @@
+import { NativeLinkArea } from "native_link.slint";
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+export struct BookmarkItem {
+    id: int,
+    title: string,
+    url: string,
+    display-url: string,
+}
+
+component RowIconButton inherits Rectangle {
+    in property <image> icon;
+    in property <bool> enabled: true;
+    in property <bool> danger: false;
+    in property <bool> accent: false;
+    in property <string> accessible-name;
+    callback clicked();
+
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    background: !root.enabled
+        ? transparent
+        : (touch.pressed
+            ? Theme.bg-surface-active
+            : (touch.has-hover ? Theme.bg-surface-hover : transparent));
+
+    Image {
+        x: 7px;
+        y: 7px;
+        width: 14px;
+        height: 14px;
+        source: root.icon;
+        colorize: !root.enabled
+            ? Theme.text-disabled
+            : (root.danger && touch.has-hover
+                ? #ff6b6b
+                : (root.accent
+                    ? Theme.accent
+                    : (touch.has-hover ? Theme.text-primary : Theme.text-secondary)));
+        image-fit: contain;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        accessible-role: button;
+        accessible-label: root.accessible-name;
+        clicked => { root.clicked(); }
+    }
+}
+
+component BookmarkListRow inherits Rectangle {
+    in property <BookmarkItem> item;
+    in property <bool> can-move-up: true;
+    in property <bool> can-move-down: true;
+    in property <bool> editing: false;
+    callback open-url(string);
+    callback start-edit();
+    callback commit-edit(string);
+    callback cancel-edit();
+    callback move-up();
+    callback move-down();
+    callback delete-clicked();
+
+    property <string> draft-title: root.item.title;
+
+    changed editing => {
+        if (root.editing) {
+            root.draft-title = root.item.title;
+        }
+    }
+
+    height: 54px;
+    background: transparent;
+
+    Rectangle {
+        x: 0px;
+        y: 2px;
+        width: max(0px, parent.width - 8px);
+        height: parent.height - 4px;
+        border-radius: Theme.radius-md;
+        background: root.editing
+            ? Theme.bg-card
+            : (row-touch.pressed
+                ? Theme.bg-surface-active
+                : (row-touch.has-hover ? Theme.bg-surface : Theme.bg-card));
+        border-width: 1px;
+        border-color: root.editing
+            ? Theme.accent
+            : (row-touch.has-hover ? Theme.border-strong : Theme.border-subtle);
+
+        row-touch := NativeLinkArea {
+            destination: root.item.url;
+            enabled: !root.editing;
+            mouse-cursor: !root.editing ? pointer : default;
+            accessible-role: button;
+            accessible-label: root.item.title + " — " + root.item.display-url;
+            activate => { root.open-url(root.item.url); }
+        }
+
+        // Star icon badge
+        Rectangle {
+            x: 12px;
+            y: (parent.height - 28px) / 2;
+            width: 28px;
+            height: 28px;
+            border-radius: 14px;
+            background: Theme.bg-badge;
+
+            Image {
+                x: 7px;
+                y: 7px;
+                width: 14px;
+                height: 14px;
+                source: @image-url("icons/star-filled.svg");
+                colorize: Theme.accent;
+                image-fit: contain;
+            }
+        }
+
+        // Display mode: title + muted URL
+        if !root.editing : Rectangle {
+            x: 50px;
+            y: 6px;
+            width: max(0px, parent.width - 190px);
+            height: parent.height - 12px;
+            clip: true;
+
+            Text {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: 20px;
+                text: root.item.title;
+                color: Theme.text-primary;
+                font-family: Theme.font-family;
+                font-size: 13.5px;
+                font-weight: 500;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            Text {
+                x: 0px;
+                y: 20px;
+                width: parent.width;
+                height: 16px;
+                text: root.item.display-url;
+                color: Theme.text-muted;
+                font-family: Theme.font-family;
+                font-size: 11.5px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        // Inline rename mode
+        if root.editing : Rectangle {
+            x: 50px;
+            y: (parent.height - 30px) / 2;
+            width: max(0px, parent.width - 134px);
+            height: 30px;
+            border-radius: 6px;
+            background: Theme.bg-input-focus;
+            border-width: 1px;
+            border-color: Theme.accent;
+
+            init => {
+                rename-input.focus();
+                rename-input.select-all();
+            }
+
+            FocusScope {
+                x: 8px;
+                y: 0px;
+                width: max(0px, parent.width - 16px);
+                height: parent.height;
+
+                key-pressed(ev) => {
+                    if (ev.text == Key.Escape) {
+                        root.cancel-edit();
+                        return accept;
+                    }
+                    return reject;
+                }
+
+                rename-input := TextInput {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    text <=> root.draft-title;
+                    color: Theme.text-primary;
+                    selection-background-color: Theme.accent;
+                    selection-foreground-color: #ffffff;
+                    font-family: Theme.font-family;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                    single-line: true;
+                    accessible-role: text-input;
+                    accessible-label: "Nytt namn på bokmärke";
+
+                    accepted => {
+                        root.commit-edit(self.text);
+                    }
+                }
+            }
+        }
+
+        // Right-side row actions
+        if !root.editing : HorizontalLayout {
+            x: parent.width - 132px;
+            y: (parent.height - 28px) / 2;
+            width: 122px;
+            height: 28px;
+            spacing: 2px;
+            alignment: end;
+
+            RowIconButton {
+                icon: @image-url("icons/arrow-up.svg");
+                enabled: root.can-move-up;
+                accessible-name: "Flytta upp";
+                clicked => { root.move-up(); }
+            }
+
+            RowIconButton {
+                icon: @image-url("icons/arrow-down.svg");
+                enabled: root.can-move-down;
+                accessible-name: "Flytta ner";
+                clicked => { root.move-down(); }
+            }
+
+            RowIconButton {
+                icon: @image-url("icons/edit.svg");
+                accessible-name: "Byt namn";
+                clicked => { root.start-edit(); }
+            }
+
+            RowIconButton {
+                icon: @image-url("icons/trash.svg");
+                danger: true;
+                accessible-name: "Ta bort bokmärke";
+                clicked => { root.delete-clicked(); }
+            }
+        }
+
+        if root.editing : HorizontalLayout {
+            x: parent.width - 74px;
+            y: (parent.height - 28px) / 2;
+            width: 64px;
+            height: 28px;
+            spacing: 4px;
+            alignment: end;
+
+            RowIconButton {
+                icon: @image-url("icons/check.svg");
+                accent: true;
+                accessible-name: "Spara namn";
+                clicked => { root.commit-edit(root.draft-title); }
+            }
+
+            RowIconButton {
+                icon: @image-url("icons/close.svg");
+                accessible-name: "Avbryt namnbyte";
+                clicked => { root.cancel-edit(); }
+            }
+        }
+    }
+}
+
+export component BookmarksPage inherits Rectangle {
+    in property <[BookmarkItem]> bookmarks: [];
+    in-out property <string> search-query: "";
+    in-out property <int> editing-id: -1;
+    in property <int> focus-search-seq: 0;
+
+    changed focus-search-seq => {
+        if (root.focus-search-seq > 0) {
+            search-input.focus();
+        }
+    }
+
+    callback search-changed(string);
+    callback open-url(string);
+    callback rename-bookmark(int /* id */, string /* new-title */);
+    callback delete-bookmark(int /* id */);
+    callback move-bookmark-up(int /* id */);
+    callback move-bookmark-down(int /* id */);
+
+    public function focus-search() {
+        search-input.focus();
+    }
+
+    background: Theme.bg-window;
+
+    HorizontalLayout {
+        alignment: center;
+        padding-left: 24px;
+        padding-right: 24px;
+        padding-top: 22px;
+        padding-bottom: 16px;
+
+        VerticalLayout {
+            width: min(860px, max(420px, root.width - 48px));
+            spacing: 14px;
+
+            // Header
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: start;
+
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    width: 32px;
+                    height: 32px;
+                    border-radius: 8px;
+                    background: Theme.bg-card;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+
+                    Image {
+                        x: 8px;
+                        y: 8px;
+                        width: 16px;
+                        height: 16px;
+                        source: @image-url("icons/star-filled.svg");
+                        colorize: Theme.accent;
+                        image-fit: contain;
+                    }
+                }
+
+                Text {
+                    text: "Bokmärken";
+                    color: Theme.text-primary;
+                    font-family: Theme.font-family;
+                    font-size: 21px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+
+                if root.bookmarks.length > 0 : Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    height: 22px;
+                    width: bm-count-lbl.preferred-width + 16px;
+                    border-radius: 11px;
+                    background: Theme.bg-badge;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+
+                    bm-count-lbl := Text {
+                        text: root.bookmarks.length + (root.bookmarks.length == 1 ? " bokmärke" : " bokmärken");
+                        color: Theme.text-muted;
+                        font-family: Theme.font-family;
+                        font-size: 11.5px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            // Search input
+            Rectangle {
+                height: 38px;
+                border-radius: 9px;
+                background: search-input.has-focus ? Theme.bg-input-focus : Theme.bg-input;
+                border-width: search-input.has-focus ? 2px : 1px;
+                border-color: search-input.has-focus
+                    ? Theme.accent
+                    : (search-hover.has-hover ? Theme.border-strong : Theme.border-subtle);
+
+                search-hover := TouchArea {
+                    enabled: !search-input.has-focus;
+                    mouse-cursor: text;
+                    clicked => { search-input.focus(); }
+                }
+
+                Image {
+                    x: 12px;
+                    y: (parent.height - 15px) / 2;
+                    width: 15px;
+                    height: 15px;
+                    source: @image-url("icons/search.svg");
+                    colorize: search-input.has-focus ? Theme.accent : Theme.text-muted;
+                    image-fit: contain;
+                }
+
+                if root.search-query == "" : Text {
+                    x: 36px;
+                    y: 0px;
+                    width: max(0px, parent.width - 68px);
+                    height: parent.height;
+                    text: "Sök bland bokmärken…";
+                    color: Theme.text-muted;
+                    font-family: Theme.font-family;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                FocusScope {
+                    x: 36px;
+                    y: 0px;
+                    width: max(0px, parent.width - 68px);
+                    height: parent.height;
+
+                    key-pressed(ev) => {
+                        if (ev.text == Key.Escape) {
+                            if (root.search-query != "") {
+                                root.search-query = "";
+                                root.search-changed("");
+                            } else {
+                                search-input.clear-focus();
+                            }
+                            return accept;
+                        }
+                        return reject;
+                    }
+
+                    search-input := TextInput {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        text <=> root.search-query;
+                        color: Theme.text-primary;
+                        selection-background-color: Theme.accent;
+                        selection-foreground-color: #ffffff;
+                        font-family: Theme.font-family;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                        single-line: true;
+                        accessible-role: text-input;
+                        accessible-label: "Sök bland bokmärken";
+
+                        edited => {
+                            root.search-changed(self.text);
+                        }
+                    }
+                }
+
+                if root.search-query != "" : Rectangle {
+                    x: parent.width - 30px;
+                    y: (parent.height - 22px) / 2;
+                    width: 22px;
+                    height: 22px;
+                    border-radius: 5px;
+                    background: clear-q-touch.has-hover ? Theme.bg-surface-hover : transparent;
+
+                    Image {
+                        x: 5px;
+                        y: 5px;
+                        width: 12px;
+                        height: 12px;
+                        source: @image-url("icons/close.svg");
+                        colorize: Theme.text-secondary;
+                        image-fit: contain;
+                    }
+
+                    clear-q-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        accessible-role: button;
+                        accessible-label: "Rensa sökfält";
+                        clicked => {
+                            root.search-query = "";
+                            root.search-changed("");
+                        }
+                    }
+                }
+            }
+
+            // Virtualised list or empty state
+            if root.bookmarks.length == 0 : Rectangle {
+                vertical-stretch: 1;
+                background: transparent;
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 10px;
+
+                    HorizontalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 44px;
+                            height: 44px;
+                            border-radius: 22px;
+                            background: Theme.bg-card;
+
+                            Image {
+                                x: 12px;
+                                y: 12px;
+                                width: 20px;
+                                height: 20px;
+                                source: @image-url("icons/star.svg");
+                                colorize: Theme.text-muted;
+                                image-fit: contain;
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: root.search-query != ""
+                            ? "Inga bokmärken matchar \"" + root.search-query + "\""
+                            : "Inga bokmärken ännu";
+                        color: Theme.text-primary;
+                        font-family: Theme.font-family;
+                        font-size: 15px;
+                        font-weight: 500;
+                        horizontal-alignment: center;
+                    }
+
+                    Text {
+                        text: root.search-query != ""
+                            ? "Prova ett annat sökord eller rensa filtret."
+                            : "Klicka på stjärnan i adressfältet eller tryck Ctrl+D för att spara en sida.";
+                        color: Theme.text-muted;
+                        font-family: Theme.font-family;
+                        font-size: 12.5px;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+
+            if root.bookmarks.length > 0 : ListView {
+                vertical-stretch: 1;
+
+                for item[idx] in root.bookmarks : BookmarkListRow {
+                    item: item;
+                    can-move-up: root.search-query == "" && idx > 0;
+                    can-move-down: root.search-query == "" && idx + 1 < root.bookmarks.length;
+                    editing: root.editing-id == item.id;
+                    open-url(u) => { root.open-url(u); }
+                    start-edit => { root.editing-id = item.id; }
+                    commit-edit(new-title) => {
+                        root.editing-id = -1;
+                        root.rename-bookmark(item.id, new-title);
+                    }
+                    cancel-edit => { root.editing-id = -1; }
+                    move-up => { root.move-bookmark-up(item.id); }
+                    move-down => { root.move-bookmark-down(item.id); }
+                    delete-clicked => {
+                        if (root.editing-id == item.id) {
+                            root.editing-id = -1;
+                        }
+                        root.delete-bookmark(item.id);
+                    }
+                }
+            }
+        }
+    }
+}

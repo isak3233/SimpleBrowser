@@ -1,0 +1,46 @@
+export global NativeLinks {
+    callback open(string, bool /* force web */, bool /* context menu */);
+    callback current-game-url() -> string;
+    callback current-web-url() -> string;
+}
+
+// Keep the ordinary clicked callback available for accessibility and Slint's
+// left-click hit testing. Capture the target before a recycled row can change.
+export component NativeLinkArea inherits TouchArea {
+    in property <string> destination;
+    in property <bool> force-web;
+    in property <bool> current-game;
+    callback activate();
+    private property <string> pressed-url;
+    private property <PointerEventButton> pressed-button;
+    private property <bool> control-down;
+
+    pointer-event(ev) => {
+        if ev.kind == PointerEventKind.down {
+            root.pressed-button = ev.button;
+            root.control-down = ev.modifiers.control;
+            root.pressed-url = root.current-game ? NativeLinks.current-game-url()
+                : root.force-web ? NativeLinks.current-web-url() : root.destination;
+        } else if ev.kind == PointerEventKind.cancel {
+            root.pressed-url = "";
+            root.control-down = false;
+        } else if ev.kind == PointerEventKind.up {
+            if root.pressed-url != "" && ev.button == root.pressed-button
+                && root.mouse-x >= 0px && root.mouse-x < root.width
+                && root.mouse-y >= 0px && root.mouse-y < root.height
+                && (ev.button == PointerEventButton.middle || ev.button == PointerEventButton.right) {
+                NativeLinks.open(root.pressed-url, root.force-web, ev.button == PointerEventButton.right);
+            }
+            root.pressed-url = "";
+            root.control-down = false;
+        }
+    }
+
+    clicked => {
+        if root.control-down && root.pressed-url != "" {
+            NativeLinks.open(root.pressed-url, root.force-web, false);
+        } else {
+            root.activate();
+        }
+    }
+}

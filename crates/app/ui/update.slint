@@ -1,0 +1,61 @@
+// Updates: the state shown in the settings page, and a one-line notice below the toolbar.
+import { Theme } from "theme.slint";
+
+export global UpdateView {
+    in property <bool> automatic;
+    // False in development builds and portable copies.
+    in property <bool> installed;
+    in property <bool> busy;
+    in property <bool> available;
+    in property <bool> ready;
+    in property <string> status;
+    in property <string> notice;
+    callback action(string);
+}
+
+export component UpdateNotice inherits Rectangle {
+    height: 32px;
+    background: Theme.bg-surface;
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 8px;
+        spacing: 10px;
+
+        Text {
+            text: UpdateView.notice;
+            color: Theme.text-primary;
+            font-family: Theme.font-family;
+            font-size: 12.5px;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+
+        Rectangle {
+            y: (parent.height - self.height) / 2;
+            height: 24px;
+            width: dismiss-label.preferred-width + 20px;
+            border-radius: 6px;
+            background: dismiss.has-hover ? Theme.bg-surface-hover : transparent;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+
+            dismiss-label := Text {
+                text: "Stäng";
+                color: Theme.text-primary;
+                font-family: Theme.font-family;
+                font-size: 12px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            dismiss := TouchArea {
+                mouse-cursor: pointer;
+                accessible-role: button;
+                accessible-label: "Stäng meddelandet";
+                clicked => { UpdateView.action("dismiss"); }
+            }
+        }
+    }
+}

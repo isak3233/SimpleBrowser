@@ -1,0 +1,291 @@
+import { TwitchTheme } from "theme.slint";
+import {
+    TwitchLogin,
+    TwitchLoginState,
+    TwitchShell,
+    TwitchSpinner,
+    TwitchActionButton,
+} from "types.slint";
+
+// In-page overlay showing where a login stands. The login itself happens in a normal web tab.
+export component TwitchLoginPanel inherits Rectangle {
+    background: TwitchTheme.bg-overlay;
+
+    // Absorb clicks behind the card
+    TouchArea {
+        width: parent.width;
+        height: parent.height;
+    }
+
+    Rectangle {
+        width: min(440px, max(280px, root.width - 32px));
+        height: card-layout.preferred-height;
+        x: (parent.width - self.width) / 2;
+        y: max(16px, (parent.height - self.height) / 2);
+        border-radius: 8px;
+        background: TwitchTheme.bg-surface;
+        border-width: 1px;
+        border-color: TwitchTheme.border-subtle;
+        clip: true;
+
+        card-layout := VerticalLayout {
+            padding: 24px;
+            spacing: 16px;
+
+            // Header row
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: stretch;
+
+                Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 6px;
+                    background: TwitchTheme.accent;
+
+                    Image {
+                        x: 6px;
+                        y: 7px;
+                        width: 16px;
+                        height: 16px;
+                        source: @image-url("icons/twitch.svg");
+                        colorize: #ffffff;
+                        image-fit: contain;
+                    }
+                }
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: TwitchLogin.state == TwitchLoginState.logged-in
+                        ? "Inloggad på Twitch"
+                        : "Logga in på Twitch";
+                    color: TwitchTheme.text-primary;
+                    font-family: TwitchTheme.font-family;
+                    font-size: 18px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: TwitchTheme.radius-sm;
+                    background: close-touch.has-hover ? TwitchTheme.bg-hover : transparent;
+
+                    Image {
+                        x: 6px;
+                        y: 6px;
+                        width: 16px;
+                        height: 16px;
+                        source: @image-url("icons/close.svg");
+                        colorize: TwitchTheme.text-secondary;
+                        image-fit: contain;
+                    }
+
+                    close-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        accessible-role: button;
+                        accessible-label: "Stäng";
+                        clicked => { TwitchLogin.cancel(); }
+                    }
+                }
+            }
+
+            // --- STATE 2: requesting ---
+            if TwitchLogin.state == TwitchLoginState.requesting : VerticalLayout {
+                spacing: 16px;
+                padding-top: 8px;
+                padding-bottom: 4px;
+
+                HorizontalLayout {
+                    alignment: center;
+                    TwitchSpinner {
+                        width: 30px;
+                        height: 30px;
+                        spinner-color: TwitchTheme.accent;
+                    }
+                }
+
+                Text {
+                    text: TwitchLogin.message != ""
+                        ? TwitchLogin.message
+                        : "Slutför inloggningen…";
+                    color: TwitchTheme.text-alt;
+                    font-family: TwitchTheme.font-family;
+                    font-size: 14px;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    alignment: center;
+                    TwitchActionButton {
+                        label: "Avbryt";
+                        clicked => { TwitchLogin.cancel(); }
+                    }
+                }
+            }
+
+            // --- STATE 3: waiting for the login in its own tab ---
+            if TwitchLogin.state == TwitchLoginState.waiting : VerticalLayout {
+                spacing: 16px;
+
+                Text {
+                    text: "Logga in i fliken som öppnades";
+                    color: TwitchTheme.text-primary;
+                    font-family: TwitchTheme.font-family;
+                    font-size: 16px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+
+                Text {
+                    text: TwitchLogin.message != ""
+                        ? TwitchLogin.message
+                        : "Du loggar in på Twitchs egen sida. Här händer inget förrän du är klar.";
+                    color: TwitchTheme.text-secondary;
+                    font-family: TwitchTheme.font-family;
+                    font-size: 13px;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    TwitchActionButton {
+                        label: "Avbryt";
+                        clicked => { TwitchLogin.cancel(); }
+                    }
+
+                    TwitchActionButton {
+                        label: "Visa fliken";
+                        primary: true;
+                        clicked => { TwitchLogin.open-verification(); }
+                    }
+                }
+            }
+
+            // --- STATE 4: error ---
+            if TwitchLogin.state == TwitchLoginState.error : VerticalLayout {
+                spacing: 14px;
+
+                HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 42px;
+                        height: 42px;
+                        border-radius: 21px;
+                        background: #eb040024;
+
+                        Image {
+                            x: 11px;
+                            y: 11px;
+                            width: 20px;
+                            height: 20px;
+                            source: @image-url("../icons/error.svg");
+                            colorize: TwitchTheme.danger;
+                            image-fit: contain;
+                        }
+                    }
+                }
+
+                Text {
+                    text: "Du är inte inloggad";
+                    color: TwitchTheme.text-primary;
+                    font-family: TwitchTheme.font-family;
+                    font-size: 16px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                }
+
+                Text {
+                    text: TwitchLogin.message != ""
+                        ? TwitchLogin.message
+                        : "Kunde inte slutföra inloggningen. Kontrollera nätverket och försök igen.";
+                    color: TwitchTheme.text-secondary;
+                    font-family: TwitchTheme.font-family;
+                    font-size: 13px;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    TwitchActionButton {
+                        label: "Avbryt";
+                        clicked => { TwitchLogin.cancel(); }
+                    }
+
+                    TwitchActionButton {
+                        label: "Försök igen";
+                        primary: true;
+                        clicked => { TwitchShell.login(); }
+                    }
+                }
+            }
+
+            // --- STATE 5: logged-in ---
+            if TwitchLogin.state == TwitchLoginState.logged-in : VerticalLayout {
+                spacing: 14px;
+
+                HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 44px;
+                        height: 44px;
+                        border-radius: 22px;
+                        background: #00db8422;
+
+                        Image {
+                            x: 10px;
+                            y: 10px;
+                            width: 24px;
+                            height: 24px;
+                            source: @image-url("icons/check-circle.svg");
+                            colorize: TwitchTheme.success;
+                            image-fit: contain;
+                        }
+                    }
+                }
+
+                Text {
+                    text: TwitchShell.user-name != ""
+                        ? ("Välkommen, " + TwitchShell.user-name + "!")
+                        : "Du är nu inloggad!";
+                    color: TwitchTheme.text-primary;
+                    font-family: TwitchTheme.font-family;
+                    font-size: 16px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                }
+
+                Text {
+                    text: TwitchLogin.message != ""
+                        ? TwitchLogin.message
+                        : "Dina följda kanaler, chatt och emotes är nu aktiverade.";
+                    color: TwitchTheme.text-secondary;
+                    font-family: TwitchTheme.font-family;
+                    font-size: 13px;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    TwitchActionButton {
+                        label: "Klar";
+                        primary: true;
+                        clicked => { TwitchLogin.cancel(); }
+                    }
+                }
+            }
+        }
+    }
+}

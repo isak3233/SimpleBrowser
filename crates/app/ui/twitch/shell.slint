@@ -1,0 +1,803 @@
+import { NativeLinkArea } from "../native_link.slint";
+import { TwitchTheme } from "theme.slint";
+import {
+    TwitchShell,
+    SidebarChannel,
+    TwitchActionButton,
+    TwitchAvatar,
+} from "types.slint";
+
+component NavTabButton inherits Rectangle {
+    in property <string> destination;
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: TwitchTheme.nav-height;
+    width: txt.preferred-width + 16px;
+    background: transparent;
+
+    txt := Text {
+        x: 8px;
+        y: 0px;
+        height: parent.height;
+        text: root.label;
+        color: (root.active || touch.has-hover) ? TwitchTheme.link : TwitchTheme.text-primary;
+        font-family: TwitchTheme.font-family;
+        font-size: 15px;
+        font-weight: 600;
+        vertical-alignment: center;
+    }
+
+    if root.active : Rectangle {
+        x: 6px;
+        y: parent.height - 2px;
+        width: parent.width - 12px;
+        height: 2px;
+        background: TwitchTheme.border-focus;
+    }
+
+    touch := NativeLinkArea {
+        destination: root.destination;
+        mouse-cursor: pointer;
+        accessible-role: button;
+        accessible-label: root.label;
+        activate => { root.clicked(); }
+    }
+}
+
+export component TwitchTopNav inherits Rectangle {
+    // 0 = none/home, 1 = following, 2 = browse
+    in property <int> active-nav: 0;
+    in-out property <string> search-text <=> TwitchShell.query;
+
+    callback home-clicked();
+    callback following-clicked();
+    callback browse-clicked();
+    callback search-submitted(string);
+    callback open-as-web-clicked();
+
+    property <bool> compact: root.width < 680px;
+    property <bool> very-narrow: root.width < 560px;
+
+    height: TwitchTheme.nav-height;
+    background: TwitchTheme.bg-surface;
+
+    public function focus-search() {
+        nav-search-input.focus();
+    }
+
+    // Left navigation group
+    left-group := HorizontalLayout {
+        x: 12px;
+        y: 0px;
+        width: self.preferred-width;
+        height: parent.height;
+        spacing: root.very-narrow ? 6px : 14px;
+        alignment: start;
+
+        // Home button with the Twitch logo
+        Rectangle {
+            width: 30px;
+            height: 30px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 6px;
+            background: home-touch.pressed
+                ? TwitchTheme.accent-pressed
+                : (home-touch.has-hover ? TwitchTheme.accent-hover : TwitchTheme.accent);
+
+            Image {
+                // The weight of the logo is above its tail: set one px low to look centred.
+                x: 6px;
+                y: 7px;
+                width: 18px;
+                height: 18px;
+                source: @image-url("icons/twitch.svg");
+                colorize: #ffffff;
+                image-fit: contain;
+            }
+
+            home-touch := NativeLinkArea {
+                destination: "https://www.twitch.tv/";
+                mouse-cursor: pointer;
+                accessible-role: button;
+                accessible-label: "Startsida";
+                activate => {
+                    TwitchShell.open-home();
+                    root.home-clicked();
+                }
+            }
+        }
+
+        NavTabButton {
+            label: "Följer";
+            destination: "https://www.twitch.tv/directory/following";
+            active: root.active-nav == 1;
+            clicked => {
+                TwitchShell.open-following();
+                root.following-clicked();
+            }
+        }
+
+        NavTabButton {
+            label: "Bläddra";
+            destination: "https://www.twitch.tv/directory";
+            active: root.active-nav == 2;
+            clicked => {
+                TwitchShell.open-browse();
+                root.browse-clicked();
+            }
+        }
+    }
+
+    // Right actions group
+    right-group := HorizontalLayout {
+        width: self.preferred-width;
+        x: parent.width - self.width - 12px;
+        y: 0px;
+        height: parent.height;
+        spacing: 8px;
+        alignment: end;
+
+        // "Öppna som webbsida" icon button
+        web-btn := Rectangle {
+            width: 30px;
+            height: 30px;
+            y: (parent.height - self.height) / 2;
+            border-radius: TwitchTheme.radius-sm;
+            background: web-touch.pressed
+                ? TwitchTheme.bg-active
+                : (web-touch.has-hover ? TwitchTheme.bg-hover : transparent);
+
+            Image {
+                x: 6px;
+                y: 6px;
+                width: 18px;
+                height: 18px;
+                source: @image-url("icons/external-link.svg");
+                colorize: web-touch.has-hover ? TwitchTheme.text-primary : TwitchTheme.text-alt;
+                image-fit: contain;
+            }
+
+            web-touch := NativeLinkArea {
+                destination: "";
+                force-web: true;
+                mouse-cursor: pointer;
+                accessible-role: button;
+                accessible-label: "Öppna som webbsida";
+                activate => {
+                    TwitchShell.open-as-web();
+                    root.open-as-web-clicked();
+                }
+            }
+        }
+
+        // Logged out: purple pill "Logga in" button
+        if TwitchShell.user-name == "" : TwitchActionButton {
+            y: (parent.height - self.height) / 2;
+            label: "Logga in";
+            primary: true;
+            clicked => { TwitchShell.login(); }
+        }
+
+        // Logged in: circular user avatar + name + logout icon button
+        if TwitchShell.user-name != "" : HorizontalLayout {
+            spacing: 6px;
+            alignment: center;
+
+            TwitchAvatar {
+                y: (parent.height - self.height) / 2;
+                size: 30px;
+                avatar: TwitchShell.user-avatar;
+                has-avatar: TwitchShell.has-user-avatar;
+                fallback-name: TwitchShell.user-name;
+            }
+
+            if !root.compact : Text {
+                text: TwitchShell.user-name;
+                color: TwitchTheme.text-primary;
+                font-family: TwitchTheme.font-family;
+                font-size: 13px;
+                font-weight: 600;
+                vertical-alignment: center;
+                max-width: 120px;
+                overflow: elide;
+            }
+
+            logout-btn := Rectangle {
+                width: 30px;
+                height: 30px;
+                y: (parent.height - self.height) / 2;
+                border-radius: TwitchTheme.radius-sm;
+                background: logout-touch.pressed
+                    ? TwitchTheme.bg-active
+                    : (logout-touch.has-hover ? TwitchTheme.bg-hover : transparent);
+
+                Image {
+                    x: 6px;
+                    y: 6px;
+                    width: 18px;
+                    height: 18px;
+                    source: @image-url("icons/logout.svg");
+                    colorize: logout-touch.has-hover ? TwitchTheme.text-primary : TwitchTheme.text-secondary;
+                    image-fit: contain;
+                }
+
+                logout-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    accessible-role: button;
+                    accessible-label: "Logga ut";
+                    clicked => { TwitchShell.logout(); }
+                }
+            }
+        }
+    }
+
+    // Centered search field (max 400px, joined input + search button, never collides with left/right)
+    property <length> left-edge: left-group.x + left-group.preferred-width + 12px;
+    property <length> right-edge: right-group.x - 12px;
+    property <length> search-avail: max(100px, root.right-edge - root.left-edge);
+    property <length> search-w: min(400px, root.search-avail);
+    property <length> search-x: clamp(
+        (root.width - root.search-w) / 2,
+        root.left-edge,
+        max(root.left-edge, root.right-edge - root.search-w)
+    );
+
+    Rectangle {
+        visible: root.right-edge - root.left-edge >= 110px;
+        x: root.search-x;
+        y: (parent.height - 36px) / 2;
+        width: root.search-w;
+        height: 36px;
+        background: transparent;
+
+        // Input half
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: max(40px, parent.width - 36px);
+            height: 36px;
+            border-top-left-radius: TwitchTheme.radius-md;
+            border-bottom-left-radius: TwitchTheme.radius-md;
+            border-top-right-radius: 0px;
+            border-bottom-right-radius: 0px;
+            background: TwitchTheme.bg-input;
+            border-width: nav-search-input.has-focus ? 2px : 1px;
+            border-color: nav-search-input.has-focus
+                ? TwitchTheme.border-focus
+                : (search-area.has-hover ? TwitchTheme.border-input-hover : TwitchTheme.border-input);
+
+            search-area := TouchArea {
+                enabled: !nav-search-input.has-focus;
+                mouse-cursor: text;
+                clicked => { nav-search-input.focus(); }
+            }
+
+            if root.search-text == "" : Text {
+                x: 10px;
+                y: 0px;
+                width: max(0px, parent.width - 20px);
+                height: parent.height;
+                text: "Sök";
+                color: TwitchTheme.text-secondary;
+                font-family: TwitchTheme.font-family;
+                font-size: 13.5px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            FocusScope {
+                x: 10px;
+                y: 0px;
+                width: max(0px, parent.width - (root.search-text != "" ? 34px : 16px));
+                height: parent.height;
+
+                key-pressed(ev) => {
+                    if (ev.text == Key.Escape) {
+                        nav-search-input.clear-focus();
+                        return accept;
+                    }
+                    return reject;
+                }
+
+                nav-search-input := TextInput {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    text <=> root.search-text;
+                    color: TwitchTheme.text-primary;
+                    selection-background-color: TwitchTheme.accent;
+                    selection-foreground-color: #ffffff;
+                    font-family: TwitchTheme.font-family;
+                    font-size: 13.5px;
+                    vertical-alignment: center;
+                    single-line: true;
+                    accessible-role: text-input;
+                    accessible-label: "Sök på Twitch";
+                    changed has-focus => { TwitchShell.text-focused = self.has-focus; }
+
+                    accepted => {
+                        TwitchShell.search(self.text);
+                        root.search-submitted(self.text);
+                    }
+                }
+            }
+
+            if root.search-text != "" : Rectangle {
+                x: parent.width - 26px;
+                y: (parent.height - 20px) / 2;
+                width: 20px;
+                height: 20px;
+                border-radius: 10px;
+                background: clear-touch.has-hover ? TwitchTheme.bg-hover : transparent;
+
+                Image {
+                    x: 4px;
+                    y: 4px;
+                    width: 12px;
+                    height: 12px;
+                    source: @image-url("icons/close.svg");
+                    colorize: TwitchTheme.text-secondary;
+                    image-fit: contain;
+                }
+
+                clear-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    accessible-role: button;
+                    accessible-label: "Rensa sökning";
+                    clicked => {
+                        root.search-text = "";
+                        TwitchShell.search("");
+                        root.search-submitted("");
+                        nav-search-input.focus();
+                    }
+                }
+            }
+        }
+
+        // Joined search button
+        Rectangle {
+            x: max(40px, parent.width - 36px);
+            y: 0px;
+            width: 36px;
+            height: 36px;
+            border-top-left-radius: 0px;
+            border-bottom-left-radius: 0px;
+            border-top-right-radius: TwitchTheme.radius-md;
+            border-bottom-right-radius: TwitchTheme.radius-md;
+            background: search-btn-touch.pressed
+                ? TwitchTheme.bg-button-secondary-active
+                : (search-btn-touch.has-hover ? TwitchTheme.bg-button-secondary-hover : TwitchTheme.bg-button-secondary);
+
+            Image {
+                x: 9px;
+                y: 9px;
+                width: 18px;
+                height: 18px;
+                source: @image-url("icons/search.svg");
+                colorize: TwitchTheme.text-primary;
+                image-fit: contain;
+            }
+
+            search-btn-touch := TouchArea {
+                mouse-cursor: pointer;
+                accessible-role: button;
+                accessible-label: "Sök";
+                clicked => {
+                    TwitchShell.search(root.search-text);
+                    root.search-submitted(root.search-text);
+                }
+            }
+        }
+    }
+
+    // Tooltip for "Öppna som webbsida" button
+    if web-touch.has-hover : Rectangle {
+        property <length> tip-w: web-tip-txt.preferred-width + 16px;
+        x: min(root.width - tip-w - 8px, max(8px, right-group.x + web-btn.x + web-btn.width / 2 - tip-w / 2));
+        y: root.height + 4px;
+        width: tip-w;
+        height: 26px;
+        border-radius: TwitchTheme.radius-sm;
+        background: TwitchTheme.text-primary;
+
+        web-tip-txt := Text {
+            text: "Öppna som webbsida";
+            color: TwitchTheme.bg-page;
+            font-family: TwitchTheme.font-family;
+            font-size: 12px;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    // Bottom crisp divider
+    Rectangle {
+        x: 0px;
+        y: parent.height - 1px;
+        width: parent.width;
+        height: 1px;
+        background: #000000;
+    }
+}
+
+component SidebarChannelRow inherits Rectangle {
+    in property <SidebarChannel> channel;
+    in property <bool> collapsed: false;
+    callback clicked();
+
+    height: 42px;
+    background: row-touch.pressed
+        ? TwitchTheme.bg-active
+        : (row-touch.has-hover ? TwitchTheme.bg-hover : transparent);
+
+    if !root.collapsed : HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 10px;
+        alignment: stretch;
+
+        TwitchAvatar {
+            y: (parent.height - self.height) / 2;
+            size: 30px;
+            horizontal-stretch: 0;
+            avatar: root.channel.avatar;
+            has-avatar: root.channel.has-avatar;
+            fallback-name: root.channel.name;
+            dimmed: !root.channel.live;
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 1px;
+
+            Text {
+                text: root.channel.name != "" ? root.channel.name : root.channel.login;
+                color: root.channel.live ? TwitchTheme.text-alt : TwitchTheme.text-secondary;
+                font-family: TwitchTheme.font-family;
+                font-size: 13.5px;
+                font-weight: 600;
+                overflow: elide;
+            }
+
+            if root.channel.game != "" && root.channel.live : Text {
+                text: root.channel.game;
+                color: TwitchTheme.text-secondary;
+                font-family: TwitchTheme.font-family;
+                font-size: 12.5px;
+                overflow: elide;
+            }
+        }
+
+        if root.channel.live && root.channel.viewers != "" : HorizontalLayout {
+            horizontal-stretch: 0;
+            padding-top: 6px;
+            padding-bottom: 18px;
+            spacing: 5px;
+            alignment: end;
+
+            Rectangle {
+                width: 8px;
+                height: 8px;
+                y: (parent.height - 12px - self.height) / 2;
+                border-radius: 4px;
+                background: TwitchTheme.live-red;
+            }
+
+            Text {
+                text: root.channel.viewers;
+                color: TwitchTheme.text-alt;
+                font-family: TwitchTheme.font-family;
+                font-size: 12.5px;
+                vertical-alignment: center;
+            }
+        }
+
+        if !root.channel.live : Text {
+            horizontal-stretch: 0;
+            text: "Offline";
+            color: TwitchTheme.text-secondary;
+            font-family: TwitchTheme.font-family;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+    }
+
+    if root.collapsed : Rectangle {
+        x: (parent.width - 30px) / 2;
+        y: (parent.height - 30px) / 2;
+        width: 30px;
+        height: 30px;
+        background: transparent;
+
+        TwitchAvatar {
+            size: 30px;
+            avatar: root.channel.avatar;
+            has-avatar: root.channel.has-avatar;
+            fallback-name: root.channel.name;
+            dimmed: !root.channel.live;
+        }
+
+        if root.channel.live : Rectangle {
+            x: 22px;
+            y: 22px;
+            width: 8px;
+            height: 8px;
+            border-radius: 4px;
+            background: TwitchTheme.live-red;
+            border-width: 1.5px;
+            border-color: TwitchTheme.bg-sidebar;
+        }
+    }
+
+    row-touch := NativeLinkArea {
+        destination: "https://www.twitch.tv/" + root.channel.login;
+        mouse-cursor: pointer;
+        accessible-role: button;
+        accessible-label: root.channel.name;
+        activate => { root.clicked(); }
+    }
+}
+
+export component TwitchSidebar inherits Rectangle {
+    in property <bool> auto-collapse: false;
+    callback channel-clicked(string);
+
+    property <bool> show-followed: TwitchShell.user-name != "" && TwitchShell.followed.length > 0;
+    property <bool> show-recommended: TwitchShell.recommended.length > 0;
+    out property <bool> has-any-items: root.show-followed || root.show-recommended;
+    out property <bool> is-collapsed: root.auto-collapse || TwitchShell.sidebar-collapsed;
+    out property <length> computed-width: !root.has-any-items
+        ? 0px
+        : (root.is-collapsed ? TwitchTheme.sidebar-collapsed-width : TwitchTheme.sidebar-width);
+
+    property <bool> expanded-followed: false;
+    property <bool> expanded-recommended: false;
+    property <int> followed-limit: root.expanded-followed ? TwitchShell.followed.length : min(8, TwitchShell.followed.length);
+    property <int> recommended-limit: root.expanded-recommended ? TwitchShell.recommended.length : min(10, TwitchShell.recommended.length);
+
+    width: root.computed-width;
+    background: TwitchTheme.bg-sidebar;
+    clip: true;
+
+    if root.has-any-items : Flickable {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        content-width: parent.width;
+        content-height: sidebar-col.preferred-height;
+
+        sidebar-col := VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            padding-top: 6px;
+            padding-bottom: 14px;
+            spacing: 2px;
+
+            // Collapsed header: expand button
+            if root.is-collapsed : Rectangle {
+                height: 36px;
+                background: transparent;
+
+                Rectangle {
+                    x: (parent.width - 30px) / 2;
+                    y: 3px;
+                    width: 30px;
+                    height: 30px;
+                    border-radius: TwitchTheme.radius-sm;
+                    background: !root.auto-collapse && expand-touch.has-hover ? TwitchTheme.bg-hover : transparent;
+
+                    Image {
+                        x: 6px;
+                        y: 6px;
+                        width: 18px;
+                        height: 18px;
+                        source: @image-url("icons/expand-right.svg");
+                        colorize: root.auto-collapse ? TwitchTheme.text-muted : TwitchTheme.text-primary;
+                        image-fit: contain;
+                    }
+
+                    expand-touch := TouchArea {
+                        enabled: !root.auto-collapse;
+                        mouse-cursor: root.auto-collapse ? default : pointer;
+                        accessible-role: button;
+                        accessible-label: "Expandera sidopanel";
+                        clicked => { TwitchShell.sidebar-collapsed = false; }
+                    }
+                }
+            }
+
+            // Section 1: Kanaler du följer (only when logged in & non-empty)
+            if root.show-followed : VerticalLayout {
+                spacing: 0px;
+
+                if !root.is-collapsed : HorizontalLayout {
+                    height: 34px;
+                    padding-left: 10px;
+                    padding-right: 6px;
+                    alignment: stretch;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "Kanaler du följer";
+                        color: TwitchTheme.text-primary;
+                        font-family: TwitchTheme.font-family;
+                        font-size: 13px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    Rectangle {
+                        width: 28px;
+                        height: 28px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: TwitchTheme.radius-sm;
+                        background: col1-touch.has-hover ? TwitchTheme.bg-hover : transparent;
+
+                        Image {
+                            x: 5px;
+                            y: 5px;
+                            width: 18px;
+                            height: 18px;
+                            source: @image-url("icons/collapse-left.svg");
+                            colorize: TwitchTheme.text-primary;
+                            image-fit: contain;
+                        }
+
+                        col1-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            accessible-role: button;
+                            accessible-label: "Minimera sidopanel";
+                            clicked => { TwitchShell.sidebar-collapsed = true; }
+                        }
+                    }
+                }
+
+                for idx in root.followed-limit : SidebarChannelRow {
+                    channel: TwitchShell.followed[idx];
+                    collapsed: root.is-collapsed;
+                    clicked => {
+                        TwitchShell.open-channel(TwitchShell.followed[idx].login);
+                        root.channel-clicked(TwitchShell.followed[idx].login);
+                    }
+                }
+
+                if !root.is-collapsed && TwitchShell.followed.length > 8 : Rectangle {
+                    height: 28px;
+                    background: transparent;
+
+                    Text {
+                        x: 10px;
+                        y: 0px;
+                        height: parent.height;
+                        text: root.expanded-followed ? "Visa färre" : "Visa fler";
+                        color: more1-touch.has-hover ? TwitchTheme.link-hover : TwitchTheme.link;
+                        font-family: TwitchTheme.font-family;
+                        font-size: 12px;
+                        font-weight: 500;
+                        vertical-alignment: center;
+                    }
+
+                    more1-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        accessible-role: button;
+                        accessible-label: root.expanded-followed ? "Visa färre" : "Visa fler";
+                        clicked => { root.expanded-followed = !root.expanded-followed; }
+                    }
+                }
+            }
+
+            // Subtle divider between followed and recommended when collapsed
+            if root.is-collapsed && root.show-followed && root.show-recommended : Rectangle {
+                height: 9px;
+                background: transparent;
+
+                Rectangle {
+                    x: 10px;
+                    y: 4px;
+                    width: parent.width - 20px;
+                    height: 1px;
+                    background: TwitchTheme.border-subtle;
+                }
+            }
+
+            // Section 2: Livekanaler (recommended)
+            if root.show-recommended : VerticalLayout {
+                spacing: 0px;
+
+                if !root.is-collapsed : HorizontalLayout {
+                    height: 34px;
+                    padding-left: 10px;
+                    padding-right: 6px;
+                    padding-top: root.show-followed ? 6px : 0px;
+                    alignment: stretch;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "Livekanaler";
+                        color: TwitchTheme.text-primary;
+                        font-family: TwitchTheme.font-family;
+                        font-size: 13px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    if !root.show-followed : Rectangle {
+                        width: 28px;
+                        height: 28px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: TwitchTheme.radius-sm;
+                        background: col2-touch.has-hover ? TwitchTheme.bg-hover : transparent;
+
+                        Image {
+                            x: 5px;
+                            y: 5px;
+                            width: 18px;
+                            height: 18px;
+                            source: @image-url("icons/collapse-left.svg");
+                            colorize: TwitchTheme.text-primary;
+                            image-fit: contain;
+                        }
+
+                        col2-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            accessible-role: button;
+                            accessible-label: "Minimera sidopanel";
+                            clicked => { TwitchShell.sidebar-collapsed = true; }
+                        }
+                    }
+                }
+
+                for idx in root.recommended-limit : SidebarChannelRow {
+                    channel: TwitchShell.recommended[idx];
+                    collapsed: root.is-collapsed;
+                    clicked => {
+                        TwitchShell.open-channel(TwitchShell.recommended[idx].login);
+                        root.channel-clicked(TwitchShell.recommended[idx].login);
+                    }
+                }
+
+                if !root.is-collapsed && TwitchShell.recommended.length > 10 : Rectangle {
+                    height: 28px;
+                    background: transparent;
+
+                    Text {
+                        x: 10px;
+                        y: 0px;
+                        height: parent.height;
+                        text: root.expanded-recommended ? "Visa färre" : "Visa fler";
+                        color: more2-touch.has-hover ? TwitchTheme.link-hover : TwitchTheme.link;
+                        font-family: TwitchTheme.font-family;
+                        font-size: 12px;
+                        font-weight: 500;
+                        vertical-alignment: center;
+                    }
+
+                    more2-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        accessible-role: button;
+                        accessible-label: root.expanded-recommended ? "Visa färre" : "Visa fler";
+                        clicked => { root.expanded-recommended = !root.expanded-recommended; }
+                    }
+                }
+            }
+        }
+    }
+
+    // Subtle right hairline
+    if root.has-any-items : Rectangle {
+        x: parent.width - 1px;
+        y: 0px;
+        width: 1px;
+        height: parent.height;
+        background: TwitchTheme.border-divider;
+    }
+}

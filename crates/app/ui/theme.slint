@@ -1,0 +1,76 @@
+export struct TabInfo {
+    id: int,
+    title: string,
+    favicon: image,
+    has-favicon: bool,
+    loading: bool,
+    audible: bool,
+    muted: bool,
+    native: bool,
+}
+
+export enum PageKind {
+    web,
+    new-tab,
+    video,
+    error,
+    twitch-channel,
+    twitch-home,
+    history,
+    bookmarks,
+    settings,
+    downloads,
+}
+
+export global Theme {
+    // Core dark surfaces (Brave/Chromium-inspired dark palette, no third-party branding)
+    out property <color> bg-window: #1e1f22;         // Window frame, tab strip backdrop, content canvas
+    out property <color> bg-surface: #2b2d31;        // Shared active tab + toolbar surface
+    out property <color> bg-surface-hover: #35383f;  // Interactive hover on surface
+    out property <color> bg-surface-active: #3f434c; // Interactive press on surface
+    out property <color> bg-tab-hover: #26282c;      // Inactive tab hover
+    out property <color> bg-input: #1b1c1f;          // Recessed address bar / search input
+    out property <color> bg-input-hover: #212328;    // Recessed input hover
+    out property <color> bg-input-focus: #16171a;    // Recessed input focused
+    out property <color> bg-card: #26282d;           // Elevated card (new-tab tiles, error card)
+    out property <color> bg-card-hover: #30333a;     // Elevated card hover
+    out property <color> bg-badge: #202226;          // Compact RAM badge fill
+    out property <color> bg-badge-hover: #24262b;    // RAM badge hover
+
+    // Behind every video area of our own pages (native video is a child window on top of it).
+    out property <color> video-bg: #000000;
+
+    // Accent
+    out property <color> accent: #fb542b;
+    out property <color> accent-hover: #ff6944;
+    out property <color> accent-pressed: #dc431e;
+
+    // Text
+    out property <color> text-primary: #f2f3f5;
+    out property <color> text-secondary: #b5bac1;
+    out property <color> text-muted: #80848e;
+    out property <color> text-disabled: #555963;
+
+    // Borders & dividers
+    out property <color> border-subtle: #363941;
+    out property <color> border-strong: #494d58;
+    out property <color> divider-chrome: #151619;
+    out property <color> divider-tab: #34373e;
+
+    // Semantic / window buttons
+    out property <color> win-close-hover: #e81123;
+    out property <color> win-close-pressed: #b80d1c;
+    out property <color> secure-icon: #8ec59e;
+
+    // Typography
+    out property <string> font-family: "Segoe UI";
+
+    // Dimensions
+    out property <length> tab-strip-height: 40px;
+    out property <length> toolbar-height: 44px;
+    out property <length> bookmark-bar-height: 30px;
+    out property <length> win-btn-width: 46px;
+    out property <length> radius-sm: 6px;
+    out property <length> radius-md: 8px;
+    out property <length> radius-pill: 16px;
+}

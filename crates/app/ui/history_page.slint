@@ -1,0 +1,666 @@
+import { NativeLinkArea } from "native_link.slint";
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+export enum HistoryClearRange {
+    last-hour,
+    today,
+    all,
+}
+
+export struct HistoryRow {
+    is-header: bool,
+    day-label: string,
+    time-text: string,
+    title: string,
+    url: string,
+    display-url: string,
+}
+
+component RangePill inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 30px;
+    border-radius: 6px;
+    background: root.active
+        ? Theme.bg-surface-active
+        : (touch.pressed
+            ? Theme.bg-surface-active
+            : (touch.has-hover ? Theme.bg-surface-hover : Theme.bg-input));
+    border-width: 1px;
+    border-color: root.active ? Theme.accent : Theme.border-subtle;
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            color: root.active ? #ffffff : Theme.text-secondary;
+            font-family: Theme.font-family;
+            font-size: 12.5px;
+            font-weight: root.active ? 600 : 400;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        accessible-role: button;
+        accessible-label: root.label;
+        clicked => { root.clicked(); }
+    }
+}
+
+component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <image> icon;
+    in property <bool> has-icon: false;
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    callback clicked();
+
+    height: 32px;
+    border-radius: 7px;
+    background: root.danger
+        ? (touch.pressed ? #a82020 : (touch.has-hover ? #d93636 : #c22d2d))
+        : (root.primary
+            ? (touch.pressed ? Theme.accent-pressed : (touch.has-hover ? Theme.accent-hover : Theme.accent))
+            : (touch.pressed
+                ? Theme.bg-surface-active
+                : (touch.has-hover ? Theme.bg-surface-hover : Theme.bg-surface)));
+    border-width: (root.primary || root.danger) ? 0px : 1px;
+    border-color: touch.has-hover ? Theme.border-strong : Theme.border-subtle;
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 6px;
+        alignment: center;
+
+        if root.has-icon : Image {
+            y: (parent.height - self.height) / 2;
+            width: 14px;
+            height: 14px;
+            source: root.icon;
+            colorize: (root.primary || root.danger) ? #ffffff : Theme.text-secondary;
+            image-fit: contain;
+        }
+
+        Text {
+            text: root.label;
+            color: (root.primary || root.danger) ? #ffffff : Theme.text-primary;
+            font-family: Theme.font-family;
+            font-size: 12.5px;
+            font-weight: (root.primary || root.danger) ? 600 : 500;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        accessible-role: button;
+        accessible-label: root.label;
+        clicked => { root.clicked(); }
+    }
+}
+
+component HistoryItemRow inherits Rectangle {
+    in property <HistoryRow> entry;
+    callback open-url(string);
+    callback delete-url(string);
+
+
+    height: root.entry.is-header ? 36px : 48px;
+    background: transparent;
+
+    // Day group header row
+    if root.entry.is-header : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: max(0px, parent.width - 10px);
+        height: parent.height;
+        background: transparent;
+
+        Text {
+            x: 4px;
+            y: 12px;
+            width: parent.width - 8px;
+            height: 20px;
+            text: root.entry.day-label;
+            color: Theme.text-secondary;
+            font-family: Theme.font-family;
+            font-size: 12.5px;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        Rectangle {
+            x: 0px;
+            y: parent.height - 1px;
+            width: parent.width;
+            height: 1px;
+            background: Theme.border-subtle;
+        }
+    }
+
+    // Individual visit row
+    if !root.entry.is-header : Rectangle {
+        x: 0px;
+        y: 2px;
+        width: max(0px, parent.width - 10px);
+        height: parent.height - 4px;
+        border-radius: Theme.radius-sm;
+        background: row-touch.pressed
+            ? Theme.bg-surface-active
+            : ((row-touch.has-hover || del-touch.has-hover) ? Theme.bg-surface : transparent);
+
+        row-touch := NativeLinkArea {
+            destination: root.entry.url;
+            mouse-cursor: pointer;
+            accessible-role: button;
+            accessible-label: root.entry.title + " — " + root.entry.display-url;
+            activate => { root.open-url(root.entry.url); }
+        }
+
+        // Visit timestamp (HH:MM)
+        Text {
+            x: 10px;
+            y: 0px;
+            width: 42px;
+            height: parent.height;
+            text: root.entry.time-text;
+            color: Theme.text-muted;
+            font-family: Theme.font-family;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+
+        // Subtle site icon
+        Rectangle {
+            x: 56px;
+            y: (parent.height - 24px) / 2;
+            width: 24px;
+            height: 24px;
+            border-radius: 12px;
+            background: Theme.bg-card;
+
+            Image {
+                x: 5px;
+                y: 5px;
+                width: 14px;
+                height: 14px;
+                source: @image-url("icons/globe.svg");
+                colorize: Theme.text-muted;
+                image-fit: contain;
+            }
+        }
+
+        // Title + muted display URL
+        Rectangle {
+            x: 90px;
+            y: 4px;
+            width: max(0px, parent.width - 134px);
+            height: parent.height - 8px;
+            clip: true;
+
+            Text {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: 19px;
+                text: root.entry.title;
+                color: Theme.text-primary;
+                font-family: Theme.font-family;
+                font-size: 13px;
+                font-weight: 500;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            Text {
+                x: 0px;
+                y: 19px;
+                width: parent.width;
+                height: 16px;
+                text: root.entry.display-url;
+                color: Theme.text-muted;
+                font-family: Theme.font-family;
+                font-size: 11.5px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        // Row delete button
+        Rectangle {
+            x: parent.width - 34px;
+            y: (parent.height - 26px) / 2;
+            width: 26px;
+            height: 26px;
+            border-radius: 6px;
+            background: del-touch.pressed
+                ? Theme.bg-surface-active
+                : (del-touch.has-hover ? Theme.bg-card-hover : transparent);
+
+            Image {
+                x: 6px;
+                y: 6px;
+                width: 14px;
+                height: 14px;
+                source: @image-url("icons/trash.svg");
+                colorize: del-touch.has-hover ? #ff6b6b : Theme.text-muted;
+                image-fit: contain;
+            }
+
+            del-touch := TouchArea {
+                mouse-cursor: pointer;
+                accessible-role: button;
+                accessible-label: "Ta bort post ur historiken";
+                clicked => { root.delete-url(root.entry.url); }
+            }
+        }
+    }
+}
+
+export component HistoryPage inherits Rectangle {
+    in property <[HistoryRow]> rows: [];
+    in-out property <string> search-query: "";
+    in property <int> total-count: 0;
+    in property <string> error-message: "";
+    in-out property <bool> clear-panel-open: false;
+    in-out property <HistoryClearRange> clear-range: HistoryClearRange.last-hour;
+    in-out property <bool> clear-confirm-armed: false;
+    in property <int> focus-search-seq: 0;
+
+    changed focus-search-seq => {
+        if (root.focus-search-seq > 0) {
+            search-input.focus();
+        }
+    }
+
+    callback search-changed(string);
+    callback open-url(string);
+    callback delete-url(string);
+    callback clear-history(HistoryClearRange);
+
+    public function focus-search() {
+        search-input.focus();
+    }
+
+    background: Theme.bg-window;
+
+    HorizontalLayout {
+        alignment: center;
+        padding-left: 24px;
+        padding-right: 24px;
+        padding-top: 22px;
+        padding-bottom: 16px;
+
+        VerticalLayout {
+            width: min(860px, max(420px, root.width - 48px));
+            spacing: 14px;
+
+            // Header bar
+            HorizontalLayout {
+                spacing: 12px;
+                alignment: stretch;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: start;
+                    horizontal-stretch: 1;
+
+                    Rectangle {
+                        y: (parent.height - self.height) / 2;
+                        width: 32px;
+                        height: 32px;
+                        border-radius: 8px;
+                        background: Theme.bg-card;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+
+                        Image {
+                            x: 8px;
+                            y: 8px;
+                            width: 16px;
+                            height: 16px;
+                            source: @image-url("icons/clock.svg");
+                            colorize: Theme.accent;
+                            image-fit: contain;
+                        }
+                    }
+
+                    Text {
+                        text: "Historik";
+                        color: Theme.text-primary;
+                        font-family: Theme.font-family;
+                        font-size: 21px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+
+                    if root.total-count > 0 : Rectangle {
+                        y: (parent.height - self.height) / 2;
+                        height: 22px;
+                        width: count-lbl.preferred-width + 16px;
+                        border-radius: 11px;
+                        background: Theme.bg-badge;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+
+                        count-lbl := Text {
+                            text: root.total-count + (root.total-count == 1 ? " sida" : " sidor");
+                            color: Theme.text-muted;
+                            font-family: Theme.font-family;
+                            font-size: 11.5px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                ActionButton {
+                    y: (parent.height - self.height) / 2;
+                    label: "Rensa historik";
+                    icon: @image-url("icons/trash.svg");
+                    has-icon: true;
+                    clicked => {
+                        root.clear-panel-open = !root.clear-panel-open;
+                        root.clear-confirm-armed = false;
+                    }
+                }
+            }
+
+            // In-page "Rensa historik" period picker + confirmation step
+            if root.clear-panel-open : Rectangle {
+                border-radius: 10px;
+                background: Theme.bg-card;
+                border-width: 1px;
+                border-color: root.clear-confirm-armed ? #a83c3c : Theme.border-strong;
+
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 12px;
+
+                    VerticalLayout {
+                        spacing: 3px;
+
+                        Text {
+                            text: root.clear-confirm-armed ? "Bekräfta rensning av historik" : "Rensa webbhistorik";
+                            color: Theme.text-primary;
+                            font-family: Theme.font-family;
+                            font-size: 14px;
+                            font-weight: 600;
+                        }
+
+                        Text {
+                            text: root.clear-confirm-armed
+                                ? (root.clear-range == HistoryClearRange.last-hour
+                                    ? "Besök från den senaste timmen tas bort permanent. Det går inte att ångra."
+                                    : (root.clear-range == HistoryClearRange.today
+                                        ? "Alla besök från idag tas bort permanent. Det går inte att ångra."
+                                        : "All sparad historik tas bort permanent från den här datorn. Det går inte att ångra."))
+                                : "Välj vilken tidsperiod som ska rensas:";
+                            color: Theme.text-secondary;
+                            font-family: Theme.font-family;
+                            font-size: 12.5px;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+
+                        RangePill {
+                            label: "Senaste timmen";
+                            active: root.clear-range == HistoryClearRange.last-hour;
+                            clicked => {
+                                root.clear-range = HistoryClearRange.last-hour;
+                                root.clear-confirm-armed = false;
+                            }
+                        }
+
+                        RangePill {
+                            label: "Idag";
+                            active: root.clear-range == HistoryClearRange.today;
+                            clicked => {
+                                root.clear-range = HistoryClearRange.today;
+                                root.clear-confirm-armed = false;
+                            }
+                        }
+
+                        RangePill {
+                            label: "Allt";
+                            active: root.clear-range == HistoryClearRange.all;
+                            clicked => {
+                                root.clear-range = HistoryClearRange.all;
+                                root.clear-confirm-armed = false;
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+
+                        ActionButton {
+                            label: root.clear-confirm-armed ? "Tillbaka" : "Avbryt";
+                            clicked => {
+                                if (root.clear-confirm-armed) {
+                                    root.clear-confirm-armed = false;
+                                } else {
+                                    root.clear-panel-open = false;
+                                }
+                            }
+                        }
+
+                        if !root.clear-confirm-armed : ActionButton {
+                            label: "Fortsätt…";
+                            primary: true;
+                            clicked => {
+                                root.clear-confirm-armed = true;
+                            }
+                        }
+
+                        if root.clear-confirm-armed : ActionButton {
+                            label: "Ja, rensa nu";
+                            danger: true;
+                            clicked => {
+                                root.clear-confirm-armed = false;
+                                root.clear-panel-open = false;
+                                root.clear-history(root.clear-range);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Saving or clearing failed (disk full, locked file)
+            if root.error-message != "" : Text {
+                text: root.error-message;
+                color: #ff8a80;
+                font-family: Theme.font-family;
+                font-size: 12.5px;
+                wrap: word-wrap;
+            }
+
+            // Search input
+            Rectangle {
+                height: 38px;
+                border-radius: 9px;
+                background: search-input.has-focus ? Theme.bg-input-focus : Theme.bg-input;
+                border-width: search-input.has-focus ? 2px : 1px;
+                border-color: search-input.has-focus
+                    ? Theme.accent
+                    : (search-hover.has-hover ? Theme.border-strong : Theme.border-subtle);
+
+                search-hover := TouchArea {
+                    enabled: !search-input.has-focus;
+                    mouse-cursor: text;
+                    clicked => { search-input.focus(); }
+                }
+
+                Image {
+                    x: 12px;
+                    y: (parent.height - 15px) / 2;
+                    width: 15px;
+                    height: 15px;
+                    source: @image-url("icons/search.svg");
+                    colorize: search-input.has-focus ? Theme.accent : Theme.text-muted;
+                    image-fit: contain;
+                }
+
+                if root.search-query == "" : Text {
+                    x: 36px;
+                    y: 0px;
+                    width: max(0px, parent.width - 68px);
+                    height: parent.height;
+                    text: "Sök i historiken…";
+                    color: Theme.text-muted;
+                    font-family: Theme.font-family;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                FocusScope {
+                    x: 36px;
+                    y: 0px;
+                    width: max(0px, parent.width - 68px);
+                    height: parent.height;
+
+                    key-pressed(ev) => {
+                        if (ev.text == Key.Escape) {
+                            if (root.search-query != "") {
+                                root.search-query = "";
+                                root.search-changed("");
+                            } else {
+                                search-input.clear-focus();
+                            }
+                            return accept;
+                        }
+                        return reject;
+                    }
+
+                    search-input := TextInput {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        text <=> root.search-query;
+                        color: Theme.text-primary;
+                        selection-background-color: Theme.accent;
+                        selection-foreground-color: #ffffff;
+                        font-family: Theme.font-family;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                        single-line: true;
+                        accessible-role: text-input;
+                        accessible-label: "Sök i historiken";
+
+                        edited => {
+                            root.search-changed(self.text);
+                        }
+                    }
+                }
+
+                if root.search-query != "" : Rectangle {
+                    x: parent.width - 30px;
+                    y: (parent.height - 22px) / 2;
+                    width: 22px;
+                    height: 22px;
+                    border-radius: 5px;
+                    background: clear-q-touch.has-hover ? Theme.bg-surface-hover : transparent;
+
+                    Image {
+                        x: 5px;
+                        y: 5px;
+                        width: 12px;
+                        height: 12px;
+                        source: @image-url("icons/close.svg");
+                        colorize: Theme.text-secondary;
+                        image-fit: contain;
+                    }
+
+                    clear-q-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        accessible-role: button;
+                        accessible-label: "Rensa sökfält";
+                        clicked => {
+                            root.search-query = "";
+                            root.search-changed("");
+                        }
+                    }
+                }
+            }
+
+            // Virtualised history list or empty state
+            if root.rows.length == 0 : Rectangle {
+                vertical-stretch: 1;
+                background: transparent;
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 10px;
+
+                    HorizontalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 44px;
+                            height: 44px;
+                            border-radius: 22px;
+                            background: Theme.bg-card;
+
+                            Image {
+                                x: 12px;
+                                y: 12px;
+                                width: 20px;
+                                height: 20px;
+                                source: @image-url("icons/clock.svg");
+                                colorize: Theme.text-muted;
+                                image-fit: contain;
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: root.search-query != ""
+                            ? "Inga träffar för \"" + root.search-query + "\""
+                            : "Ingen historik att visa";
+                        color: Theme.text-primary;
+                        font-family: Theme.font-family;
+                        font-size: 15px;
+                        font-weight: 500;
+                        horizontal-alignment: center;
+                    }
+
+                    Text {
+                        text: root.search-query != ""
+                            ? "Prova ett annat sökord eller rensa filtret."
+                            : "Besökta webbsidor visas här grupperade per dag.";
+                        color: Theme.text-muted;
+                        font-family: Theme.font-family;
+                        font-size: 12.5px;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+
+            if root.rows.length > 0 : ListView {
+                vertical-stretch: 1;
+
+                for item in root.rows : HistoryItemRow {
+                    entry: item;
+                    open-url(u) => { root.open-url(u); }
+                    delete-url(u) => { root.delete-url(u); }
+                }
+            }
+        }
+    }
+}
