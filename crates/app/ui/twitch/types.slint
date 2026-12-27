@@ -71,6 +71,7 @@ export struct StreamCardInfo {
 export struct SidebarChannel {
     login: string,
     name: string,
+    title: string,
     game: string,
     viewers: string,
     live: bool,
@@ -132,6 +133,10 @@ export global TwitchShell {
     callback open-as-web();
     callback login();
     callback logout();
+    // Sidebar hover card: section (0 = followed, 1 = recommended), row index, sidebar right x, row y, row height, collapsed.
+    callback sidebar-row-hovered(int, int, length, length, length, bool);
+    callback sidebar-row-unhovered(int, int);
+    callback sidebar-hover-clear();
 }
 
 export global TwitchLogin {
@@ -156,8 +161,10 @@ export global TwitchChannel {
     in property <string> game: "";
     in property <string> viewers: "";
     in property <string> uptime: "";
+    in property <[string]> uptime-chars: [];
     in property <image> avatar;
     in property <bool> has-avatar: false;
+    in-out property <length> avatar-size: 64px;
     in property <[QualityOption]> qualities;
     in property <string> quality-id: "";
     in property <bool> paused: false;
@@ -288,11 +295,19 @@ export global TwitchHome {
     in property <bool> can-load-more: false;
     // Changes when the lists show another tab or page: visible cards report themselves again.
     in property <int> image-session: 0;
+    // Exact drawn logical image sizes reported from the layout so images are scaled once to physical pixels.
+    in-out property <length> card-thumb-w: 296px;
+    in-out property <length> card-thumb-h: 167px;
+    in-out property <length> featured-thumb-w: 540px;
+    in-out property <length> featured-thumb-h: 304px;
+    in-out property <length> cat-art-w: 174px;
+    in-out property <length> cat-art-h: 232px;
 
     callback refresh();
     callback load-more();
     // A card is (about to be) on screen: kind 0 = stream, 1 = category; columns of its grid.
     callback image-wanted(int, int, int);
+    callback card-sizes-changed();
 }
 
 // Reusable animated spinner: ONLY instantiate inside `if loading` so idle CPU stays 0 %.
@@ -319,7 +334,7 @@ export component TwitchSpinner inherits Rectangle {
     }
 }
 
-// Twitch-style 30px pill button (primary purple or secondary dark surface).
+// Twitch-style 32px pill button (primary purple or secondary dark surface).
 export component TwitchActionButton inherits Rectangle {
     in property <string> destination;
     in property <bool> force-web;
@@ -349,9 +364,9 @@ export component TwitchActionButton inherits Rectangle {
         alignment: center;
 
         if root.has-icon : Image {
-            width: 15px;
-            height: 15px;
-            y: (parent.height - self.height) / 2;
+            width: 16px;
+            height: 16px;
+            y: 8px;
             source: root.icon;
             colorize: #ffffff;
             image-fit: contain;
@@ -361,7 +376,7 @@ export component TwitchActionButton inherits Rectangle {
             text: root.label;
             color: TwitchTheme.text-primary;
             font-family: TwitchTheme.font-family;
-            font-size: 13px;
+            font-size: 14px;
             font-weight: 600;
             vertical-alignment: center;
         }
@@ -382,19 +397,19 @@ export component TwitchActionButton inherits Rectangle {
 export component TwitchTagPill inherits Rectangle {
     in property <string> label;
 
-    height: 20px;
-    border-radius: 10px;
+    height: 22px;
+    border-radius: 11px;
     background: tag-touch.has-hover ? TwitchTheme.bg-tag-hover : TwitchTheme.bg-tag;
     horizontal-stretch: 0;
 
     HorizontalLayout {
-        padding-left: 8px;
-        padding-right: 8px;
+        padding-left: 10px;
+        padding-right: 10px;
         alignment: center;
 
         Text {
             text: root.label;
-            color: TwitchTheme.text-secondary;
+            color: TwitchTheme.text-primary;
             font-family: TwitchTheme.font-family;
             font-size: 12px;
             font-weight: 600;
@@ -407,7 +422,7 @@ export component TwitchTagPill inherits Rectangle {
     }
 }
 
-// Reusable circular avatar with clean coloured fallback when no image is loaded.
+// Reusable circular avatar. Loaded avatars carry an anti-aliased circular alpha mask at exact physical pixels.
 export component TwitchAvatar inherits Rectangle {
     in property <image> avatar;
     in property <bool> has-avatar: false;
@@ -417,9 +432,9 @@ export component TwitchAvatar inherits Rectangle {
 
     width: root.size;
     height: root.size;
-    border-radius: root.size / 2;
-    background: TwitchTheme.bg-button-secondary;
-    clip: true;
+    border-radius: root.has-avatar ? 0px : root.size / 2;
+    background: root.has-avatar ? transparent : TwitchTheme.bg-button-secondary;
+    clip: !root.has-avatar;
 
     if root.has-avatar : Image {
         x: 0px;
@@ -427,7 +442,7 @@ export component TwitchAvatar inherits Rectangle {
         width: parent.width;
         height: parent.height;
         source: root.avatar;
-        image-fit: cover;
+        image-fit: fill;
         opacity: root.dimmed ? 0.5 : 1.0;
     }
 
@@ -440,10 +455,11 @@ export component TwitchAvatar inherits Rectangle {
         opacity: root.dimmed ? 0.5 : 1.0;
 
         Image {
-            x: (parent.width - parent.width * 0.56) / 2;
-            y: (parent.height - parent.height * 0.56) / 2;
-            width: parent.width * 0.56;
-            height: parent.height * 0.56;
+            property <length> icon-sz: round(parent.width * 0.56 / 1px) * 1px;
+            x: floor((parent.width - icon-sz) / 2 / 1px) * 1px;
+            y: floor((parent.height - icon-sz) / 2 / 1px) * 1px;
+            width: icon-sz;
+            height: icon-sz;
             source: @image-url("icons/user.svg");
             colorize: TwitchTheme.link;
             image-fit: contain;

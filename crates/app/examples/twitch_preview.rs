@@ -1464,6 +1464,7 @@ fn build_sidebar_channels() -> (Vec<SidebarChannel>, Vec<SidebarChannel>) {
         .map(|(i, (login, name, game, viewers, live))| SidebarChannel {
             login: (*login).into(),
             name: (*name).into(),
+            title: "".into(),
             game: (*game).into(),
             viewers: (*viewers).into(),
             live: *live,
@@ -1478,6 +1479,7 @@ fn build_sidebar_channels() -> (Vec<SidebarChannel>, Vec<SidebarChannel>) {
         .map(|(i, (login, name, game, viewers, live))| SidebarChannel {
             login: (*login).into(),
             name: (*name).into(),
+            title: "".into(),
             game: (*game).into(),
             viewers: (*viewers).into(),
             live: *live,

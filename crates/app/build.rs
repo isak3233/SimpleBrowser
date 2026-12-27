@@ -20,6 +20,8 @@ fn main() {
     println!("cargo:rerun-if-changed=ui/twitch/chat.slint");
     println!("cargo:rerun-if-changed=ui/twitch/channel_page.slint");
     println!("cargo:rerun-if-changed=ui/twitch/home_page.slint");
+    println!("cargo:rerun-if-changed=ui/twitch/hover_card.slint");
+    println!("cargo:rerun-if-changed=ui/twitch/icons/twitch-logo.svg");
     println!("cargo:rerun-if-changed=ui/fonts/Inter-Regular.ttf");
     println!("cargo:rerun-if-changed=ui/fonts/Inter-SemiBold.ttf");
     println!("cargo:rerun-if-changed=ui/fonts/Inter-Bold.ttf");

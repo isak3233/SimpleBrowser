@@ -24,7 +24,7 @@ use windows_core::{HSTRING, Interface, PWSTR};
 
 use crate::twitch::{AccountView, TwitchController};
 use crate::twitch_login::{self, Redirect, Secret};
-use crate::twitch_util::format_viewers_sv;
+use crate::twitch_util::format_short_sv;
 use crate::twitch_vault::{self, Saved, WebSaved};
 use crate::{
     EmoteItem, MainWindow, SidebarChannel, TwitchChannel, TwitchLogin, TwitchLoginState,
@@ -41,7 +41,6 @@ const FOLLOWING_VIEW_MAX: usize = 30;
 const EMOTE_LIST_MAX: usize = 2000;
 /// Images are kept for at most this many picker tiles.
 const EMOTE_IMAGES_MAX: i32 = 200;
-const AVATAR_DIM: (u32, u32) = (70, 70);
 const EMOTE_DIM: (u32, u32) = (56, 56);
 const WORKER_STACK_SIZE: usize = 256 * 1024;
 const FOLLOW_ERROR_SHOWN: Duration = Duration::from_secs(8);
@@ -1503,8 +1502,9 @@ impl TwitchAccount {
             .map(|c| SidebarChannel {
                 login: c.login.as_str().into(),
                 name: c.display_name.as_str().into(),
+                title: c.title.as_str().into(),
                 game: c.game.as_str().into(),
-                viewers: format_viewers_sv(c.viewers).into(),
+                viewers: format_short_sv(c.viewers).into(),
                 live: c.live,
                 avatar: Image::default(),
                 has_avatar: false,
@@ -1555,7 +1555,7 @@ impl TwitchAccount {
                 continue;
             };
             if !row.has_avatar
-                && let Some(image) = self.twitch.account_image(url, AVATAR_DIM)
+                && let Some(image) = self.twitch.sidebar_avatar_image(url)
             {
                 row.avatar = image;
                 row.has_avatar = true;
@@ -1565,7 +1565,7 @@ impl TwitchAccount {
         let shell = ui.global::<TwitchShell>();
         if !shell.get_has_user_avatar()
             && let Some(url) = user_avatar
-            && let Some(image) = self.twitch.account_image(&url, AVATAR_DIM)
+            && let Some(image) = self.twitch.sidebar_avatar_image(&url)
         {
             shell.set_user_avatar(image);
             shell.set_has_user_avatar(true);

@@ -18,6 +18,7 @@ mod store;
 mod tabs;
 mod twitch;
 mod twitch_account;
+mod twitch_hover;
 mod twitch_integrity;
 mod twitch_login;
 mod twitch_util;
@@ -789,6 +790,9 @@ fn main() {
     selector = selector.with_winit_window_attributes_hook(move |mut attrs| {
         if crate::popup::is_popup_window(&attrs) {
             return crate::popup::apply_popup_window_attributes(attrs);
+        }
+        if crate::twitch_hover::is_hover_window(&attrs) {
+            return crate::twitch_hover::apply_hover_window_attributes(attrs);
         }
         // Slint asks for a transparent window, where everything painted with GDI (the area of a
         // starting video) is see-through down to the windows behind the browser.

@@ -345,7 +345,7 @@ impl HelixClient {
             let thumbnail_url = s
                 .thumbnail_url
                 .filter(|u| !u.is_empty())
-                .map(|u| u.replace("{width}", "440").replace("{height}", "248"));
+                .map(|u| u.replace("{width}", "640").replace("{height}", "360"));
             let avatar_url = avatars.get(&s.user_id).cloned();
             cards.push(StreamCard {
                 login,

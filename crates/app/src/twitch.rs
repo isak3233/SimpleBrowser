@@ -11,6 +11,7 @@ use rewards::ChannelRewards;
 #[path = "twitch_ads.rs"]
 mod ad_switching;
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -21,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use sb_twitch::{
     BadgeMap, Category, ChannelInfo, ChannelPoints, ChatConnection, ChatEvent, ChatMessage,
-    EmoteMap, Fragment, ImageLoader, Playback, Quality, RoomState, StreamCard, TwitchClient,
+    EmoteMap, Fragment, ImageLoader, Playback, Quality, ResizeMode, RoomState, StreamCard, TwitchClient,
     TwitchError, TwitchRoute, WebError, apply_third_party, emote_large_url,
     emote_provider_from_url, extract_chat_link, notice_text_sv, parse_irc_event, twitch_emote_url,
 };
@@ -31,6 +32,7 @@ use slint::{
 };
 
 use crate::twitch_account::AccountEvent;
+use crate::twitch_hover::{HoverAnchor, HoverCardController, HoverCardData};
 use crate::twitch_integrity::CachedIntegrity;
 use crate::twitch_login::Secret;
 use crate::adblock::trim_process_memory;
@@ -40,8 +42,9 @@ use crate::player::{
 };
 use crate::player_overlay::{OverlayAction, OverlayState};
 use crate::twitch_util::{
-    RetryDecision, SettingsWriter, StreamRetryState, TwitchSettings, format_uptime,
-    format_viewers_sv, match_preferred_quality, name_color_rgb, pick_quality, quality_label,
+    RetryDecision, SettingsWriter, StreamRetryState, TwitchSettings, format_short_sv,
+    format_uptime, format_viewers_sv, match_preferred_quality, name_color_rgb, pick_quality,
+    quality_label,
 };
 use crate::web::PhysicalBounds;
 use crate::{
@@ -72,17 +75,16 @@ const EMOTE_DIM: (u32, u32) = (84, 28);
 const EMOTE_PREVIEW_DIM: (u32, u32) = (192, 64);
 const EMOTE_PREVIEW_CACHE_CAP: usize = 16;
 
-// Image sizes in logical pixels, as shown; `physical_size` scales them and caps at the source size.
+// Image sizes in logical pixels, as shown; `exact_physical_size` scales them to physical pixels.
+const TAB_AVATAR: f32 = 16.0;
 const SIDEBAR_AVATAR: f32 = 30.0;
 const CARD_AVATAR: f32 = 40.0;
 const FEATURED_AVATAR: f32 = 48.0;
 const CHANNEL_AVATAR: f32 = 64.0;
-const AVATAR_SOURCE: (u32, u32) = (70, 70);
 const CARD_THUMB: (f32, f32) = (296.0, 167.0);
-const FEATURED_THUMB: (f32, f32) = (560.0, 315.0);
-const THUMB_SOURCE: (u32, u32) = (440, 248);
-const BOX_ART: (f32, f32) = (180.0, 240.0);
-const BOX_ART_SOURCE: (u32, u32) = (285, 380);
+const FEATURED_THUMB: (f32, f32) = (540.0, 304.0);
+const BOX_ART: (f32, f32) = (174.0, 232.0);
+const CATEGORY_HERO_ART: (f32, f32) = (132.0, 176.0);
 
 /// Cards that keep their images, more than any window shows at once; the longest unseen go first.
 const STREAM_IMAGE_CAP: usize = 40;
@@ -131,6 +133,20 @@ pub enum TwitchEvent {
         index: i32,
         columns: i32,
     },
+    CardSizesChanged,
+    SidebarRowHovered {
+        section: i32,
+        index: i32,
+        sidebar_right: f32,
+        row_y: f32,
+        row_height: f32,
+        collapsed: bool,
+    },
+    SidebarRowUnhovered {
+        section: i32,
+        index: i32,
+    },
+    SidebarHoverClear,
 
     /// A control in the player overlay of the tab's video.
     Overlay(i32, OverlayAction),
@@ -536,6 +552,17 @@ pub fn wire_ui(ui: &MainWindow, post: EventPoster) {
     on!(TwitchHome.on_refresh() => E::HomeRefresh);
     on!(TwitchHome.on_load_more() => E::LoadMore);
     on!(TwitchHome.on_image_wanted(kind, index, columns) => E::ImageWanted { kind, index, columns });
+    on!(TwitchHome.on_card_sizes_changed() => E::CardSizesChanged);
+    on!(TwitchShell.on_sidebar_row_hovered(section, index, sidebar_right, row_y, row_height, collapsed) => E::SidebarRowHovered {
+        section,
+        index,
+        sidebar_right,
+        row_y,
+        row_height,
+        collapsed,
+    });
+    on!(TwitchShell.on_sidebar_row_unhovered(section, index) => E::SidebarRowUnhovered { section, index });
+    on!(TwitchShell.on_sidebar_hover_clear() => E::SidebarHoverClear);
 }
 
 /// Invokes a callback of the Twitch pages by name (test scripts).
@@ -557,6 +584,19 @@ pub fn invoke_ui(ui: &MainWindow, action: &str, arg: &str) {
         "claim-points" => channel.invoke_claim_points(),
         "load-more" => home.invoke_load_more(),
         "collapse-sidebar" => shell.set_sidebar_collapsed(arg != "off"),
+        "hover-sidebar" => {
+            if let Ok(idx) = arg.parse::<i32>() {
+                if idx < 0 {
+                    shell.invoke_sidebar_hover_clear();
+                } else {
+                    let collapsed = shell.get_sidebar_collapsed();
+                    let sidebar_right = if collapsed { 50.0 } else { 240.0 };
+                    let header_h = if collapsed { 36.0 } else { 34.0 };
+                    let row_y = ui.get_chrome_height() + 50.0 + 6.0 + header_h + (idx as f32) * 45.0;
+                    shell.invoke_sidebar_row_hovered(1, idx, sidebar_right, row_y, 45.0, collapsed);
+                }
+            }
+        }
         _ => eprintln!("script: unknown twitch-ui action '{action}'"),
     }
 }
@@ -604,7 +644,37 @@ fn tag_model(tags: &[String]) -> ModelRc<SharedString> {
     ModelRc::from(Rc::new(VecModel::from(tags)))
 }
 
+fn uptime_chars_model(uptime: &str) -> ModelRc<SharedString> {
+    let chars: Vec<SharedString> = uptime.chars().map(SharedString::from).collect();
+    ModelRc::from(Rc::new(VecModel::from(chars)))
+}
+
+/// Converts a logical pixel size to exact physical pixels at the given scale factor.
+fn exact_physical_size(logical: (f32, f32), scale: f32) -> (u32, u32) {
+    let scale = if scale.is_finite() {
+        scale.clamp(1.0, 4.0)
+    } else {
+        1.0
+    };
+    (
+        (logical.0 * scale).round().max(1.0) as u32,
+        (logical.1 * scale).round().max(1.0) as u32,
+    )
+}
+
+/// Requests a higher-resolution Twitch preview image when the featured hero exceeds 640px physical width.
+fn featured_thumb_url(url: &str, phys_w: u32) -> Cow<'_, str> {
+    if phys_w > 640 && url.ends_with("-640x360.jpg") {
+        Cow::Owned(format!("{}-854x480.jpg", &url[..url.len() - "-640x360.jpg".len()]))
+    } else {
+        Cow::Borrowed(url)
+    }
+}
+
 pub type EventPoster = Rc<dyn Fn(TwitchEvent)>;
+
+/// Width, height and fit an image was asked for.
+type RequestedSize = (u32, u32, ResizeMode);
 
 pub struct TwitchController {
     ui: Weak<MainWindow>,
@@ -621,11 +691,13 @@ pub struct TwitchController {
     settings_timer: RefCell<Timer>,
     settings_writer: SettingsWriter,
 
-    // Shared Slint image cache (one SharedPixelBuffer per unique (url, max_w, max_h))
-    slint_images: RefCell<HashMap<(String, u32, u32), CachedSlintImage>>,
+    // Shared Slint image cache (one SharedPixelBuffer per unique (url, max_w, max_h, mode))
+    slint_images: RefCell<HashMap<(String, u32, u32, ResizeMode), CachedSlintImage>>,
     pending_image_urls: RefCell<HashSet<String>>,
     /// Sizes asked for and not yet converted, by URL.
-    requested_images: RefCell<HashMap<String, Vec<(u32, u32)>>>,
+    requested_images: RefCell<HashMap<String, Vec<RequestedSize>>>,
+    /// Owned top-level sidebar hover card (shown above mpv video, lazily created).
+    hover: HoverCardController,
     /// Small bounded LRU cache of 2x/3x emote images loaded only on hover/click.
     emote_preview_cache: RefCell<VecDeque<(String, Image, u32, u32)>>,
     active_emote_preview_url: RefCell<Option<String>>,
@@ -702,6 +774,7 @@ impl TwitchController {
             slint_images: RefCell::new(HashMap::new()),
             pending_image_urls: RefCell::new(HashSet::new()),
             requested_images: RefCell::new(HashMap::new()),
+            hover: HoverCardController::new(),
             emote_preview_cache: RefCell::new(VecDeque::with_capacity(EMOTE_PREVIEW_CACHE_CAP)),
             active_emote_preview_url: RefCell::new(None),
             next_generation: Cell::new(1),
@@ -736,6 +809,14 @@ impl TwitchController {
             shown_order: Cell::new(0),
             ads: Default::default(),
         })
+    }
+
+    pub fn set_owner_hwnd(&self, hwnd: isize) {
+        self.hover.set_owner_hwnd(hwnd);
+    }
+
+    pub fn close_hover_for_exit(&self) {
+        self.hover.close_for_exit();
     }
 
     pub fn has_any_tabs(&self) -> bool {
@@ -976,6 +1057,7 @@ impl TwitchController {
     }
 
     pub fn on_tab_hidden(&self, tab_id: i32, next_is_twitch: bool) {
+        self.hover.hide();
         self.sync_settings_from_ui();
 
         // Only the window is hidden. Turning the video track off and on again makes mpv seek (audible
@@ -1125,6 +1207,7 @@ impl TwitchController {
         {
             return;
         }
+        self.hover.hide();
         self.sync_settings_from_ui();
         let removed_ch = self.channels.borrow_mut().remove(&tab_id);
         let removed_home = self.homes.borrow_mut().remove(&tab_id);
@@ -1237,6 +1320,7 @@ impl TwitchController {
 
     pub fn set_fullscreen_state(&self, active: bool, parent_hwnd: Option<isize>) {
         if active {
+            self.hover.hide();
             self.animation_timer.stop();
         }
         self.fullscreen_active.set(active);
@@ -1268,6 +1352,7 @@ impl TwitchController {
     }
 
     pub fn shutdown(&self) {
+        self.hover.close_for_exit();
         self.ads_clear();
         self.sync_settings_from_ui();
         self.flush_settings_now();
@@ -1297,6 +1382,7 @@ impl TwitchController {
     }
 
     fn teardown_all_resources(&self) {
+        self.hover.hide();
         self.ads_clear();
         self.flush_settings_now();
         self.settings_timer.borrow().stop();
@@ -1422,6 +1508,40 @@ impl TwitchController {
                 self.image_wanted(kind, index, columns);
                 Vec::new()
             }
+            TwitchEvent::CardSizesChanged => {
+                if let Some(tab_id) = self.active_tab_id.get()
+                    && self.homes.borrow().contains_key(&tab_id)
+                {
+                    self.sync_active_home_ui(tab_id, false);
+                }
+                Vec::new()
+            }
+            TwitchEvent::SidebarRowHovered {
+                section,
+                index,
+                sidebar_right,
+                row_y,
+                row_height,
+                collapsed,
+            } => {
+                self.handle_sidebar_row_hovered(
+                    section,
+                    index,
+                    sidebar_right,
+                    row_y,
+                    row_height,
+                    collapsed,
+                );
+                Vec::new()
+            }
+            TwitchEvent::SidebarRowUnhovered { section, index } => {
+                self.hover.unhover((section, index));
+                Vec::new()
+            }
+            TwitchEvent::SidebarHoverClear => {
+                self.hover.hide();
+                Vec::new()
+            }
             TwitchEvent::Overlay(tab_id, action) => {
                 self.handle_overlay_action(tab_id, action, parent_hwnd)
             }
@@ -1538,8 +1658,8 @@ impl TwitchController {
                 if let Some(sizes) = sizes
                     && self.active_tab_id.get().is_some()
                 {
-                    for (w, h) in sizes {
-                        self.get_or_request_image(&url, w, h);
+                    for (w, h, mode) in sizes {
+                        self.get_or_request_image_mode(&url, w, h, mode);
                     }
                 }
                 self.pending_image_urls.borrow_mut().insert(url);
@@ -1719,8 +1839,10 @@ impl TwitchController {
             && let Some(ui) = self.ui.upgrade()
             && let Some(ch) = self.channels.borrow().get(&aid)
         {
-            ui.global::<TwitchChannel>()
-                .set_uptime(SharedString::from(format_uptime(&ch.started_at).as_str()));
+            let uptime = format_uptime(&ch.started_at);
+            let tc = ui.global::<TwitchChannel>();
+            tc.set_uptime(SharedString::from(uptime.as_str()));
+            tc.set_uptime_chars(uptime_chars_model(&uptime));
         }
 
         let client = self.client.borrow().clone();
@@ -2065,6 +2187,8 @@ impl TwitchController {
             "collapsed": self.ui.upgrade().map(|ui| {
                 ui.global::<TwitchShell>().get_sidebar_collapsed()
             }),
+            "hover_visible": self.hover.is_visible(),
+            "hover_alive": self.hover.is_window_alive(),
         })
     }
 
@@ -2477,7 +2601,7 @@ impl TwitchController {
             match result {
                 Ok(info) => {
                     ch.display_name = info.display_name.clone();
-                    ch.followers = info.followers.map(format_viewers_sv).unwrap_or_default();
+                    ch.followers = info.followers.map(format_short_sv).unwrap_or_default();
                     ch.description = info.description.chars().take(MAX_DESCRIPTION_CHARS).collect();
                     ch.partner = info.partner;
                     ch.channel_id.clone_from(&info.id);
@@ -3058,14 +3182,18 @@ impl TwitchController {
     }
 
     fn build_sidebar_channel(&self, card: &StreamCard) -> SidebarChannel {
-        let (avatar, has_avatar) =
-            self.image_or_blank(card.avatar_url.as_deref(), self.avatar_size(SIDEBAR_AVATAR));
+        let (avatar, has_avatar) = self.image_or_blank_mode(
+            card.avatar_url.as_deref(),
+            self.avatar_size(SIDEBAR_AVATAR),
+            ResizeMode::Circle,
+        );
         SidebarChannel {
             login: SharedString::from(card.login.as_str()),
             name: SharedString::from(card.display_name.as_str()),
+            title: SharedString::from(card.title.as_str()),
             game: SharedString::from(card.game.as_str()),
             viewers: SharedString::from(if card.live {
-                format_viewers_sv(card.viewers)
+                format_short_sv(card.viewers)
             } else {
                 String::new()
             }),
@@ -3073,6 +3201,56 @@ impl TwitchController {
             avatar,
             has_avatar,
         }
+    }
+
+    fn handle_sidebar_row_hovered(
+        &self,
+        section: i32,
+        index: i32,
+        sidebar_right: f32,
+        row_y: f32,
+        row_height: f32,
+        collapsed: bool,
+    ) {
+        let Ok(idx) = usize::try_from(index) else {
+            self.hover.hide();
+            return;
+        };
+        let Some(ui) = self.ui.upgrade() else {
+            return;
+        };
+        let shell = ui.global::<TwitchShell>();
+        let row = if section == 0 {
+            shell.get_followed().row_data(idx)
+        } else {
+            shell.get_recommended().row_data(idx)
+        };
+        let Some(row) = row else {
+            self.hover.hide();
+            return;
+        };
+        let name = if row.name.is_empty() {
+            row.login.to_string()
+        } else {
+            row.name.to_string()
+        };
+        let data = HoverCardData {
+            name,
+            game: row.game.to_string(),
+            title: row.title.to_string(),
+            viewers: row.viewers.to_string(),
+            live: row.live,
+            collapsed,
+        };
+        self.hover.hover(
+            (section, index),
+            HoverAnchor {
+                sidebar_right,
+                row_y,
+                row_height,
+            },
+            data,
+        );
     }
 
     /// A card is on screen (or next to it): its images are loaded, and those of the cards that
@@ -3131,7 +3309,7 @@ impl TwitchController {
                 return;
             };
             if !with_images && let Some(url) = card.thumbnail_url.as_deref() {
-                self.slint_images.borrow_mut().retain(|(u, _, _), _| u != url);
+                self.slint_images.borrow_mut().retain(|(u, _, _, _), _| u != url);
             }
             self.home_model
                 .set_row_data(index, self.build_stream_card_info(&card, with_images));
@@ -3148,7 +3326,7 @@ impl TwitchController {
                 return;
             };
             if !with_images && let Some(url) = category.box_art_url.as_deref() {
-                self.slint_images.borrow_mut().retain(|(u, _, _), _| u != url);
+                self.slint_images.borrow_mut().retain(|(u, _, _, _), _| u != url);
             }
             self.category_model
                 .set_row_data(index, self.build_category_info(&category, with_images));
@@ -3476,18 +3654,22 @@ impl TwitchController {
             .collect();
 
         for (tab_id, url) in candidates {
-            if let Some((img, _, _)) = self.channel_avatar(&url) {
+            if let Some((tab_img, _, _)) = self.tab_avatar(&url) {
                 if let Some(ch) = self.channels.borrow_mut().get_mut(&tab_id) {
                     ch.avatar_applied = true;
                 }
-                if self.active_tab_id.get() == Some(tab_id)
-                    && let Some(ui) = self.ui.upgrade()
-                {
-                    let tc = ui.global::<TwitchChannel>();
-                    tc.set_avatar(img.clone());
-                    tc.set_has_avatar(true);
-                }
-                actions.push(TwitchAction::SetTabAvatar { tab_id, image: img });
+                actions.push(TwitchAction::SetTabAvatar {
+                    tab_id,
+                    image: tab_img,
+                });
+            }
+            if self.active_tab_id.get() == Some(tab_id)
+                && let Some((img, _, _)) = self.channel_avatar(&url)
+                && let Some(ui) = self.ui.upgrade()
+            {
+                let tc = ui.global::<TwitchChannel>();
+                tc.set_avatar(img);
+                tc.set_has_avatar(true);
             }
         }
         actions
@@ -3520,13 +3702,17 @@ impl TwitchController {
                         .is_some_and(|c| ready(&c.box_art_url))
                 })
                 .collect();
-            let header = home
-                .featured()
-                .is_some_and(|c| ready(&c.thumbnail_url) || ready(&c.avatar_url))
-                || home
-                    .category
-                    .as_ref()
-                    .is_some_and(|c| ready(&c.box_art_url));
+            let header = home.featured().is_some_and(|c| {
+                ready(&c.thumbnail_url)
+                    || ready(&c.avatar_url)
+                    || c.thumbnail_url.as_deref().is_some_and(|u| {
+                        let hi = featured_thumb_url(u, 854);
+                        ready_urls.contains(hi.as_ref())
+                    })
+            }) || home
+                .category
+                .as_ref()
+                .is_some_and(|c| ready(&c.box_art_url));
             (streams, categories, header)
         };
 
@@ -3630,6 +3816,7 @@ impl TwitchController {
         tc.set_game(SharedString::from(game.as_str()));
         tc.set_viewers(SharedString::from(viewers.as_str()));
         tc.set_uptime(SharedString::from(uptime.as_str()));
+        tc.set_uptime_chars(uptime_chars_model(&uptime));
         tc.set_qualities(ModelRc::from(Rc::new(VecModel::from(quals))));
         tc.set_quality_id(SharedString::from(quality_id.as_str()));
         tc.set_paused(paused);
@@ -3645,15 +3832,20 @@ impl TwitchController {
 
         if let Some(url) = avatar_url {
             if let Some((img, _, _)) = self.channel_avatar(&url) {
-                tc.set_avatar(img.clone());
+                tc.set_avatar(img);
                 tc.set_has_avatar(true);
-                if let Some(ch) = self.channels.borrow_mut().get_mut(&tab_id) {
-                    ch.avatar_applied = true;
-                }
-                actions.push(TwitchAction::SetTabAvatar { tab_id, image: img });
             } else {
                 tc.set_avatar(Image::default());
                 tc.set_has_avatar(false);
+            }
+            if let Some((tab_img, _, _)) = self.tab_avatar(&url) {
+                if let Some(ch) = self.channels.borrow_mut().get_mut(&tab_id) {
+                    ch.avatar_applied = true;
+                }
+                actions.push(TwitchAction::SetTabAvatar {
+                    tab_id,
+                    image: tab_img,
+                });
             }
         } else {
             tc.set_avatar(Image::default());
@@ -3784,27 +3976,44 @@ impl TwitchController {
         th.set_featured(
             featured
                 .map(|c| {
-                    let thumb = self.physical_size(FEATURED_THUMB, THUMB_SOURCE);
+                    let logical = (
+                        th.get_featured_thumb_w().max(1.0),
+                        th.get_featured_thumb_h().max(1.0),
+                    );
+                    let thumb = self.physical_size(if logical.0 > 10.0 {
+                        logical
+                    } else {
+                        FEATURED_THUMB
+                    });
                     let avatar = self.avatar_size(FEATURED_AVATAR);
-                    self.build_card(&c, Some((thumb, avatar)))
+                    self.build_card(&c, Some((thumb, avatar)), true)
                 })
                 .unwrap_or_default(),
         );
         th.set_category(
             category
-                .map(|c| self.build_category_info(&c, true))
+                .map(|c| self.build_category_hero_info(&c))
                 .unwrap_or_default(),
         );
     }
 
     fn build_stream_card_info(&self, card: &StreamCard, with_images: bool) -> StreamCardInfo {
         let sizes = with_images.then(|| {
+            let logical = self
+                .ui
+                .upgrade()
+                .map(|ui| {
+                    let th = ui.global::<TwitchHome>();
+                    (th.get_card_thumb_w(), th.get_card_thumb_h())
+                })
+                .filter(|(w, h)| *w > 10.0 && *h > 10.0)
+                .unwrap_or(CARD_THUMB);
             (
-                self.physical_size(CARD_THUMB, THUMB_SOURCE),
+                self.physical_size(logical),
                 self.avatar_size(CARD_AVATAR),
             )
         });
-        self.build_card(card, sizes)
+        self.build_card(card, sizes, false)
     }
 
     /// `sizes` are the thumbnail and avatar sizes, or `None` for a card without images.
@@ -3812,14 +4021,29 @@ impl TwitchController {
         &self,
         card: &StreamCard,
         sizes: Option<((u32, u32), (u32, u32))>,
+        is_featured: bool,
     ) -> StreamCardInfo {
         let (thumbnail, has_thumbnail, avatar, has_avatar) = match sizes {
             Some((thumb_size, avatar_size)) => {
                 // Offline search hits have no preview, only a small picture of the channel.
-                let url = card.thumbnail_url.as_deref().filter(|_| card.live);
-                let (thumb, has_thumb) = self.image_or_blank(url, thumb_size);
-                let (avatar, has_avatar) =
-                    self.image_or_blank(card.avatar_url.as_deref(), avatar_size);
+                let thumb_url = card
+                    .thumbnail_url
+                    .as_deref()
+                    .filter(|_| card.live)
+                    .map(|u| {
+                        if is_featured {
+                            featured_thumb_url(u, thumb_size.0)
+                        } else {
+                            Cow::Borrowed(u)
+                        }
+                    });
+                let (thumb, has_thumb) =
+                    self.image_or_blank_mode(thumb_url.as_deref(), thumb_size, ResizeMode::Cover);
+                let (avatar, has_avatar) = self.image_or_blank_mode(
+                    card.avatar_url.as_deref(),
+                    avatar_size,
+                    ResizeMode::Circle,
+                );
                 (thumb, has_thumb, avatar, has_avatar)
             }
             None => (Image::default(), false, Image::default(), false),
@@ -3830,7 +4054,7 @@ impl TwitchController {
             title: SharedString::from(card.title.as_str()),
             game: SharedString::from(if card.live { card.game.as_str() } else { "Offline" }),
             viewers: SharedString::from(if card.live {
-                format_viewers_sv(card.viewers)
+                format_short_sv(card.viewers)
             } else {
                 String::new()
             }),
@@ -3845,43 +4069,80 @@ impl TwitchController {
 
     fn build_category_info(&self, category: &Category, with_images: bool) -> CategoryInfo {
         let url = category.box_art_url.as_deref().filter(|_| with_images);
+        let logical = self
+            .ui
+            .upgrade()
+            .map(|ui| {
+                let th = ui.global::<TwitchHome>();
+                (th.get_cat_art_w(), th.get_cat_art_h())
+            })
+            .filter(|(w, h)| *w > 10.0 && *h > 10.0)
+            .unwrap_or(BOX_ART);
         let (art, has_art) =
-            self.image_or_blank(url, self.physical_size(BOX_ART, BOX_ART_SOURCE));
+            self.image_or_blank_mode(url, self.physical_size(logical), ResizeMode::Cover);
         CategoryInfo {
             slug: SharedString::from(category.slug.as_str()),
             name: SharedString::from(category.name.as_str()),
-            viewers: SharedString::from(format_viewers_sv(category.viewers)),
+            viewers: SharedString::from(format_short_sv(category.viewers)),
             tags: tag_model(&category.tags),
             art,
             has_art,
         }
     }
 
-    /// Logical size at the window's scale, never above what the server sends.
-    fn physical_size(&self, logical: (f32, f32), source: (u32, u32)) -> (u32, u32) {
+    fn build_category_hero_info(&self, category: &Category) -> CategoryInfo {
+        let (art, has_art) = self.image_or_blank_mode(
+            category.box_art_url.as_deref(),
+            self.physical_size(CATEGORY_HERO_ART),
+            ResizeMode::Cover,
+        );
+        CategoryInfo {
+            slug: SharedString::from(category.slug.as_str()),
+            name: SharedString::from(category.name.as_str()),
+            viewers: SharedString::from(format_short_sv(category.viewers)),
+            tags: tag_model(&category.tags),
+            art,
+            has_art,
+        }
+    }
+
+    /// Logical size at the window's scale, matching the exact drawn physical pixel size.
+    fn physical_size(&self, logical: (f32, f32)) -> (u32, u32) {
         let scale = self
             .ui
             .upgrade()
             .map_or(1.0, |ui| ui.window().scale_factor());
-        let scale = if scale.is_finite() { scale.clamp(1.0, 4.0) } else { 1.0 };
-        (
-            ((logical.0 * scale).round() as u32).min(source.0),
-            ((logical.1 * scale).round() as u32).min(source.1),
-        )
+        exact_physical_size(logical, scale)
     }
 
     fn avatar_size(&self, logical: f32) -> (u32, u32) {
-        self.physical_size((logical, logical), AVATAR_SOURCE)
+        self.physical_size((logical, logical))
     }
 
     fn channel_avatar(&self, url: &str) -> Option<(Image, u32, u32)> {
-        let (w, h) = self.avatar_size(CHANNEL_AVATAR);
-        self.get_or_request_image(url, w, h)
+        let logical = self
+            .ui
+            .upgrade()
+            .map(|ui| ui.global::<TwitchChannel>().get_avatar_size())
+            .filter(|&s| s > 10.0)
+            .unwrap_or(CHANNEL_AVATAR);
+        let (w, h) = self.avatar_size(logical);
+        self.get_or_request_image_mode(url, w, h, ResizeMode::Circle)
+    }
+
+    fn tab_avatar(&self, url: &str) -> Option<(Image, u32, u32)> {
+        let (w, h) = self.avatar_size(TAB_AVATAR);
+        self.get_or_request_image_mode(url, w, h, ResizeMode::Circle)
     }
 
     /// The image if it is here already; otherwise a blank one, and the image is fetched.
-    fn image_or_blank(&self, url: Option<&str>, (w, h): (u32, u32)) -> (Image, bool) {
-        match url.and_then(|url| self.get_or_request_image(url, w, h)) {
+    fn image_or_blank_mode(
+        &self,
+        url: Option<&str>,
+        (w, h): (u32, u32),
+        mode: ResizeMode,
+    ) -> (Image, bool) {
+        match url.and_then(|url| self.get_or_request_image_mode(url, w, h, mode)) {
             Some((image, _, _)) => (image, true),
             None => (Image::default(), false),
         }
@@ -4304,7 +4565,17 @@ impl TwitchController {
         max_w: u32,
         max_h: u32,
     ) -> Option<(Image, u32, u32)> {
-        let key = (url.to_string(), max_w, max_h);
+        self.get_or_request_image_mode(url, max_w, max_h, ResizeMode::Fit)
+    }
+
+    fn get_or_request_image_mode(
+        &self,
+        url: &str,
+        max_w: u32,
+        max_h: u32,
+        mode: ResizeMode,
+    ) -> Option<(Image, u32, u32)> {
+        let key = (url.to_string(), max_w, max_h, mode);
         if let Some(hit) = self.slint_images.borrow().get(&key) {
             return Some((hit.image.clone(), hit.width, hit.height));
         }
@@ -4313,12 +4584,12 @@ impl TwitchController {
             .image_loader
             .borrow()
             .as_ref()
-            .and_then(|loader| loader.get_decoded(url, max_w, max_h));
+            .and_then(|loader| loader.get_decoded_with_mode(url, max_w, max_h, mode));
         let Some(decoded) = decoded else {
             let mut requested = self.requested_images.borrow_mut();
             let sizes = requested.entry(url.to_string()).or_default();
-            if !sizes.contains(&(max_w, max_h)) {
-                sizes.push((max_w, max_h));
+            if !sizes.contains(&(max_w, max_h, mode)) {
+                sizes.push((max_w, max_h, mode));
             }
             return None;
         };
@@ -4337,7 +4608,8 @@ impl TwitchController {
             rgba.height,
         );
         let img = Image::from_rgba8(buf);
-        if (max_w, max_h) == EMOTE_DIM
+        if mode == ResizeMode::Fit
+            && (max_w, max_h) == EMOTE_DIM
             && let sb_twitch::DecodedImage::Animated(anim) = &decoded
         {
             self.animations.borrow_mut().insert(url, anim, &img);
@@ -4377,7 +4649,13 @@ impl TwitchController {
                 .iter()
                 .filter_map(|&i| home.streams().get(i));
             for card in shown.chain(home.featured()) {
-                keep.extend(card.thumbnail_url.clone());
+                if let Some(ref url) = card.thumbnail_url {
+                    keep.insert(url.clone());
+                    let hi = featured_thumb_url(url, 854);
+                    if let Cow::Owned(hi_url) = hi {
+                        keep.insert(hi_url);
+                    }
+                }
                 keep.extend(card.avatar_url.clone());
             }
             let categories = home
@@ -4396,7 +4674,7 @@ impl TwitchController {
         self.animations.borrow_mut().retain(&keep);
         self.slint_images
             .borrow_mut()
-            .retain(|(url, _, _), _| keep.contains(url));
+            .retain(|(url, _, _, _), _| keep.contains(url));
     }
 
     // -----------------------------------------------------------------------
@@ -4740,6 +5018,13 @@ impl TwitchController {
             .map(|(image, _, _)| image)
     }
 
+    /// Circular 30px-logical avatar scaled to exact physical pixels for sidebar/nav account avatars.
+    pub fn sidebar_avatar_image(&self, url: &str) -> Option<Image> {
+        let (w, h) = self.avatar_size(SIDEBAR_AVATAR);
+        self.get_or_request_image_mode(url, w, h, ResizeMode::Circle)
+            .map(|(image, _, _)| image)
+    }
+
     pub fn set_account_images(&self, urls: HashSet<String>) {
         *self.account_images.borrow_mut() = urls;
     }
@@ -4838,6 +5123,28 @@ enum ChatBatchOp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_physical_image_sizes_at_100_125_150_percent() {
+        for (scale, exp_tab, exp_side, exp_card, exp_ch) in [
+            (1.0f32, 16u32, 30u32, 40u32, 64u32),
+            (1.25f32, 20, 38, 50, 80),
+            (1.5f32, 24, 45, 60, 96),
+        ] {
+            assert_eq!(exact_physical_size((TAB_AVATAR, TAB_AVATAR), scale), (exp_tab, exp_tab));
+            assert_eq!(exact_physical_size((SIDEBAR_AVATAR, SIDEBAR_AVATAR), scale), (exp_side, exp_side));
+            assert_eq!(exact_physical_size((CARD_AVATAR, CARD_AVATAR), scale), (exp_card, exp_card));
+            assert_eq!(exact_physical_size((CHANNEL_AVATAR, CHANNEL_AVATAR), scale), (exp_ch, exp_ch));
+        }
+        assert_eq!(
+            featured_thumb_url("https://static-cdn.jtvnw.net/previews-ttv/live_user_a-640x360.jpg", 540),
+            "https://static-cdn.jtvnw.net/previews-ttv/live_user_a-640x360.jpg"
+        );
+        assert_eq!(
+            featured_thumb_url("https://static-cdn.jtvnw.net/previews-ttv/live_user_a-640x360.jpg", 810),
+            "https://static-cdn.jtvnw.net/previews-ttv/live_user_a-854x480.jpg"
+        );
+    }
 
     #[test]
     fn scrolled_video_keeps_its_size_and_loses_rows_at_the_top() {

@@ -1540,7 +1540,7 @@ impl Drop for PopupInner {
         self.idle_timer.stop();
         uninstall_mouse_hook(self);
         if let Some(popup_hwnd) = self.popup_hwnd.take() {
-            POPUP_CONTROLLERS.with(|map| {
+            let _ = POPUP_CONTROLLERS.try_with(|map| {
                 map.borrow_mut().remove(&popup_hwnd);
             });
         }
@@ -1555,7 +1555,7 @@ impl Drop for PopupInner {
 
 fn uninstall_mouse_hook(inner: &mut PopupInner) {
     if let Some(raw) = inner.mouse_hook.take() {
-        ACTIVE_MOUSE_HOOK_CTRL.with(|slot| {
+        let _ = ACTIVE_MOUSE_HOOK_CTRL.try_with(|slot| {
             *slot.borrow_mut() = None;
         });
         unsafe {
@@ -1743,7 +1743,8 @@ fn apply_popup_win32_style(popup_hwnd: isize, owner_hwnd: isize, rect: PhysicalR
 }
 
 fn uninstall_owner_subclass(owner_hwnd: isize) {
-    OWNER_CONTROLLERS.with(|map| {
+    // Can run while the thread's data is torn down at exit, when the map may already be gone.
+    let _ = OWNER_CONTROLLERS.try_with(|map| {
         map.borrow_mut().remove(&owner_hwnd);
     });
     let win = HWND(owner_hwnd as *mut c_void);

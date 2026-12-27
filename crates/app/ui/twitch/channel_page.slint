@@ -41,10 +41,10 @@ component ControlIconButton inherits Rectangle {
     animate background { duration: 90ms; }
 
     Image {
-        x: (parent.width - 15px) / 2;
-        y: (parent.height - 15px) / 2;
-        width: 15px;
-        height: 15px;
+        x: 7px;
+        y: 7px;
+        width: 16px;
+        height: 16px;
         source: root.icon;
         colorize: !root.enabled
             ? TwitchTheme.text-disabled
@@ -108,7 +108,7 @@ component VolumeSlider inherits Rectangle {
         height: knob;
         border-radius: knob / 2;
         background: TwitchTheme.text-primary;
-        border-width: 1.5px;
+        border-width: 2px;
         border-color: root.muted ? TwitchTheme.text-muted : TwitchTheme.accent;
     }
 
@@ -216,9 +216,11 @@ export component TwitchChannelPage inherits Rectangle {
     }
 
     init => {
+        TwitchChannel.avatar-size = root.narrow-layout ? 48px : 64px;
         TwitchChannel.page-scroll-max = root.max-scroll;
         root.sync-video-rect();
     }
+    changed narrow-layout => { TwitchChannel.avatar-size = root.narrow-layout ? 48px : 64px; }
     changed max-scroll => { TwitchChannel.page-scroll-max = root.max-scroll; }
     changed computed-video-clip-y => { root.sync-video-rect(); }
     changed computed-video-x => { root.sync-video-rect(); }
@@ -790,51 +792,39 @@ export component TwitchChannelPage inherits Rectangle {
                         spacing: root.narrow-layout ? 10px : 14px;
                         alignment: stretch;
 
-                        // 64px avatar with purple live ring + overlapping red LIVE pill
+                        // 64px avatar without purple ring + overlapping 36x19 red LIVE pill
                         Rectangle {
                             property <length> av-sz: root.narrow-layout ? 48px : 64px;
-                            width: av-sz + 6px;
-                            height: av-sz + (root.is-live ? 12px : 6px);
+                            width: av-sz;
+                            height: av-sz + (root.is-live ? 10px : 0px);
                             horizontal-stretch: 0;
                             background: transparent;
 
-                            Rectangle {
+                            TwitchAvatar {
                                 x: 0px;
                                 y: 0px;
-                                width: parent.av-sz + 6px;
-                                height: parent.av-sz + 6px;
-                                border-radius: (parent.av-sz + 6px) / 2;
-                                background: transparent;
-                                border-width: 2px;
-                                border-color: root.is-live ? TwitchTheme.accent : TwitchTheme.border-subtle;
-
-                                TwitchAvatar {
-                                    x: 3px;
-                                    y: 3px;
-                                    size: parent.width - 6px;
-                                    avatar: TwitchChannel.avatar;
-                                    has-avatar: TwitchChannel.has-avatar;
-                                    fallback-name: TwitchChannel.name;
-                                }
+                                size: parent.av-sz;
+                                avatar: TwitchChannel.avatar;
+                                has-avatar: TwitchChannel.has-avatar;
+                                fallback-name: TwitchChannel.name;
                             }
 
                             if root.is-live : Rectangle {
-                                property <length> bw: ch-live-lbl.preferred-width + 10px;
-                                x: (parent.width - bw) / 2;
-                                y: parent.av-sz - 4px;
-                                width: bw;
-                                height: 18px;
-                                border-radius: TwitchTheme.radius-sm;
+                                x: floor((parent.width - 40px) / 2 / 1px) * 1px;
+                                y: parent.av-sz - 13px;
+                                width: 40px;
+                                height: 23px;
+                                border-radius: 5px;
                                 background: TwitchTheme.live-red;
                                 border-width: 2px;
                                 border-color: TwitchTheme.bg-page;
 
-                                ch-live-lbl := Text {
+                                Text {
                                     text: "LIVE";
                                     color: #ffffff;
                                     font-family: TwitchTheme.font-family;
-                                    font-size: 9.5px;
-                                    font-weight: 700;
+                                    font-size: 13px;
+                                    font-weight: 600;
                                     horizontal-alignment: center;
                                     vertical-alignment: center;
                                 }
@@ -862,7 +852,7 @@ export component TwitchChannelPage inherits Rectangle {
                                         color: TwitchTheme.text-primary;
                                         font-family: TwitchTheme.font-family;
                                         font-size: root.narrow-layout ? 16px : 18px;
-                                        font-weight: 700;
+                                        font-weight: 600;
                                         vertical-alignment: center;
                                         overflow: elide;
                                     }
@@ -870,7 +860,7 @@ export component TwitchChannelPage inherits Rectangle {
                                     if TwitchChannel.partner : Image {
                                         width: 16px;
                                         height: 16px;
-                                        y: (parent.height - self.height) / 2;
+                                        y: floor((parent.height - 16px) / 2 / 1px) * 1px;
                                         source: @image-url("icons/verified.svg");
                                         image-fit: contain;
                                     }
@@ -886,7 +876,7 @@ export component TwitchChannelPage inherits Rectangle {
                                         text: "Länk kopierad";
                                         color: TwitchTheme.text-secondary;
                                         font-family: TwitchTheme.font-family;
-                                        font-size: 12.5px;
+                                        font-size: 12px;
                                         vertical-alignment: center;
                                     }
 
@@ -914,17 +904,17 @@ export component TwitchChannelPage inherits Rectangle {
                                     }
 
                                     Rectangle {
-                                        width: 30px;
-                                        height: 30px;
-                                        y: (parent.height - self.height) / 2;
+                                        width: 32px;
+                                        height: 32px;
+                                        y: 0px;
                                         border-radius: TwitchTheme.radius-sm;
                                         background: share-touch.pressed
                                             ? TwitchTheme.bg-active
                                             : (share-touch.has-hover ? TwitchTheme.bg-hover : transparent);
 
                                         Image {
-                                            x: 6px;
-                                            y: 6px;
+                                            x: 7px;
+                                            y: 7px;
                                             width: 18px;
                                             height: 18px;
                                             source: @image-url("icons/share.svg");
@@ -946,15 +936,15 @@ export component TwitchChannelPage inherits Rectangle {
                                     }
 
                                     if !TwitchChannel.chat-visible : Rectangle {
-                                        width: 30px;
-                                        height: 30px;
-                                        y: (parent.height - self.height) / 2;
+                                        width: 32px;
+                                        height: 32px;
+                                        y: 0px;
                                         border-radius: TwitchTheme.radius-sm;
                                         background: open-chat-touch.has-hover ? TwitchTheme.bg-hover : TwitchTheme.bg-button-secondary;
 
                                         Image {
-                                            x: 6px;
-                                            y: 6px;
+                                            x: 7px;
+                                            y: 7px;
                                             width: 18px;
                                             height: 18px;
                                             source: @image-url("icons/expand-left.svg");
@@ -976,12 +966,12 @@ export component TwitchChannelPage inherits Rectangle {
                                 text: TwitchChannel.follow-error;
                                 color: TwitchTheme.viewer-red;
                                 font-family: TwitchTheme.font-family;
-                                font-size: 12.5px;
+                                font-size: 12px;
                                 horizontal-alignment: right;
                                 wrap: word-wrap;
                             }
 
-                            // Second line: bold stream title + right-side red viewers & uptime
+                            // Second line: bold stream title (20px line height) + right-side red viewers & fixed-width uptime
                             HorizontalLayout {
                                 spacing: 14px;
                                 alignment: stretch;
@@ -993,6 +983,7 @@ export component TwitchChannelPage inherits Rectangle {
                                     font-family: TwitchTheme.font-family;
                                     font-size: 14px;
                                     font-weight: 600;
+                                    line-height-factor: 1.18;
                                     wrap: root.narrow-layout ? no-wrap : word-wrap;
                                     overflow: elide;
                                 }
@@ -1004,12 +995,12 @@ export component TwitchChannelPage inherits Rectangle {
 
                                     if TwitchChannel.viewers != "" : HorizontalLayout {
                                         spacing: 4px;
-                                        alignment: center;
+                                        alignment: start;
 
                                         Image {
                                             width: 16px;
                                             height: 16px;
-                                            y: (parent.height - self.height) / 2;
+                                            y: 2px;
                                             source: @image-url("icons/viewers.svg");
                                             colorize: TwitchTheme.viewer-red;
                                             image-fit: contain;
@@ -1019,18 +1010,26 @@ export component TwitchChannelPage inherits Rectangle {
                                             text: TwitchChannel.viewers;
                                             color: TwitchTheme.viewer-red;
                                             font-family: TwitchTheme.font-family;
-                                            font-size: 13.5px;
+                                            font-size: 14px;
                                             font-weight: 600;
-                                            vertical-alignment: center;
+                                            vertical-alignment: top;
                                         }
                                     }
 
-                                    if TwitchChannel.uptime != "" && !root.compact-center : Text {
-                                        text: TwitchChannel.uptime;
-                                        color: TwitchTheme.text-alt;
-                                        font-family: TwitchTheme.font-family;
-                                        font-size: 13.5px;
-                                        vertical-alignment: center;
+                                    if TwitchChannel.uptime-chars.length > 0 && !root.compact-center : HorizontalLayout {
+                                        spacing: 0px;
+                                        alignment: start;
+
+                                        for ch in TwitchChannel.uptime-chars : Text {
+                                            width: ch == ":" ? 4px : 9px;
+                                            text: ch;
+                                            color: TwitchTheme.text-alt;
+                                            font-family: TwitchTheme.font-family;
+                                            font-size: 14px;
+                                            font-weight: 400;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: top;
+                                        }
                                     }
                                 }
                             }
@@ -1045,16 +1044,17 @@ export component TwitchChannelPage inherits Rectangle {
                                 spacing-vertical: 5px;
 
                                 if TwitchChannel.game != "" : Rectangle {
-                                    height: 20px;
+                                    height: 22px;
                                     width: game-txt.preferred-width;
                                     background: transparent;
 
                                     game-txt := Text {
+                                        height: parent.height;
                                         text: TwitchChannel.game;
                                         color: game-touch.has-hover ? TwitchTheme.link-hover : TwitchTheme.link;
                                         font-family: TwitchTheme.font-family;
-                                        font-size: 13.5px;
-                                        font-weight: 500;
+                                        font-size: 14px;
+                                        font-weight: 400;
                                         vertical-alignment: center;
                                     }
 
@@ -1087,14 +1087,14 @@ export component TwitchChannelPage inherits Rectangle {
                                 color: TwitchTheme.text-primary;
                                 font-family: TwitchTheme.font-family;
                                 font-size: 18px;
-                                font-weight: 700;
+                                font-weight: 600;
                                 vertical-alignment: center;
                             }
 
                             if TwitchChannel.partner : Image {
                                 width: 16px;
                                 height: 16px;
-                                y: (parent.height - self.height) / 2;
+                                y: floor((parent.height - 16px) / 2 / 1px) * 1px;
                                 source: @image-url("icons/verified.svg");
                                 image-fit: contain;
                             }
@@ -1117,7 +1117,7 @@ export component TwitchChannelPage inherits Rectangle {
                                         color: TwitchTheme.text-primary;
                                         font-family: TwitchTheme.font-family;
                                         font-size: 14px;
-                                        font-weight: 700;
+                                        font-weight: 600;
                                         vertical-alignment: center;
                                     }
 
@@ -1126,6 +1126,7 @@ export component TwitchChannelPage inherits Rectangle {
                                         color: TwitchTheme.text-secondary;
                                         font-family: TwitchTheme.font-family;
                                         font-size: 14px;
+                                        font-weight: 400;
                                         vertical-alignment: center;
                                     }
                                 }

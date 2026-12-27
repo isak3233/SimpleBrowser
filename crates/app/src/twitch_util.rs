@@ -474,6 +474,42 @@ pub fn format_viewers_sv(viewers: u64) -> String {
     out
 }
 
+/// Formats a count in Twitch's short Swedish form: `986`, `3 tn`, `32,6 tn`, `1,2 mn`, `12,7 mn`.
+pub fn format_short_sv(count: u64) -> String {
+    if count < 1_000 {
+        return count.to_string();
+    }
+    // Round to one decimal in thousands first so 999_950+ promotes cleanly to 1 mn.
+    if count < 999_950 {
+        let tenths = (count + 50) / 100;
+        let whole = tenths / 10;
+        let frac = tenths % 10;
+        return if frac == 0 {
+            format!("{whole} tn")
+        } else {
+            format!("{whole},{frac} tn")
+        };
+    }
+    if count < 999_950_000 {
+        let tenths = (count + 50_000) / 100_000;
+        let whole = tenths / 10;
+        let frac = tenths % 10;
+        return if frac == 0 {
+            format!("{whole} mn")
+        } else {
+            format!("{whole},{frac} mn")
+        };
+    }
+    let tenths = count.saturating_add(50_000_000) / 100_000_000;
+    let whole = tenths / 10;
+    let frac = tenths % 10;
+    if frac == 0 {
+        format!("{whole} md")
+    } else {
+        format!("{whole},{frac} md")
+    }
+}
+
 /// Formats stream uptime like twitch.tv (`1:09:03`) from an RFC3339 UTC timestamp (`2026-01-01T12:00:00Z`).
 pub fn format_uptime(started_at: &str) -> String {
     let now = SystemTime::now()
@@ -692,6 +728,29 @@ mod tests {
             format_uptime_at("2026-01-01T10:00:00Z", start + 26 * 3600 + 7 * 60 + 5),
             "26:07:05"
         );
+    }
+
+    #[test]
+    fn formats_short_swedish_counts_like_twitch() {
+        assert_eq!(format_short_sv(0), "0");
+        assert_eq!(format_short_sv(105), "105");
+        assert_eq!(format_short_sv(986), "986");
+        assert_eq!(format_short_sv(999), "999");
+        assert_eq!(format_short_sv(1_000), "1 tn");
+        assert_eq!(format_short_sv(1_049), "1 tn");
+        assert_eq!(format_short_sv(1_050), "1,1 tn");
+        assert_eq!(format_short_sv(3_000), "3 tn");
+        assert_eq!(format_short_sv(3_020), "3 tn");
+        assert_eq!(format_short_sv(32_577), "32,6 tn");
+        assert_eq!(format_short_sv(36_684), "36,7 tn");
+        assert_eq!(format_short_sv(999_949), "999,9 tn");
+        assert_eq!(format_short_sv(999_950), "1 mn");
+        assert_eq!(format_short_sv(1_000_000), "1 mn");
+        assert_eq!(format_short_sv(1_200_000), "1,2 mn");
+        assert_eq!(format_short_sv(12_000_000), "12 mn");
+        assert_eq!(format_short_sv(12_744_613), "12,7 mn");
+        assert_eq!(format_short_sv(999_950_000), "1 md");
+        assert_eq!(format_short_sv(1_500_000_000), "1,5 md");
     }
 
     #[test]

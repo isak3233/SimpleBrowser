@@ -1058,6 +1058,7 @@ impl AppController {
     pub fn set_parent_hwnd(self: &Rc<Self>, hwnd: isize) {
         self.parent_hwnd.set(Some(hwnd));
         self.popup.set_owner_hwnd(hwnd);
+        self.twitch.set_owner_hwnd(hwnd);
 
         // Apply saved bookmark bar visibility (lazy: only reads bookmarks if bar is visible).
         if self.bookmark_bar_visible.get() {
@@ -1179,6 +1180,7 @@ impl AppController {
         *self.downloads_ui_timer.borrow_mut() = Timer::default();
         self.downloads_ui_timer_armed.set(false);
         self.popup.close_for_exit();
+        self.twitch.close_hover_for_exit();
         self.sync_popup_ui_flags();
     }
 
