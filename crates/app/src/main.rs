@@ -534,7 +534,9 @@ pub mod window_ops {
 
         let old_obj = unsafe { SelectObject(mem_dc, hbm.into()) };
         // PW_RENDERFULLCONTENT: without it DirectComposition content comes out black.
+        crate::chrome::set_printing(true);
         let ok = unsafe { PrintWindow(h, mem_dc, PRINT_WINDOW_FLAGS(2)) }.as_bool();
+        crate::chrome::set_printing(false);
 
         let pixel_count = (width as usize) * (height as usize);
         let mut rgba = vec![0u8; pixel_count * 4];

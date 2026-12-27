@@ -6162,10 +6162,7 @@ impl AppController {
                 self.schedule_script_step(Duration::ZERO);
             }
             ScriptCommand::DragShot(path) => {
-                if let Some(hwnd) = self.shared.drag_preview_hwnd()
-                    && let Err(err) =
-                        window_ops::capture_window_screenshot(hwnd, std::path::Path::new(&path))
-                {
+                if let Err(err) = self.shared.save_drag_preview(std::path::Path::new(&path)) {
                     eprintln!("dragshot failed: {err}");
                 }
                 self.schedule_script_step(Duration::ZERO);

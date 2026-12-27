@@ -358,11 +358,22 @@ impl SharedApp {
         }
     }
 
-    pub(super) fn drag_preview_hwnd(&self) -> Option<isize> {
-        self.drag
+    /// `dragshot` in a test script.
+    pub(super) fn save_drag_preview(&self, path: &Path) -> Result<(), String> {
+        let (width, height, pixels) = self
+            .drag
             .borrow()
             .as_ref()
-            .and_then(|s| s.preview.as_ref().map(Preview::hwnd))
+            .and_then(|s| s.preview.as_ref().and_then(Preview::picture))
+            .ok_or("no preview")?;
+        let file = fs::File::create(path).map_err(|e| e.to_string())?;
+        let mut encoder = png::Encoder::new(file, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .and_then(|mut writer| writer.write_image_data(&pixels))
+            .map_err(|e| e.to_string())
     }
 
     fn start_drag(self: &Rc<Self>, source: &Rc<AppController>, tab_id: i32, press: Point, real: bool) {

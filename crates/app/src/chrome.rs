@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -31,6 +32,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const SUBCLASS_ID: usize = 0x5342_4348; // "SBCH"
 /// Window backdrop `#1e1f22` in Win32 BGR COLORREF format to eliminate white flash during resize.
 const BG_COLORREF: COLORREF = COLORREF(0x0022_1F1E);
+
+/// Set while a window is asked to draw itself for a test screenshot: erasing then would wipe
+/// what is on the screen, and only what changes afterwards would be painted again.
+static PRINTING: AtomicBool = AtomicBool::new(false);
+
+#[allow(dead_code)] // not used by the UI examples
+pub fn set_printing(printing: bool) {
+    PRINTING.store(printing, Ordering::Relaxed);
+}
 
 type MaxButtonCallback = Arc<dyn Fn(bool, bool) + Send + Sync + 'static>;
 
@@ -527,6 +537,9 @@ unsafe extern "system" fn subclass_proc(
         }
 
         WM_ERASEBKGND => {
+            if PRINTING.load(Ordering::Relaxed) {
+                return LRESULT(1);
+            }
             let hdc = HDC(wparam.0 as *mut c_void);
             let mut rect = RECT::default();
             if unsafe { GetClientRect(hwnd, &mut rect) }.is_ok() {

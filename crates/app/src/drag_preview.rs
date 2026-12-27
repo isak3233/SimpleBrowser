@@ -103,8 +103,10 @@ impl Preview {
         Some(preview)
     }
 
-    pub fn hwnd(&self) -> isize {
-        self.hwnd
+    /// The card as it is drawn, as width, height and RGBA pixels, for test pictures: the
+    /// window itself cannot be asked for them.
+    pub fn picture(&self) -> Option<(u32, u32, Vec<u8>)> {
+        self.draw(None, f64::from(self.dpi) / 96.0)
     }
 
     pub fn move_to(&mut self, p: Point) {
@@ -114,7 +116,7 @@ impl Preview {
         let y = p.y - (HOLD.1 * scale).round() as i32;
         if dpi != self.dpi {
             self.dpi = dpi;
-            self.draw(x, y, scale);
+            self.draw(Some((x, y)), scale);
         }
         // SAFETY: our own window.
         unsafe {
@@ -130,7 +132,9 @@ impl Preview {
         }
     }
 
-    fn draw(&self, x: i32, y: i32, scale: f64) {
+    /// Draws the card. With `show` it goes on the screen there, without it is returned.
+    fn draw(&self, show: Option<(i32, i32)>, scale: f64) -> Option<(u32, u32, Vec<u8>)> {
+        let mut picture = None;
         let px = |v: f64| (v * scale).round() as i32;
         let (width, height) = (px(WIDTH), px(HEIGHT));
         let info = BITMAPINFO {
@@ -218,31 +222,46 @@ impl Preview {
                     draw_icon(pixels, width, icon, (px(11.0), (height - size) / 2), size);
                 }
 
-                let _ = UpdateLayeredWindow(
-                    HWND(self.hwnd as *mut c_void),
-                    None,
-                    Some(&POINT { x, y }),
-                    Some(&SIZE {
-                        cx: width,
-                        cy: height,
-                    }),
-                    Some(dc),
-                    Some(&POINT { x: 0, y: 0 }),
-                    COLORREF(0),
-                    Some(&BLENDFUNCTION {
-                        BlendOp: AC_SRC_OVER as u8,
-                        BlendFlags: 0,
-                        SourceConstantAlpha: 235,
-                        AlphaFormat: 0,
-                    }),
-                    ULW_ALPHA,
-                );
+                if let Some((x, y)) = show {
+                    if let Err(e) = UpdateLayeredWindow(
+                        HWND(self.hwnd as *mut c_void),
+                        None,
+                        Some(&POINT { x, y }),
+                        Some(&SIZE {
+                            cx: width,
+                            cy: height,
+                        }),
+                        Some(dc),
+                        Some(&POINT { x: 0, y: 0 }),
+                        COLORREF(0),
+                        Some(&BLENDFUNCTION {
+                            BlendOp: AC_SRC_OVER as u8,
+                            BlendFlags: 0,
+                            SourceConstantAlpha: 235,
+                            AlphaFormat: 0,
+                        }),
+                        ULW_ALPHA,
+                    ) {
+                        eprintln!("drag preview: {e}");
+                    }
+                } else {
+                    let bgra = std::slice::from_raw_parts(
+                        bits.cast::<u8>(),
+                        width as usize * height as usize * 4,
+                    );
+                    let rgba = bgra
+                        .chunks_exact(4)
+                        .flat_map(|p| [p[2], p[1], p[0], 255])
+                        .collect();
+                    picture = Some((width as u32, height as u32, rgba));
+                }
                 SelectObject(dc, old_bitmap);
                 let _ = DeleteObject(bitmap.into());
             }
             let _ = DeleteDC(dc);
             ReleaseDC(None, screen);
         }
+        picture
     }
 }
 
