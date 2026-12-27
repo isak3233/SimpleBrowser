@@ -40,7 +40,9 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
     WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
 };
-use windows::Win32::System::Memory::{GetProcessHeap, HEAP_FLAGS, HeapCompact};
+use windows::Win32::System::Memory::{
+    GetProcessHeap, HEAP_FLAGS, HeapCompact, HeapOptimizeResources, HeapSetInformation,
+};
 use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows_core::{HSTRING, PCWSTR, w};
@@ -1256,6 +1258,25 @@ fn write_file_atomic(dest: &Path, data: &[u8]) -> Result<(), String> {
         return Err(format!("Kunde inte ersätta {}: {e}", dest.display()));
     }
     Ok(())
+}
+
+/// Gives freed memory of every heap in the process back to Windows. Unlike
+/// [`trim_process_memory`] it leaves the pages in use alone, so a playing video does not stutter.
+pub fn release_free_heap_memory() {
+    // HEAP_OPTIMIZE_RESOURCES_INFORMATION: version 1, no flags.
+    let info = [1u32, 0];
+    // SAFETY: no heap handle means all heaps; the structure is valid for the stated length.
+    unsafe {
+        let _ = HeapSetInformation(
+            None,
+            HeapOptimizeResources,
+            Some((&raw const info).cast()),
+            size_of_val(&info),
+        );
+        if let Ok(heap) = GetProcessHeap() {
+            let _ = HeapCompact(heap, HEAP_FLAGS(0));
+        }
+    }
 }
 
 /// Releases freed heap segments and trims working set back down after heavy builds or drops.

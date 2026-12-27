@@ -1219,6 +1219,12 @@ struct PendingTeardown {
 thread_local! {
     static TEARDOWNS: RefCell<Vec<PendingTeardown>> = const { RefCell::new(Vec::new()) };
     static TRIM_WANTED: Cell<bool> = const { Cell::new(false) };
+    static RELEASE_WANTED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Like [`trim_after_teardowns`] for a player that went away while another one plays on.
+pub fn release_memory_after_teardowns() {
+    RELEASE_WANTED.with(|w| w.set(true));
 }
 
 /// Asks for the memory to be trimmed again once the cores being destroyed are gone.
@@ -1251,6 +1257,9 @@ pub fn reap_teardowns() -> usize {
     if !finished.is_empty() && running == 0 && TRIM_WANTED.with(|w| w.replace(false)) {
         memory::log_ram_line("[mpv] all players freed");
         trim_process_memory();
+    }
+    if !finished.is_empty() && running == 0 && RELEASE_WANTED.with(|w| w.replace(false)) {
+        crate::adblock::release_free_heap_memory();
     }
     running
 }

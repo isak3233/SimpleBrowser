@@ -646,7 +646,10 @@ impl TwitchController {
                 Handoff::Keep
             }
         };
-        drop(dropped);
+        if !dropped.is_empty() {
+            drop(dropped);
+            crate::player::release_memory_after_teardowns();
+        }
         if let Some(url) = restore_main {
             self.ads_load_main(tab_id, &url);
         }

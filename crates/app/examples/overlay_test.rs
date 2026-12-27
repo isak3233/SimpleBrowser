@@ -16,6 +16,7 @@ mod player_overlay;
 
 mod adblock {
     pub fn trim_process_memory() {}
+    pub fn release_free_heap_memory() {}
 }
 
 mod memory {
