@@ -1046,6 +1046,25 @@ fn finish_window_hwnd_setup(
     }
 }
 
+/// The size of a window nobody has asked a size for. Slint opens it at its smallest size
+/// whatever the window attributes say. A restored window gets its saved place afterwards.
+fn apply_default_size(window: &slint::winit_030::winit::window::Window, center: bool) {
+    let scale = window.scale_factor();
+    let (mut w, mut h) = ((1440.0 * scale) as u32, (900.0 * scale) as u32);
+    if let Some(monitor) = window.current_monitor() {
+        let (at, size) = (monitor.position(), monitor.size());
+        w = w.min(size.width * 9 / 10);
+        h = h.min(size.height * 17 / 20);
+        if center {
+            window.set_outer_position(PhysicalPosition::new(
+                at.x + (size.width - w) as i32 / 2,
+                at.y + (size.height - h) as i32 * 2 / 5,
+            ));
+        }
+    }
+    let _ = window.request_inner_size(PhysicalSize::new(w, h));
+}
+
 /// Creates, wires, shows, and configures a browser `MainWindow` (initial or secondary).
 pub fn open_browser_window(
     shared: &Rc<SharedApp>,
@@ -1390,6 +1409,8 @@ pub fn open_browser_window(
             }
             if let Some((w, h)) = placement.size {
                 let _ = winit_win.request_inner_size(PhysicalSize::new(w, h));
+            } else {
+                apply_default_size(winit_win, placement.pos.is_none());
             }
             match winit_win.window_handle() {
                 Ok(handle) => match handle.as_raw() {
@@ -1432,6 +1453,8 @@ pub fn open_browser_window(
             }
             if let Some((w, h)) = window_size {
                 let _ = winit_win.request_inner_size(PhysicalSize::new(w, h));
+            } else {
+                apply_default_size(&winit_win, window_pos.is_none());
             }
 
             let hwnd = match winit_win.window_handle() {
