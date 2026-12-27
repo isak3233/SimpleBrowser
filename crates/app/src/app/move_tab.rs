@@ -43,6 +43,7 @@ impl SharedApp {
         source.hide_popup();
         target.hide_popup();
         source.exit_all_fullscreen();
+        self.account.put_away_chat(source.window_id, tab_id);
         let was_active = source.tabs.borrow().active_id() == tab_id;
         let Some(bundle) = source.take_tab_state(tab_id) else {
             return false;

@@ -2019,6 +2019,22 @@ impl TwitchAccount {
     // Chat
     // -----------------------------------------------------------------------
 
+    /// A tab is about to leave the window: its half-typed message and reply target are put
+    /// away now, so that the window it goes to finds them whichever window is synced first.
+    pub fn put_away_chat(&self, window_id: u64, tab_id: i32) {
+        let shown = self
+            .inner
+            .borrow()
+            .window_ui
+            .get(&window_id)
+            .and_then(|ws| ws.shown.as_ref().map(|(tab, _)| *tab));
+        if shown == Some(tab_id)
+            && let Some((window_id, ui, _)) = self.live_window(Some(window_id))
+        {
+            self.switch_channel(window_id, &ui, None);
+        }
+    }
+
     /// Puts the chat box of the previous channel away and brings out the new one's.
     fn switch_channel(&self, window_id: u64, ui: &MainWindow, to: Option<(i32, String)>) {
         let chat = ui.global::<TwitchChannel>();
@@ -2416,6 +2432,12 @@ impl TwitchAccount {
                     chat.set_chat_input(arg.into());
                 }
                 E::SendChat(arg.to_string())
+            }
+            "type" => {
+                if let Some(chat) = &chat {
+                    chat.set_chat_input(arg.into());
+                }
+                return Vec::new();
             }
             "reply" => {
                 let back = arg.parse().unwrap_or(0);
