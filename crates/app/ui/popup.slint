@@ -24,6 +24,19 @@ export struct SuggestionItem {
     deletable: bool,
 }
 
+export enum ContextAction {
+    reload, duplicate, mute, close, close-others, close-right,
+    open-background, open-foreground, open-web, copy-link,
+}
+
+export struct ContextEntry {
+    id: ContextAction,
+    label: string,
+    enabled: bool,
+    separator-before: bool,
+    icon: image,
+}
+
 export struct MenuState {
     update-ready: bool,
     bookmark-bar-visible: bool,
@@ -215,6 +228,7 @@ component MenuItemRow inherits Rectangle {
     in property <bool> has-icon: true;
     in property <bool> icon-accent: false;
     in property <bool> enabled: true;
+    in property <bool> selected: false;
     in property <bool> destructive: false;
     callback clicked();
 
@@ -224,7 +238,7 @@ component MenuItemRow inherits Rectangle {
         ? transparent
         : (touch.pressed
             ? Theme.bg-surface-active
-            : (touch.has-hover ? Theme.bg-surface-hover : transparent));
+            : (root.selected || touch.has-hover ? Theme.bg-surface-hover : transparent));
 
     touch := NativeLinkArea {
         destination: root.destination;
@@ -241,7 +255,7 @@ component MenuItemRow inherits Rectangle {
         spacing: 10px;
         alignment: stretch;
 
-        Rectangle {
+        if root.has-icon : Rectangle {
             width: 16px;
             height: 16px;
             y: (parent.height - self.height) / 2;
@@ -357,6 +371,17 @@ export component PopupWindow inherits Window {
     callback suggestion-clicked(int /* index */);
     callback suggestion-delete(int /* index */);
 
+    in property <[ContextEntry]> context-entries;
+    callback context-clicked(int);
+    // Copy using the same platform clipboard as the address bar.
+    public function copy-link(text: string) {
+        clipboard-input.text = text;
+        clipboard-input.select-all();
+        clipboard-input.copy();
+        clipboard-input.text = "";
+    }
+    clipboard-input := TextInput { visible: false; }
+
     callback menu-new-tab();
     callback menu-history();
     callback menu-bookmarks();
@@ -391,7 +416,25 @@ export component PopupWindow inherits Window {
             }
         }
 
-        if root.mode == PopupMode.menu : VerticalLayout {
+        if root.mode == PopupMode.menu && root.context-entries.length > 0 : VerticalLayout {
+            padding: 6px;
+            spacing: 0px;
+            alignment: start;
+            for entry[i] in root.context-entries : VerticalLayout {
+                spacing: 0px;
+                if entry.separator-before : MenuDivider {}
+                MenuItemRow {
+                    label: entry.label;
+                    enabled: entry.enabled;
+                    icon: entry.icon;
+                    has-icon: entry.icon.width > 0;
+                    selected: root.selected-index == i;
+                    clicked => { root.context-clicked(i); }
+                }
+            }
+        }
+
+        if root.mode == PopupMode.menu && root.context-entries.length == 0 : VerticalLayout {
             padding: 6px;
             spacing: 0px;
             alignment: start;

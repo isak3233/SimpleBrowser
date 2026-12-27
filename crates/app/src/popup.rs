@@ -37,50 +37,22 @@ use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT, GetClientRect, GetWindowLongPtrW,
-    GetWindowRect, HC_ACTION, HHOOK, HTCLIENT, HWND_TOP, IsChild, IsIconic, IsWindow,
-    MA_NOACTIVATE, MOUSEHOOKSTRUCT, SIZE_MINIMIZED, SW_HIDE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos,
-    SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WA_INACTIVE, WH_MOUSE, WM_ACTIVATE,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOVE,
-    WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCMBUTTONDOWN,
-    WM_NCRBUTTONDOWN, WM_PARENTNOTIFY, WM_RBUTTONDOWN, WM_SIZE, WM_WINDOWPOSCHANGED,
-    WM_XBUTTONDOWN, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-    WS_THICKFRAME,
+    CallNextHookEx, GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT, GetClientRect, GetCursorPos,
+    GetWindowLongPtrW, GetWindowRect, HC_ACTION, HHOOK, HTCLIENT, HWND_TOP, IsChild, IsIconic,
+    IsWindow, MA_NOACTIVATE, MOUSEHOOKSTRUCT, PostMessageW, SIZE_MINIMIZED, SW_HIDE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx,
+    WA_INACTIVE, WH_MOUSE, WM_ACTIVATE, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN,
+    WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
+    WM_NCLBUTTONDOWN, WM_NCMBUTTONDOWN, WM_NCRBUTTONDOWN, WM_NCXBUTTONDOWN, WM_NCXBUTTONUP,
+    WM_PARENTNOTIFY, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_WINDOWPOSCHANGED, WM_XBUTTONDOWN,
+    WM_XBUTTONUP, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
-use crate::{MenuState, PopupMode, PopupWindow, SuggestionItem, SuggestionKind};
-
-/// Track the link menu above both Slint and native child windows.
-pub fn choose_open_link(owner: isize) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, MF_STRING, TPM_RETURNCMD,
-        TPM_RIGHTBUTTON, TrackPopupMenu,
-    };
-    unsafe {
-        let mut point = POINT::default();
-        if GetCursorPos(&mut point).is_err() {
-            return false;
-        }
-        let Ok(menu) = CreatePopupMenu() else {
-            return false;
-        };
-        let chosen = AppendMenuW(menu, MF_STRING, 1, windows::core::w!("Öppna i ny flik")).is_ok()
-            && TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                point.x,
-                point.y,
-                None,
-                HWND(owner as *mut _),
-                None,
-            )
-            .0 == 1;
-        let _ = DestroyMenu(menu);
-        chosen
-    }
-}
+use crate::{
+    ContextAction, ContextEntry, MenuState, PopupMode, PopupWindow, SuggestionItem, SuggestionKind,
+};
 
 pub const MAX_SUGGESTIONS: usize = 7;
 pub const DEFAULT_IDLE_DESTROY_SECS: u64 = 10;
@@ -143,6 +115,73 @@ pub enum MenuAction {
     Exit,
 }
 
+fn entry(id: ContextAction, label: &str, enabled: bool, separator_before: bool) -> ContextEntry {
+    ContextEntry {
+        id,
+        label: label.into(),
+        enabled,
+        separator_before,
+        ..Default::default()
+    }
+}
+
+pub fn tab_menu_entries(muted: bool, index: usize, count: usize) -> Vec<ContextEntry> {
+    use ContextAction::*;
+    vec![
+        entry(Reload, "Ladda om", true, false),
+        entry(Duplicate, "Duplicera flik", true, false),
+        entry(
+            Mute,
+            if muted {
+                "Slå på ljudet för fliken"
+            } else {
+                "Stäng av ljudet för fliken"
+            },
+            true,
+            false,
+        ),
+        // Window-management actions belong above the close group.
+        entry(Close, "Stäng flik", true, true),
+        entry(CloseOthers, "Stäng andra flikar", count > 1, false),
+        entry(
+            CloseRight,
+            "Stäng flikar till höger",
+            index + 1 < count,
+            false,
+        ),
+    ]
+}
+
+pub fn link_menu_entries(twitch: bool) -> Vec<ContextEntry> {
+    use ContextAction::*;
+    let mut entries = vec![
+        entry(OpenBackground, "Öppna i ny flik", true, false),
+        entry(
+            OpenForeground,
+            "Öppna i ny flik och byt till den",
+            true,
+            false,
+        ),
+    ];
+    if twitch {
+        entries.push(entry(OpenWeb, "Öppna som webbsida i ny flik", true, false));
+    }
+    entries.push(entry(CopyLink, "Kopiera länkadress", true, true));
+    entries
+}
+
+fn next_enabled(entries: &[ContextEntry], selected: i32, forward: bool) -> Option<usize> {
+    let count = entries.len() as i32;
+    let start = if selected < 0 && !forward {
+        0
+    } else {
+        selected
+    };
+    (1..=count)
+        .map(|step| (start + if forward { step } else { -step }).rem_euclid(count) as usize)
+        .find(|&i| entries[i].enabled)
+}
+
 /// Physical screen rectangle `(x, y, width, height)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PhysicalRect {
@@ -160,6 +199,8 @@ struct PendingCreateParams {
 
 type SuggestionClickCb = Rc<dyn Fn(String)>;
 type SuggestionDeleteCb = Rc<dyn Fn(String)>;
+type ChildSideButtonCb = Rc<dyn Fn(bool)>;
+type ContextActionCb = Rc<dyn Fn(ContextAction)>;
 type MenuActionCb = Rc<dyn Fn(MenuAction)>;
 type CreatedCb = Rc<dyn Fn(&PopupWindow)>;
 type VisibilityCb = Rc<dyn Fn(bool)>;
@@ -460,6 +501,8 @@ struct PopupInner {
     anchor: Option<PopupAnchor>,
     logical_size: (f32, f32),
     last_rect: Option<PhysicalRect>,
+    context_action: Option<ContextActionCb>,
+    context_point: Option<POINT>,
     menu_state: MenuState,
     idle_destroy_delay: Duration,
     idle_timer: Timer,
@@ -472,6 +515,7 @@ struct PopupInner {
     on_visibility_changed: Option<VisibilityCb>,
     on_destroyed: Option<DestroyedCb>,
     on_child_click: Option<ChildClickCb>,
+    on_child_side_button: Option<ChildSideButtonCb>,
 }
 
 impl PopupInner {
@@ -488,6 +532,8 @@ impl PopupInner {
             anchor: None,
             logical_size: (MENU_WIDTH_LOGICAL, MENU_HEIGHT_LOGICAL),
             last_rect: None,
+            context_action: None,
+            context_point: None,
             menu_state: MenuState {
                 update_ready: false,
                 bookmark_bar_visible: false,
@@ -504,6 +550,7 @@ impl PopupInner {
             on_visibility_changed: None,
             on_destroyed: None,
             on_child_click: None,
+            on_child_side_button: None,
         }
     }
 }
@@ -607,6 +654,11 @@ impl PopupController {
     }
 
     #[allow(dead_code)] // Called when a native child HWND (WebView2 / mpv) is clicked.
+    /// A side button pressed over a child window of the owner (`true` = forward).
+    pub fn on_child_side_button(&self, cb: impl Fn(bool) + 'static) {
+        self.inner.borrow_mut().on_child_side_button = Some(Rc::new(cb));
+    }
+
     pub fn on_child_click(&self, cb: impl Fn() + 'static) {
         self.inner.borrow_mut().on_child_click = Some(Rc::new(cb));
     }
@@ -685,6 +737,7 @@ impl PopupController {
         let (notify_vis, prev_vis) = {
             let mut inner = self.inner.borrow_mut();
             inner.idle_timer.stop();
+            inner.context_action = None;
             inner.mode = Some(PopupMode::Suggestions);
             inner.anchor = Some(anchor);
             inner.logical_size = logical_size;
@@ -716,11 +769,59 @@ impl PopupController {
 
     /// Shows the browser menu popup anchored to the toolbar menu button.
     pub fn show_menu(&self, anchor: PopupAnchor, state: MenuState) {
+        let mut size = menu_logical_size();
+        if state.update_ready {
+            size.1 += 34.0;
+        }
+        self.show_menu_rows(anchor, size, state, Vec::new(), None);
+    }
+
+    pub fn show_context(&self, entries: Vec<ContextEntry>, cb: impl Fn(ContextAction) + 'static) {
+        let (owner, point) = {
+            let inner = self.inner.borrow();
+            (HWND(inner.owner_hwnd as *mut _), inner.context_point)
+        };
+        let mut point = point.unwrap_or_else(|| {
+            let mut cursor = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut cursor) };
+            cursor
+        });
+        if !unsafe { ScreenToClient(owner, &mut point) }.as_bool() {
+            return;
+        }
+        let scale = unsafe { GetDpiForWindow(owner) }.max(96) as f32 / 96.0;
+        let anchor = PopupAnchor {
+            x: point.x as f32 / scale,
+            y: point.y as f32 / scale,
+            width: 0.0,
+            height: 0.0,
+            align: PopupAlign::Left,
+        };
+        let height = 12.0
+            + entries
+                .iter()
+                .map(|e| if e.separator_before { 41.0 } else { 32.0 })
+                .sum::<f32>();
+        self.show_menu_rows(
+            anchor,
+            (MENU_WIDTH_LOGICAL, height),
+            MenuState::default(),
+            entries,
+            Some(Rc::new(cb)),
+        );
+    }
+
+    fn show_menu_rows(
+        &self,
+        anchor: PopupAnchor,
+        logical_size: (f32, f32),
+        state: MenuState,
+        entries: Vec<ContextEntry>,
+        cb: Option<ContextActionCb>,
+    ) {
         if self.inner.borrow().closing {
             return;
         }
-        let mut logical_size = menu_logical_size();
-        if state.update_ready { logical_size.1 += 34.0; }
         let rect = match self.compute_current_rect(anchor, logical_size) {
             Some(r) => r,
             None => return,
@@ -735,11 +836,14 @@ impl PopupController {
             inner.anchor = Some(anchor);
             inner.logical_size = logical_size;
             inner.last_rect = Some(rect);
+            inner.context_action = cb;
             inner.menu_state = state.clone();
             let prev = inner.visible;
             inner.visible = true;
 
             if let Some(win) = inner.window.as_ref() {
+                win.set_context_entries(std::rc::Rc::new(VecModel::from(entries)).into());
+                win.set_selected_index(-1);
                 win.set_mode(PopupMode::Menu);
                 win.set_menu_state(state);
                 win.window().set_size(slint::PhysicalSize::new(
@@ -758,11 +862,74 @@ impl PopupController {
         }
     }
 
+    pub fn is_context_menu(&self) -> bool {
+        self.inner.borrow().context_action.is_some()
+    }
+
+    pub fn handle_context_key(&self, key: &slint::winit_030::winit::keyboard::Key) -> bool {
+        use slint::winit_030::winit::keyboard::{Key, NamedKey};
+        if !self.is_context_menu() {
+            return false;
+        }
+        let inner = self.inner.borrow();
+        let Some(win) = inner.window.as_ref() else {
+            return false;
+        };
+        let selected = win.get_selected_index();
+        match key {
+            Key::Named(NamedKey::ArrowDown | NamedKey::ArrowUp) => {
+                let entries: Vec<_> = win.get_context_entries().iter().collect();
+                if let Some(i) =
+                    next_enabled(&entries, selected, *key == Key::Named(NamedKey::ArrowDown))
+                {
+                    win.set_selected_index(i as i32);
+                }
+            }
+            Key::Named(NamedKey::Enter) => {
+                drop(inner);
+                self.choose_context_entry(selected);
+            }
+            Key::Named(NamedKey::Escape) => {
+                drop(inner);
+                self.hide();
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn choose_context_entry(&self, index: i32) {
+        let inner = self.inner.borrow();
+        let Some(cb) = inner.context_action.clone() else {
+            return;
+        };
+        let entry = inner
+            .window
+            .as_ref()
+            .and_then(|win| win.get_context_entries().row_data(index as usize));
+        drop(inner);
+        if let Some(entry) = entry.filter(|e| e.enabled) {
+            self.hide();
+            cb(entry.id);
+        }
+    }
+
+    pub fn copy_link(&self, url: &str) {
+        if let Some(win) = self.inner.borrow().window.as_ref() {
+            win.invoke_copy_link(url.into());
+        }
+    }
+
     /// Updates menu properties (e.g. zoom percentage or bookmark bar checkmark) while open.
     #[allow(dead_code)] // Used by GLUE when zoom or bookmark bar state changes while menu is open.
     pub fn update_menu_state(&self, state: MenuState) {
         let mut inner = self.inner.borrow_mut();
-        let resize = inner.visible && inner.mode == Some(PopupMode::Menu) && inner.menu_state.update_ready != state.update_ready;
+        if inner.context_action.is_some() {
+            return;
+        }
+        let resize = inner.visible
+            && inner.mode == Some(PopupMode::Menu)
+            && inner.menu_state.update_ready != state.update_ready;
         inner.menu_state = state.clone();
         if resize && let Some(anchor) = inner.anchor {
             drop(inner);
@@ -1007,6 +1174,7 @@ impl PopupController {
             let mut inner = self.inner.borrow_mut();
             let prev = inner.visible;
             inner.visible = false;
+            inner.context_action = None;
             uninstall_mouse_hook(&mut inner);
             (
                 prev,
@@ -1173,6 +1341,13 @@ impl PopupController {
                 }
             });
         }
+
+        let weak = Rc::downgrade(&self.inner);
+        popup.on_context_clicked(move |idx| {
+            if let Some(inner) = weak.upgrade() {
+                PopupController { inner }.choose_context_entry(idx);
+            }
+        });
 
         let wire_menu = |action: MenuAction, close_on_click: bool| {
             let weak = Rc::downgrade(&self.inner);
@@ -1579,6 +1754,20 @@ fn uninstall_owner_subclass(owner_hwnd: isize) {
     }
 }
 
+fn remember_context_point(ctrl: Option<PopupController>, hwnd: HWND, lparam: LPARAM) {
+    if let Some(ctrl) = ctrl {
+        let mut pt = POINT {
+            x: lparam.0 as i16 as i32,
+            y: (lparam.0 >> 16) as i16 as i32,
+        };
+        if unsafe { ClientToScreen(hwnd, &mut pt) }.as_bool()
+            && let Ok(mut inner) = ctrl.inner.try_borrow_mut()
+        {
+            inner.context_point = Some(pt);
+        }
+    }
+}
+
 unsafe extern "system" fn popup_subclass_proc(
     hwnd: HWND,
     msg: u32,
@@ -1588,6 +1777,16 @@ unsafe extern "system" fn popup_subclass_proc(
     _dw_ref_data: usize,
 ) -> LRESULT {
     match msg {
+        WM_RBUTTONUP => {
+            remember_context_point(lookup_popup_controller(hwnd.0 as isize), hwnd, lparam)
+        }
+        WM_XBUTTONDOWN => {
+            if let Some(ctrl) = lookup_popup_controller(hwnd.0 as isize) {
+                Timer::single_shot(Duration::ZERO, move || ctrl.hide());
+            }
+            return LRESULT(1);
+        }
+        WM_XBUTTONUP => return LRESULT(1),
         WM_MOUSEACTIVATE => {
             // Never activate the popup on mouse click so keyboard focus stays in the main window.
             return LRESULT(MA_NOACTIVATE as isize);
@@ -1645,6 +1844,26 @@ unsafe extern "system" fn owner_subclass_proc(
     _dw_ref_data: usize,
 ) -> LRESULT {
     let hwnd_raw = hwnd.0 as isize;
+    match msg {
+        WM_RBUTTONUP => remember_context_point(lookup_owner_controller(hwnd_raw), hwnd, lparam),
+        WM_NCXBUTTONDOWN | WM_NCXBUTTONUP => {
+            let client_msg = if msg == WM_NCXBUTTONDOWN {
+                WM_XBUTTONDOWN
+            } else {
+                WM_XBUTTONUP
+            };
+            let _ = unsafe {
+                PostMessageW(
+                    Some(hwnd),
+                    client_msg,
+                    WPARAM(wparam.0 & 0xffff0000),
+                    LPARAM(0),
+                )
+            };
+            return LRESULT(1);
+        }
+        _ => {}
+    }
     let res = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
 
     match msg {
@@ -1683,10 +1902,22 @@ unsafe extern "system" fn owner_subclass_proc(
         }
         WM_PARENTNOTIFY => {
             let child_msg = (wparam.0 & 0xFFFF) as u32;
-            if matches!(
-                child_msg,
-                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
-            ) && let Some(ctrl) = lookup_owner_controller(hwnd_raw)
+            if child_msg == WM_XBUTTONDOWN
+                && let Some(ctrl) = lookup_owner_controller(hwnd_raw)
+            {
+                // HIWORD: XBUTTON1 (back) or XBUTTON2 (forward).
+                let forward = (wparam.0 >> 16) & 0xFFFF == 2;
+                let cb = ctrl
+                    .inner
+                    .try_borrow()
+                    .ok()
+                    .and_then(|g| g.on_child_side_button.clone());
+                if let Some(cb) = cb {
+                    cb(forward);
+                }
+            }
+            if matches!(child_msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN)
+                && let Some(ctrl) = lookup_owner_controller(hwnd_raw)
             {
                 let (was_vis, cb) = ctrl
                     .inner
@@ -1756,7 +1987,6 @@ unsafe extern "system" fn thread_mouse_hook_proc(
         WM_LBUTTONDOWN
             | WM_RBUTTONDOWN
             | WM_MBUTTONDOWN
-            | WM_XBUTTONDOWN
             | WM_NCLBUTTONDOWN
             | WM_NCRBUTTONDOWN
             | WM_NCMBUTTONDOWN
@@ -1851,6 +2081,49 @@ pub fn force_popup_topmost_above_owner(popup_hwnd: isize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_menu_disables_entries_with_nothing_to_close() {
+        let ids = |muted, index, count| -> Vec<_> {
+            tab_menu_entries(muted, index, count)
+                .into_iter()
+                .filter(|e| !e.enabled)
+                .map(|e| e.id)
+                .collect()
+        };
+        assert_eq!(
+            ids(false, 0, 1),
+            [ContextAction::CloseOthers, ContextAction::CloseRight]
+        );
+        assert_eq!(ids(false, 1, 2), [ContextAction::CloseRight]);
+        assert!(ids(false, 0, 2).is_empty());
+        assert_eq!(
+            tab_menu_entries(true, 0, 1)[2].label,
+            "Slå på ljudet för fliken"
+        );
+    }
+
+    #[test]
+    fn link_menu_offers_web_page_only_for_twitch() {
+        let has_web = |twitch| {
+            link_menu_entries(twitch)
+                .iter()
+                .any(|e| e.id == ContextAction::OpenWeb)
+        };
+        assert!(has_web(true));
+        assert!(!has_web(false));
+    }
+
+    #[test]
+    fn arrow_keys_skip_disabled_entries_and_wrap() {
+        let entries = tab_menu_entries(false, 0, 1);
+        // Last two entries are disabled.
+        assert_eq!(next_enabled(&entries, -1, true), Some(0));
+        assert_eq!(next_enabled(&entries, -1, false), Some(3));
+        assert_eq!(next_enabled(&entries, 3, true), Some(0));
+        assert_eq!(next_enabled(&entries, 0, false), Some(3));
+        assert_eq!(next_enabled(&[], -1, true), None);
+    }
 
     #[test]
     fn compute_rect_places_left_aligned_below_anchor_at_100_dpi() {

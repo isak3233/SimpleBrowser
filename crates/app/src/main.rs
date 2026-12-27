@@ -37,7 +37,7 @@ use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::winit_030::winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use slint::winit_030::winit::event::{ElementState, WindowEvent};
+use slint::winit_030::winit::event::{ElementState, MouseButton, WindowEvent};
 use slint::winit_030::winit::keyboard::{Key, ModifiersState, NamedKey};
 use slint::winit_030::{EventResult, WinitWindowAccessor};
 use slint::{BackendSelector, ComponentHandle, Timer, TimerMode};
@@ -80,13 +80,14 @@ pub mod window_ops {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
     use windows::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, GWL_STYLE, GetClientRect, GetWindowLongPtrW, GetWindowPlacement,
-        GetWindowRect, ICON_BIG, ICON_SMALL, IMAGE_ICON, IsIconic, LR_DEFAULTSIZE, LR_SHARED,
-        LoadImageW, PostMessageW, SW_HIDE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-        SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement,
-        SetWindowPos, ShowWindow, WINDOWPLACEMENT, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MOUSEMOVE, WM_SETICON, WS_CLIPCHILDREN, WS_MAXIMIZE,
+        BringWindowToTop, EnumChildWindows, GWL_STYLE, GetClassNameW, GetClientRect,
+        GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, ICON_BIG, ICON_SMALL, IMAGE_ICON,
+        IsIconic, IsWindowVisible, LR_DEFAULTSIZE, LR_SHARED, LoadImageW, PostMessageW, SW_HIDE,
+        SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
+        SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, WINDOWPLACEMENT, WM_CLOSE,
+        WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PARENTNOTIFY, WM_RBUTTONDOWN,
+        WM_RBUTTONUP, WM_SETICON, WM_XBUTTONDOWN, WM_XBUTTONUP, WS_CLIPCHILDREN, WS_MAXIMIZE,
         WS_OVERLAPPEDWINDOW,
     };
     use windows_core::PCWSTR;
@@ -209,12 +210,87 @@ pub mod window_ops {
         }
     }
 
-    /// Posts a press of Escape, F or M to our own window (test scripts).
+    /// Posts one button click to the main window, the popup or a child window (test scripts).
+    /// `web` also sends the `WM_PARENTNOTIFY` that Windows sends for real input, which posted
+    /// messages do not produce.
+    pub fn post_mouse(
+        main: isize,
+        popup: Option<isize>,
+        target: &str,
+        button: &str,
+        x: i32,
+        y: i32,
+    ) {
+        let main_hwnd = HWND(main as *mut c_void);
+        let hwnd = match target {
+            "popup" => popup.map(|p| HWND(p as *mut c_void)),
+            "video" => visible_child(main_hwnd, "SimpleBrowserMpvHost"),
+            "web" => visible_child(main_hwnd, "Chrome_RenderWidgetHostHWND"),
+            _ => Some(main_hwnd),
+        };
+        let Some(hwnd) = hwnd else {
+            eprintln!("script: no {target} window for mouse");
+            return;
+        };
+        let at = LPARAM(((y as isize) << 16) | (x as isize & 0xFFFF));
+        // Message pair and wParam of the press and the release.
+        let (down, up, down_w, up_w): (u32, u32, usize, usize) = match button {
+            "right" => (WM_RBUTTONDOWN, WM_RBUTTONUP, 2, 0),
+            "back" => (WM_XBUTTONDOWN, WM_XBUTTONUP, 0x0001_0020, 0x0001_0000),
+            "forward" => (WM_XBUTTONDOWN, WM_XBUTTONUP, 0x0002_0040, 0x0002_0000),
+            _ => (WM_LBUTTONDOWN, WM_LBUTTONUP, 1, 0),
+        };
+        unsafe {
+            if target == "web" && down == WM_XBUTTONDOWN {
+                SendMessageW(
+                    main_hwnd,
+                    WM_PARENTNOTIFY,
+                    Some(WPARAM(down_w & 0xFFFF_0000 | down as usize)),
+                    Some(at),
+                );
+            }
+            let _ = PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), at);
+            let _ = PostMessageW(Some(hwnd), down, WPARAM(down_w), at);
+            let _ = PostMessageW(Some(hwnd), up, WPARAM(up_w), at);
+        }
+    }
+
+    /// The first visible descendant of the window with this class.
+    fn visible_child(parent: HWND, class: &str) -> Option<HWND> {
+        struct Search<'a> {
+            class: &'a str,
+            found: Option<HWND>,
+        }
+        unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> windows_core::BOOL {
+            // SAFETY: `data` is the `Search` on the caller's stack during `EnumChildWindows`.
+            let search = unsafe { &mut *(data.0 as *mut Search) };
+            let mut name = [0u16; 64];
+            let len = unsafe { GetClassNameW(hwnd, &mut name) } as usize;
+            if String::from_utf16_lossy(&name[..len]) == search.class
+                && unsafe { IsWindowVisible(hwnd) }.as_bool()
+            {
+                search.found = Some(hwnd);
+                return false.into();
+            }
+            true.into()
+        }
+        let mut search = Search { class, found: None };
+        let data = LPARAM((&raw mut search) as isize);
+        unsafe {
+            let _ = EnumChildWindows(Some(parent), Some(visit), data);
+        }
+        search.found
+    }
+
+    /// Posts a press of Escape, F, M, Up, Down or Enter to our own window (test scripts).
     pub fn post_key(hwnd: isize, key: char) {
         // Virtual key and scan code.
         let (vk, scan): (usize, isize) = match key {
             'f' => (0x46, 0x21),
             'm' => (0x4D, 0x32),
+            '\u{2191}' => (0x26, 0x148),
+            '\u{2193}' => (0x28, 0x150),
+            '\r' => (0x0D, 0x1C),
             _ => (0x1B, 0x01),
         };
         // No key-up: it would come between the key-down and the character winit expects after it.
@@ -797,6 +873,20 @@ fn main() {
                     last_cursor.set(Some((position.x, position.y)));
                 }
                 WindowEvent::MouseInput {
+                    state,
+                    button: button @ (MouseButton::Back | MouseButton::Forward),
+                    ..
+                } => {
+                    if *state == ElementState::Pressed {
+                        controller.mouse_navigate(if *button == MouseButton::Back {
+                            ShortcutAction::GoBack
+                        } else {
+                            ShortcutAction::GoForward
+                        });
+                    }
+                    return EventResult::PreventDefault;
+                }
+                WindowEvent::MouseInput {
                     state: ElementState::Pressed,
                     ..
                 } => {
@@ -806,6 +896,9 @@ fn main() {
                 WindowEvent::KeyboardInput { event, .. }
                     if event.state == ElementState::Pressed =>
                 {
+                    if controller.handle_context_key(&event.logical_key) {
+                        return EventResult::PreventDefault;
+                    }
                     if matches!(event.logical_key, Key::Named(NamedKey::Escape))
                         && modifiers.get().is_empty()
                     {
@@ -865,6 +958,10 @@ fn main() {
     {
         let c = Rc::clone(&controller);
         ui.on_close_tab(move |id| c.enqueue(AppEvent::Ui(UiCommand::CloseTab(id))));
+    }
+    {
+        let c = Rc::clone(&controller);
+        ui.on_tab_context_menu(move |id| c.enqueue(AppEvent::Ui(UiCommand::TabMenu(id))));
     }
     {
         let c = Rc::clone(&controller);

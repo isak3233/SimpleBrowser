@@ -77,6 +77,7 @@ export component TabStrip inherits Rectangle {
     callback close-tab(int);
     callback activate-tab(int);
     callback toggle-tab-mute(int);
+    callback tab-context-menu(int);
     callback move-tab(int, int);
     callback window-minimize();
     callback window-toggle-maximize();
@@ -202,7 +203,9 @@ export component TabStrip inherits Rectangle {
                 accessible-label: tab.title != "" ? tab.title : "Flik";
 
                 pointer-event(ev) => {
-                    if (ev.button == PointerEventButton.middle && ev.kind == PointerEventKind.up) {
+                    if (ev.button == PointerEventButton.right && ev.kind == PointerEventKind.up) {
+                        root.tab-context-menu(tab.id);
+                    } else if (ev.button == PointerEventButton.middle && ev.kind == PointerEventKind.up) {
                         root.close-tab(tab.id);
                     } else if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
                         root.drag-tab-id = tab.id;
@@ -407,6 +410,11 @@ export component TabStrip inherits Rectangle {
                 mouse-cursor: pointer;
                 accessible-role: button;
                 accessible-label: tab.muted ? "Slå på ljud" : "Stäng av ljud";
+                pointer-event(ev) => {
+                    if ev.button == PointerEventButton.right && ev.kind == PointerEventKind.up {
+                        root.tab-context-menu(tab.id);
+                    }
+                }
                 clicked => { root.toggle-tab-mute(tab.id); }
             }
 
@@ -420,6 +428,11 @@ export component TabStrip inherits Rectangle {
                 mouse-cursor: pointer;
                 accessible-role: button;
                 accessible-label: "Stäng flik";
+                pointer-event(ev) => {
+                    if ev.button == PointerEventButton.right && ev.kind == PointerEventKind.up {
+                        root.tab-context-menu(tab.id);
+                    }
+                }
                 clicked => { root.close-tab(tab.id); }
             }
         }

@@ -189,6 +189,10 @@ pub struct TabEntry {
 
 impl TabEntry {
     pub fn new(id: i32, kind: TabKind, url: String, title: String, opener_id: Option<i32>) -> Self {
+        let mut history = TabHistory::new();
+        if kind == TabKind::NewTab {
+            history.push("simple://newtab".into(), HistoryMode::Native);
+        }
         Self {
             id,
             kind,
@@ -205,7 +209,7 @@ impl TabEntry {
             can_go_forward: false,
             web_can_go_back: false,
             web_can_go_forward: false,
-            history: TabHistory::new(),
+            history,
             twitch_force_web: false,
             suspended: false,
             unloaded: false,
@@ -524,6 +528,16 @@ impl TabStore {
         )
     }
 
+    /// A new tab that navigates to a page at once (link, duplicate, launch, menu): unlike a new
+    /// tab page the user has seen, it has nothing to go back to.
+    pub fn open_tab_for_page(&mut self, position: OpenPosition, activate: bool) -> i32 {
+        let id = self.open_new_tab(position, activate);
+        if let Some(tab) = self.get_mut(id) {
+            tab.history = TabHistory::new();
+        }
+        id
+    }
+
     pub fn close_tab(&mut self, id: i32) -> Option<CloseOutcome> {
         let idx = self.index_of(id)?;
         let closed = self.tabs.remove(idx);
@@ -633,6 +647,20 @@ impl TabStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_shown_new_tab_page_is_part_of_history() {
+        let mut store = TabStore::new();
+        let shown = store.open_new_tab(OpenPosition::End, true);
+        let direct = store.open_tab_for_page(OpenPosition::End, true);
+        for id in [shown, direct] {
+            let tab = store.get_mut(id).unwrap();
+            tab.history
+                .push("https://example.com/".into(), HistoryMode::Web);
+        }
+        assert!(store.get(shown).unwrap().history.can_go_back());
+        assert!(!store.get(direct).unwrap().history.can_go_back());
+    }
 
     #[test]
     fn replace_current_drops_the_redirecting_page() {

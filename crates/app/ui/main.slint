@@ -30,6 +30,8 @@ import {
     SuggestionKind,
     SuggestionItem,
     MenuState,
+    ContextEntry,
+    ContextAction,
 } from "popup.slint";
 import {
     HistoryPage,
@@ -79,6 +81,8 @@ export {
     SuggestionKind,
     SuggestionItem,
     MenuState,
+    ContextEntry,
+    ContextAction,
     HistoryRow,
     HistoryClearRange,
     BookmarkItem,
@@ -185,6 +189,7 @@ export component MainWindow inherits Window {
     callback close-tab(int);
     callback activate-tab(int);
     callback toggle-tab-mute(int);
+    callback tab-context-menu(int);
     callback move-tab(int, int);
     callback navigate(string);
     callback address-edited(string);
@@ -278,6 +283,7 @@ export component MainWindow inherits Window {
             new-tab => { root.new-tab(); }
             close-tab(id) => { root.close-tab(id); }
             activate-tab(id) => { root.activate-tab(id); }
+            tab-context-menu(id) => { root.tab-context-menu(id); }
             toggle-tab-mute(id) => { root.toggle-tab-mute(id); }
             move-tab(id, idx) => { root.move-tab(id, idx); }
             window-minimize => { root.window-minimize(); }

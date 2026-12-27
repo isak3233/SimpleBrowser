@@ -771,6 +771,13 @@ unsafe extern "system" fn mpv_host_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_XBUTTONDOWN, WM_XBUTTONUP};
+    if matches!(msg, WM_XBUTTONDOWN | WM_XBUTTONUP) {
+        if let Ok(parent) = unsafe { GetParent(hwnd) } {
+            let _ = unsafe { PostMessageW(Some(parent), msg, wparam, LPARAM(0)) };
+        }
+        return LRESULT(1);
+    }
     let key = hwnd.0 as isize;
     match msg {
         WM_SIZE | WM_DPICHANGED_AFTERPARENT => {

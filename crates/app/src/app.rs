@@ -68,8 +68,8 @@ use crate::web::{
     WebTab, WebTabCreateParams, decide_popup,
 };
 use crate::{
-    BookmarkItem, DownloadRow, DownloadRowState, HistoryClearRange, HistoryRow, MainWindow,
-    MenuState, PageKind, PopupMode, SettingsData, SuggestionKind, TabInfo, window_ops,
+    BookmarkItem, ContextAction, DownloadRow, DownloadRowState, HistoryClearRange, HistoryRow,
+    MainWindow, MenuState, PageKind, PopupMode, SettingsData, SuggestionKind, TabInfo, window_ops,
 };
 
 const DOWNLOAD_UI_THROTTLE: Duration = Duration::from_millis(250);
@@ -177,6 +177,10 @@ pub enum UiCommand {
     ActivateSuggestion(String),
     DeleteHistorySuggestion(String),
     ChildViewClicked,
+    /// A side button went down over a child window (`true` = forward).
+    ChildSideButton(bool),
+    TabMenu(i32),
+    TabAction(i32, ContextAction),
     ToggleBookmark,
     ToggleMenu,
     OpenUrl(String),
@@ -982,6 +986,14 @@ impl AppController {
                 }
             });
         }
+        {
+            let weak = Rc::downgrade(self);
+            self.popup.on_child_side_button(move |forward| {
+                if let Some(ctrl) = weak.upgrade() {
+                    ctrl.enqueue(AppEvent::Ui(UiCommand::ChildSideButton(forward)));
+                }
+            });
+        }
     }
 
     pub fn start_adblock_background_updater(self: &Rc<Self>) {
@@ -1110,7 +1122,7 @@ impl AppController {
                     let new_id = self
                         .tabs
                         .borrow_mut()
-                        .open_new_tab(OpenPosition::End, true);
+                        .open_tab_for_page(OpenPosition::End, true);
                     self.hide_tab_view(prev_active, false);
                     self.navigate_tab_raw(new_id, &raw);
                 }
@@ -1168,8 +1180,9 @@ impl AppController {
         self.sync_popup_ui_flags();
     }
 
+    /// The browser menu of the toolbar button (context menus share its popup mode).
     pub fn is_menu_open(&self) -> bool {
-        self.popup.mode() == Some(PopupMode::Menu)
+        self.popup.mode() == Some(PopupMode::Menu) && !self.popup.is_context_menu()
     }
 
     pub fn on_main_window_mouse_press(&self, cursor_phys: Option<(f64, f64)>) {
@@ -1183,7 +1196,7 @@ impl AppController {
         let scale = f64::from(ui.window().scale_factor()).max(0.5);
         let pt = cursor_phys.map(|(x, y)| ((x / scale) as f32, (y / scale) as f32));
         let keep_open = match (mode, pt) {
-            (PopupMode::Menu, Some((x, y))) => {
+            (PopupMode::Menu, Some((x, y))) if !self.popup.is_context_menu() => {
                 let bx = ui.get_menu_button_x();
                 let by = ui.get_menu_button_y();
                 let bw = ui.get_menu_button_width();
@@ -1207,7 +1220,7 @@ impl AppController {
     fn sync_popup_ui_flags(&self) {
         if let Some(ui) = self.ui.upgrade() {
             let mode = self.popup.mode();
-            ui.set_menu_open(mode == Some(PopupMode::Menu));
+            ui.set_menu_open(self.is_menu_open());
             ui.set_suggestions_open(mode == Some(PopupMode::Suggestions));
         }
     }
@@ -1395,7 +1408,7 @@ impl AppController {
                 let new_id = self
                     .tabs
                     .borrow_mut()
-                    .open_new_tab(OpenPosition::End, true);
+                    .open_tab_for_page(OpenPosition::End, true);
                 self.hide_tab_view(prev_active, next_twitch);
                 self.navigate_tab_raw(new_id, &url);
             }
@@ -1439,7 +1452,7 @@ impl AppController {
         let new_id = self
             .tabs
             .borrow_mut()
-            .open_new_tab(OpenPosition::End, true);
+            .open_tab_for_page(OpenPosition::End, true);
         self.account.login_tab_opened(new_id);
         self.hide_tab_view(prev_active, false);
         self.navigate_tab_to_web(new_id, url, true, true);
@@ -1833,7 +1846,10 @@ impl AppController {
             UiCommand::AddressCancelled => self.cmd_address_cancelled(),
             UiCommand::ActivateSuggestion(url) => self.cmd_activate_suggestion(url),
             UiCommand::DeleteHistorySuggestion(url) => self.cmd_delete_history_suggestion(&url),
+            UiCommand::TabMenu(id) => self.show_tab_menu(id),
+            UiCommand::TabAction(id, action) => self.tab_menu_action(id, action),
             UiCommand::ChildViewClicked => self.cmd_child_view_clicked(),
+            UiCommand::ChildSideButton(forward) => self.child_side_button(forward),
             UiCommand::ToggleBookmark => self.cmd_toggle_bookmark(),
             UiCommand::ToggleMenu => self.cmd_toggle_menu(),
             UiCommand::OpenUrl(url) => {
@@ -1842,9 +1858,31 @@ impl AppController {
                 self.clear_address_focus();
                 self.navigate_stored_url(active_id, TabKind::Web, url);
             }
-            UiCommand::NativeLink { url, force_web, context_menu } => {
-                if !context_menu || self.parent_hwnd.get().is_some_and(crate::popup::choose_open_link) {
-                    self.open_background_link(url, force_web);
+            UiCommand::NativeLink {
+                url,
+                force_web,
+                context_menu,
+            } => {
+                if context_menu {
+                    let entries =
+                        crate::popup::link_menu_entries(crate::router::is_twitch_domain(&url));
+                    let weak = Rc::downgrade(self);
+                    self.focus_host();
+                    self.popup.show_context(entries, move |action| {
+                        if let Some(ctrl) = weak.upgrade() {
+                            if action == ContextAction::CopyLink {
+                                ctrl.popup.copy_link(&url);
+                            } else {
+                                ctrl.open_link(
+                                    url.clone(),
+                                    force_web || action == ContextAction::OpenWeb,
+                                    action == ContextAction::OpenForeground,
+                                );
+                            }
+                        }
+                    });
+                } else {
+                    self.open_link(url, force_web, false);
                 }
             }
             UiCommand::OpenBookmarksPage => self.cmd_open_bookmarks(),
@@ -2710,6 +2748,131 @@ impl AppController {
         self.schedule_session_save();
     }
 
+    fn show_tab_menu(self: &Rc<Self>, id: i32) {
+        let entries = {
+            let tabs = self.tabs.borrow();
+            let Some(index) = tabs.index_of(id) else {
+                return;
+            };
+            crate::popup::tab_menu_entries(tabs.tabs()[index].muted, index, tabs.tabs().len())
+        };
+        let weak = Rc::downgrade(self);
+        self.focus_host();
+        self.popup.show_context(entries, move |action| {
+            if let Some(ctrl) = weak.upgrade() {
+                ctrl.enqueue(AppEvent::Ui(UiCommand::TabAction(id, action)));
+            }
+        });
+    }
+
+    fn tab_menu_action(self: &Rc<Self>, id: i32, action: ContextAction) {
+        match action {
+            ContextAction::Reload => self.reload_tab(id),
+            ContextAction::Mute => self.cmd_toggle_tab_mute(id),
+            ContextAction::Close => self.cmd_close_tab(id),
+            ContextAction::Duplicate => {
+                let mut tabs = self.tabs.borrow_mut();
+                let Some(source) = tabs.get(id) else { return };
+                let (kind, url, muted, force_web) = (
+                    source.kind,
+                    source.url.clone(),
+                    source.muted,
+                    source.twitch_force_web,
+                );
+                let copy = tabs.open_tab_for_page(OpenPosition::NextTo(id), false);
+                if let Some(tab) = tabs.get_mut(copy) {
+                    tab.muted = muted;
+                    tab.twitch_force_web = force_web
+                        || (kind == TabKind::Web && crate::router::is_twitch_domain(&url));
+                }
+                drop(tabs);
+                self.cmd_activate_tab(copy);
+                self.navigate_stored_url(copy, kind, url);
+                self.schedule_session_save();
+            }
+            ContextAction::CloseOthers | ContextAction::CloseRight => {
+                let tabs = self.tabs.borrow();
+                let Some(index) = tabs.index_of(id) else {
+                    return;
+                };
+                let closing: Vec<_> = tabs
+                    .tabs()
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, tab)| {
+                        tab.id != id && (action == ContextAction::CloseOthers || *i > index)
+                    })
+                    .map(|(_, tab)| tab.id)
+                    .collect();
+                let active = tabs.active_id();
+                drop(tabs);
+                if closing.contains(&active) {
+                    self.cmd_activate_tab(id);
+                }
+                for tab in closing.into_iter().rev() {
+                    self.cmd_close_tab(tab);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn handle_context_key(&self, key: &slint::winit_030::winit::keyboard::Key) -> bool {
+        self.popup.handle_context_key(key)
+    }
+
+    /// A side button over a web page. WebView2 gets the press too and walks its own history, so
+    /// the tab history is only used when the page has none in that direction. Video windows post
+    /// the button to the main window instead and end up in `mouse_navigate`.
+    fn child_side_button(self: &Rc<Self>, forward: bool) {
+        let web_history = self
+            .tabs
+            .borrow()
+            .active_tab()
+            .filter(|t| t.kind == TabKind::Web)
+            .map(|t| {
+                if forward {
+                    t.web_can_go_forward
+                } else {
+                    t.web_can_go_back
+                }
+            });
+        let Some(web_history) = web_history else {
+            return;
+        };
+        if self.popup.is_visible() {
+            self.hide_popup();
+        } else if !web_history {
+            self.mouse_navigate(if forward {
+                ShortcutAction::GoForward
+            } else {
+                ShortcutAction::GoBack
+            });
+        }
+    }
+
+    pub fn mouse_navigate(self: &Rc<Self>, action: ShortcutAction) {
+        if self.popup.is_visible() {
+            self.hide_popup();
+            return;
+        }
+        if let Some(ui) = self.ui.upgrade() {
+            if ui.get_close_confirm_visible() {
+                self.cmd_cancel_close_with_downloads();
+                return;
+            }
+            let channel = ui.global::<crate::TwitchChannel>();
+            if self.is_active_twitch_channel()
+                && (channel.get_quality_menu_open() || channel.get_emote_picker_open())
+            {
+                channel.set_quality_menu_open(false);
+                channel.set_emote_picker_open(false);
+                return;
+            }
+        }
+        self.enqueue(AppEvent::Shortcut(action));
+    }
+
     pub fn cmd_new_tab(self: &Rc<Self>) {
         self.hide_popup();
         let prev_active = self.tabs.borrow().active_id();
@@ -2731,6 +2894,10 @@ impl AppController {
         };
 
         if let Some(url) = custom_new_tab {
+            // The built-in new tab page was never shown, so there is nothing to go back to.
+            if let Some(tab) = self.tabs.borrow_mut().get_mut(new_id) {
+                tab.history = Default::default();
+            }
             self.navigate_stored_url(new_id, TabKind::Web, url);
             self.schedule_session_save();
             return;
@@ -2861,14 +3028,11 @@ impl AppController {
             return;
         };
         let prev_active = self.tabs.borrow().active_id();
-        let new_id = self.tabs.borrow_mut().open_new_tab(
-            OpenPosition::At(closed.original_index),
-            true,
-        );
-        let next_twitch = matches!(
-            crate::router::resolve(&closed.url),
-            RouteTarget::Native(_)
-        );
+        let new_id = self
+            .tabs
+            .borrow_mut()
+            .open_tab_for_page(OpenPosition::At(closed.original_index), true);
+        let next_twitch = matches!(crate::router::resolve(&closed.url), RouteTarget::Native(_));
         self.hide_tab_view(prev_active, next_twitch);
         self.navigate_stored_url(new_id, closed.kind, closed.url);
         self.schedule_session_save();
@@ -3074,7 +3238,11 @@ impl AppController {
     fn navigate_history_entry(self: &Rc<Self>, tab_id: i32, entry: HistoryEntry) {
         match entry.mode {
             HistoryMode::Native => {
-                if entry.url.eq_ignore_ascii_case("simple://historik") {
+                if entry.url == "simple://newtab" {
+                    self.transition_tab_to_new_tab(tab_id);
+                } else if entry.url.starts_with("simple://video") {
+                    self.navigate_stored_url(tab_id, TabKind::Video, entry.url);
+                } else if entry.url.eq_ignore_ascii_case("simple://historik") {
                     self.navigate_tab_to_history(tab_id, false);
                 } else if entry.url.eq_ignore_ascii_case("simple://bokmarken") {
                     self.navigate_tab_to_bookmarks(tab_id, false);
@@ -3096,10 +3264,27 @@ impl AppController {
     }
 
     pub fn cmd_reload(self: &Rc<Self>) {
+        let id = self.tabs.borrow().active_id();
+        self.reload_tab(id);
+    }
+
+    fn reload_tab(self: &Rc<Self>, id: i32) {
+        let unloaded = self
+            .tabs
+            .borrow()
+            .get(id)
+            .filter(|t| t.unloaded)
+            .map(|t| (t.kind, t.id == self.tabs.borrow().active_id()));
+        if let Some((kind, active)) = unloaded {
+            if active || kind == TabKind::Web || kind.is_twitch() {
+                self.load_restored_tab(id, false);
+            }
+            return;
+        }
         let active_info = self
             .tabs
             .borrow()
-            .active_tab()
+            .get(id)
             .map(|t| (t.id, t.kind, t.url.clone()));
         let Some((id, kind, url)) = active_info else {
             return;
@@ -3464,8 +3649,11 @@ impl AppController {
             t.title = "Ny flik".to_string();
             t.loading = false;
             t.audible = false;
-            t.can_go_back = false;
-            t.can_go_forward = false;
+            t.web_can_go_back = false;
+            t.web_can_go_forward = false;
+            t.history
+                .push("simple://newtab".into(), HistoryMode::Native);
+            t.refresh_nav_flags();
             t.suspended = false;
             t.unloaded = false;
             t.zoom_percent = 100;
@@ -3642,8 +3830,10 @@ impl AppController {
             t.title = "Video".to_string();
             t.loading = false;
             t.audible = false;
-            t.can_go_back = false;
-            t.can_go_forward = false;
+            t.web_can_go_back = false;
+            t.web_can_go_forward = false;
+            t.history.push(t.url.clone(), HistoryMode::Native);
+            t.refresh_nav_flags();
             t.suspended = false;
             t.error_text.clear();
             t.has_favicon = false;
@@ -4031,10 +4221,10 @@ impl AppController {
         if let RouteTarget::Native(route) = crate::router::resolve(&uri) {
             deferral.complete();
             let prev_active = self.tabs.borrow().active_id();
-            let new_id = self.tabs.borrow_mut().open_new_tab(
-                OpenPosition::NextTo(opener_tab_id),
-                activate,
-            );
+            let new_id = self
+                .tabs
+                .borrow_mut()
+                .open_tab_for_page(OpenPosition::NextTo(opener_tab_id), activate);
             if activate {
                 self.hide_tab_view(prev_active, true);
             }
@@ -5215,6 +5405,13 @@ impl AppController {
                 }
                 self.schedule_script_step(Duration::ZERO);
             }
+            ScriptCommand::PostMouse(target, button, x, y) => {
+                if let Some(hwnd) = self.parent_hwnd.get() {
+                    let popup = self.popup.popup_hwnd();
+                    window_ops::post_mouse(hwnd, popup, &target, &button, x, y);
+                }
+                self.schedule_script_step(Duration::ZERO);
+            }
             ScriptCommand::TypeAddress(text) => {
                 self.ignore_next_focus_load.set(false);
                 if let Some(ui) = self.ui.upgrade() {
@@ -6071,7 +6268,7 @@ impl AppController {
             return;
         }
         *self.pending_suggest_query.borrow_mut() = None;
-        if self.popup.mode() == Some(PopupMode::Menu) {
+        if self.is_menu_open() {
             self.hide_popup();
             return;
         }
@@ -6203,7 +6400,7 @@ impl AppController {
                 let new_id = self
                     .tabs
                     .borrow_mut()
-                    .open_new_tab(OpenPosition::End, true);
+                    .open_tab_for_page(OpenPosition::End, true);
                 self.hide_tab_view(prev_active, false);
                 self.navigate_tab_to_history(new_id, true);
             }
@@ -6231,24 +6428,27 @@ impl AppController {
                 let new_id = self
                     .tabs
                     .borrow_mut()
-                    .open_new_tab(OpenPosition::End, true);
+                    .open_tab_for_page(OpenPosition::End, true);
                 self.hide_tab_view(prev_active, false);
                 self.navigate_tab_to_bookmarks(new_id, true);
             }
         }
     }
 
-    fn open_background_link(self: &Rc<Self>, url: String, force_web: bool) {
+    fn open_link(self: &Rc<Self>, url: String, force_web: bool, activate: bool) {
         self.hide_popup();
         let mut tabs = self.tabs.borrow_mut();
         let prev_active = tabs.active_id();
-        let new_id = tabs.open_new_tab(OpenPosition::NextTo(prev_active), false);
+        let new_id = tabs.open_tab_for_page(OpenPosition::NextTo(prev_active), false);
         if let Some(tab) = tabs.get_mut(new_id) {
             tab.twitch_force_web = force_web;
         }
         drop(tabs);
         self.navigate_stored_url(new_id, TabKind::Web, url);
         self.twitch.defer_play_until_shown(new_id);
+        if activate {
+            self.cmd_activate_tab(new_id);
+        }
         self.schedule_session_save();
     }
 
@@ -6467,7 +6667,7 @@ impl AppController {
                 let new_id = self
                     .tabs
                     .borrow_mut()
-                    .open_new_tab(OpenPosition::End, true);
+                    .open_tab_for_page(OpenPosition::End, true);
                 self.hide_tab_view(prev_active, false);
                 self.navigate_tab_to_downloads(new_id, true);
             }
@@ -6493,7 +6693,7 @@ impl AppController {
                 let new_id = self
                     .tabs
                     .borrow_mut()
-                    .open_new_tab(OpenPosition::End, true);
+                    .open_tab_for_page(OpenPosition::End, true);
                 self.hide_tab_view(prev_active, false);
                 self.navigate_tab_to_settings(new_id, true);
             }

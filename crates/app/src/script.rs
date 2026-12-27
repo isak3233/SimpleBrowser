@@ -44,8 +44,11 @@ pub enum ScriptCommand {
     TwitchUi(String, String),
     /// A click in the video, in physical pixels; negative counts from the right or bottom edge.
     TwitchClick(i32, i32),
-    /// A key press posted to the own window (`escape`, `f`, `m`).
+    /// A key press posted to the own window (`escape`, `f`, `m`, `up`, `down`, `enter`).
     PostKey(char),
+    /// `mouse <main|popup|video|web> <left|right|back|forward> [x y]`: a button posted to one of
+    /// the own windows at client coordinates in physical pixels.
+    PostMouse(String, String, i32, i32),
     TypeAddress(String),
     AddressFocus,
     AddressBlur,
@@ -259,8 +262,24 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptCommand>, String> {
                 "escape" | "esc" => ScriptCommand::PostKey('\u{1b}'),
                 "f" => ScriptCommand::PostKey('f'),
                 "m" => ScriptCommand::PostKey('m'),
-                _ => return Err("script: 'post-key' requires <escape|f|m>".into()),
+                "up" => ScriptCommand::PostKey('\u{2191}'),
+                "down" => ScriptCommand::PostKey('\u{2193}'),
+                "enter" => ScriptCommand::PostKey('\r'),
+                _ => return Err("script: 'post-key' requires <escape|f|m|up|down|enter>".into()),
             },
+            "mouse" => {
+                let parts: Vec<&str> = arg.split_whitespace().collect();
+                let valid = matches!(parts.len(), 2 | 4)
+                    && matches!(parts[0], "main" | "popup" | "video" | "web")
+                    && matches!(parts[1], "left" | "right" | "back" | "forward");
+                let coord = |i: usize| parts.get(i).map_or(Ok(10), |v| v.parse::<i32>());
+                match (valid, valid.then(|| (coord(2), coord(3)))) {
+                    (true, Some((Ok(x), Ok(y)))) => {
+                        ScriptCommand::PostMouse(parts[0].into(), parts[1].into(), x, y)
+                    }
+                    _ => return Err(format!("script: invalid mouse '{arg}'")),
+                }
+            }
             "type-address" | "type_address" => ScriptCommand::TypeAddress(arg.to_string()),
             "address-focus" | "address_focus" => ScriptCommand::AddressFocus,
             "address-blur" | "address_blur" => ScriptCommand::AddressBlur,
@@ -653,6 +672,20 @@ mod tests {
         assert!(line.contains("\"total_pws_mb\":64"));
         assert!(line.contains("\"twitch\":{\"status\":\"live\",\"chat_rows\":12}"));
         assert!(line.contains("\"phase5\":{\"popup_visible\":false}"));
+    }
+
+    #[test]
+    fn parses_mouse_and_menu_key_commands() {
+        assert_eq!(
+            parse_script("mouse web back;mouse main right 40 12;post-key down").unwrap(),
+            vec![
+                ScriptCommand::PostMouse("web".into(), "back".into(), 10, 10),
+                ScriptCommand::PostMouse("main".into(), "right".into(), 40, 12),
+                ScriptCommand::PostKey('\u{2193}'),
+            ]
+        );
+        assert!(parse_script("mouse tray left").is_err());
+        assert!(parse_script("mouse main left 4").is_err());
     }
 
     #[test]
