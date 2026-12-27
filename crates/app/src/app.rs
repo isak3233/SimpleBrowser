@@ -6157,6 +6157,19 @@ impl AppController {
                 }
                 self.schedule_script_step(Duration::ZERO);
             }
+            ScriptCommand::TabDrag { tab, x, y, end } => {
+                self.shared.script_drag(tab, x, y, end);
+                self.schedule_script_step(Duration::ZERO);
+            }
+            ScriptCommand::DragShot(path) => {
+                if let Some(hwnd) = self.shared.drag_preview_hwnd()
+                    && let Err(err) =
+                        window_ops::capture_window_screenshot(hwnd, std::path::Path::new(&path))
+                {
+                    eprintln!("dragshot failed: {err}");
+                }
+                self.schedule_script_step(Duration::ZERO);
+            }
             ScriptCommand::Resize(w, h) => {
                 if let Some(hwnd) = self.parent_hwnd.get() {
                     window_ops::resize_window(hwnd, w as i32, h as i32, self.shared.cfg.no_activate);

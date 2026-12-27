@@ -103,10 +103,27 @@ pub enum ScriptCommand {
     PopupHide,
     FlushStore,
     Wait(f64),
+    /// `tabdrag <tab id> <screen x> <screen y> <drop|hold|esc>`: drags a tab without the mouse.
+    TabDrag {
+        tab: i32,
+        x: i32,
+        y: i32,
+        end: DragEnd,
+    },
+    /// A picture of the card that follows a dragged tab.
+    DragShot(String),
     Dump(Option<String>),
     /// `twitch-account <action> [argument]`: what the Twitch buttons do, for tests.
     TwitchAccount(String),
     Quit,
+}
+
+/// How a scripted tab drag goes on at its last point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragEnd {
+    Drop,
+    Hold,
+    Esc,
 }
 
 pub fn parse_script(raw: &str) -> Result<Vec<ScriptCommand>, String> {
@@ -145,6 +162,32 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptCommand>, String> {
                     id => Some(id.parse().map_err(|_| invalid())?),
                 };
                 ScriptCommand::MoveTabToWindow { tab, window }
+            }
+            "tabdrag" => {
+                let invalid = || {
+                    format!("script: 'tabdrag' needs <id> <x> <y> <drop|hold|esc>, got '{arg}'")
+                };
+                let parts: Vec<&str> = arg.split_whitespace().collect();
+                let [tab, x, y, end] = parts[..] else {
+                    return Err(invalid());
+                };
+                ScriptCommand::TabDrag {
+                    tab: tab.parse().map_err(|_| invalid())?,
+                    x: x.parse().map_err(|_| invalid())?,
+                    y: y.parse().map_err(|_| invalid())?,
+                    end: match end {
+                        "drop" => DragEnd::Drop,
+                        "hold" => DragEnd::Hold,
+                        "esc" => DragEnd::Esc,
+                        _ => return Err(invalid()),
+                    },
+                }
+            }
+            "dragshot" => {
+                if arg.is_empty() {
+                    return Err("script: 'dragshot' requires a file path".into());
+                }
+                ScriptCommand::DragShot(arg.to_string())
             }
             "navigate" => {
                 if arg.is_empty() {
@@ -821,6 +864,19 @@ mod tests {
                 ScriptCommand::Zoom("in".into()),
             ]
         );
+    }
+
+    #[test]
+    fn parses_tab_drag_commands() {
+        assert_eq!(
+            parse_script("tabdrag 3 -20 400 hold;tabdrag 3 1 2 drop").unwrap(),
+            vec![
+                ScriptCommand::TabDrag { tab: 3, x: -20, y: 400, end: DragEnd::Hold },
+                ScriptCommand::TabDrag { tab: 3, x: 1, y: 2, end: DragEnd::Drop },
+            ]
+        );
+        assert!(parse_script("tabdrag 3 1 2 throw").is_err());
+        assert!(parse_script("tabdrag 3 1 drop").is_err());
     }
 
     #[test]

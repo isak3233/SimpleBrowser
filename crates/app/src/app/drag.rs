@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::drag_preview::{self, Preview};
+use crate::script::DragEnd;
 use crate::tab_drag::{self, Action, Drag, Outcome, Phase, Point, Rect, Strip};
 
 use windows::Win32::Foundation::{HWND, POINT, RECT};
@@ -33,6 +34,8 @@ pub(super) struct DragSession {
     /// The real button is held: the pointer and the keys are read from the system. Not so for
     /// scripts and posted messages, which must not depend on what the user's mouse is doing.
     real: bool,
+    /// Fed by a script: pointer messages are left alone, and nothing else reorders the strip.
+    scripted: bool,
     /// Where in the tab it was taken, logical px.
     grab: (f64, f64),
     preview: Option<Preview>,
@@ -236,7 +239,9 @@ impl AppController {
     pub fn on_pointer_moved(self: &Rc<Self>, x: f64, y: f64) {
         self.pointer.set((x.round() as i32, y.round() as i32));
         let real = match self.shared.drag.borrow().as_ref() {
-            Some(session) if session.source == self.window_id => session.real,
+            Some(session) if session.source == self.window_id && !session.scripted => {
+                session.real
+            }
             _ => return,
         };
         let at = if real {
@@ -301,9 +306,65 @@ pub(super) struct PendingDrop {
     tab_id: i32,
     outcome: Outcome,
     grab: (f64, f64),
+    scripted: bool,
 }
 
 impl SharedApp {
+    /// `tabdrag` in a test script: the same as the mouse does, in steps, to a screen position.
+    pub(super) fn script_drag(self: &Rc<Self>, tab_id: i32, x: i32, y: i32, end: DragEnd) {
+        let held = self.drag.borrow().as_ref().is_some_and(|s| s.tab_id == tab_id);
+        if !held {
+            let Some(source) = self.window_owning_tab(tab_id) else {
+                return;
+            };
+            let Some(strip) = source.strip() else {
+                return;
+            };
+            let index = source
+                .tabs
+                .borrow()
+                .tabs()
+                .iter()
+                .position(|t| t.id == tab_id)
+                .unwrap_or(0);
+            let press = Point {
+                x: (strip.tabs_left + index as f64 * strip.tab_width + 40.0 * strip.scale) as i32,
+                y: (strip.rect.top + strip.rect.bottom) / 2,
+            };
+            self.start_drag(&source, tab_id, press, false);
+            if let Some(session) = self.drag.borrow_mut().as_mut() {
+                session.scripted = true;
+            }
+        }
+        let Some(from) = self.drag.borrow().as_ref().map(|s| s.drag.last()) else {
+            return;
+        };
+        for step in 1..=8 {
+            self.drag_move(Point {
+                x: from.x + (x - from.x) * step / 8,
+                y: from.y + (y - from.y) * step / 8,
+            });
+        }
+        let phase = self.drag.borrow().as_ref().map(|s| s.drag.phase());
+        memory::log_ram_line(&format!("[script] tabdrag {tab_id} at {x},{y}: {phase:?}"));
+        match end {
+            DragEnd::Hold => {}
+            DragEnd::Esc => self.cancel_drag(),
+            DragEnd::Drop => {
+                if let Some(drop) = self.take_drop() {
+                    self.carry_out(drop);
+                }
+            }
+        }
+    }
+
+    pub(super) fn drag_preview_hwnd(&self) -> Option<isize> {
+        self.drag
+            .borrow()
+            .as_ref()
+            .and_then(|s| s.preview.as_ref().map(Preview::hwnd))
+    }
+
     fn start_drag(self: &Rc<Self>, source: &Rc<AppController>, tab_id: i32, press: Point, real: bool) {
         self.cancel_drag();
         let Some(strip) = source.strip() else {
@@ -335,6 +396,7 @@ impl SharedApp {
             source: source.window_id,
             tab_id,
             real,
+            scripted: false,
             grab,
             preview: None,
             window_move: None,
@@ -542,12 +604,18 @@ impl SharedApp {
             tab_id,
             outcome,
             grab: session.grab,
+            scripted: session.scripted,
         })
     }
 
     fn carry_out(self: &Rc<Self>, drop: PendingDrop) {
         match drop.outcome {
             // The strip does its own reordering.
+            Outcome::Reorder(index) if drop.scripted => {
+                if let Some(source) = self.window_owning_tab(drop.tab_id) {
+                    source.cmd_move_tab(drop.tab_id, index);
+                }
+            }
             Outcome::Nothing | Outcome::Reorder(_) => {}
             Outcome::MoveTo { window, index } => {
                 self.move_tab(drop.tab_id, window, index);

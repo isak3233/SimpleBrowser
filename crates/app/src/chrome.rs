@@ -341,6 +341,7 @@ fn get_y_lparam(lparam: LPARAM) -> i32 {
     ((lparam.0 >> 16) & 0xFFFF) as i16 as i32
 }
 
+#[allow(dead_code)] // not used by the UI examples
 pub fn frame_metrics_of(hwnd: isize) -> (i32, i32) {
     frame_metrics(HWND(hwnd as *mut c_void))
 }
