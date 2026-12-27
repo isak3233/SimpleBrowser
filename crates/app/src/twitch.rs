@@ -16,6 +16,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::rc::Rc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -554,6 +555,15 @@ pub struct HomeData {
     category: Option<Result<Category, TwitchError>>,
 }
 
+/// What a window holds for one Twitch tab, on its way to another window.
+pub struct TwitchTabState {
+    channel: Option<ChannelTabState>,
+    home: Option<HomeTabState>,
+    player: Option<Rc<MpvPlayer>>,
+    ads: ad_switching::MovedAds,
+    settings: Option<TwitchSettings>,
+}
+
 /// The "Livekanaler" list shared by all Twitch tabs.
 #[derive(Default)]
 struct Sidebar {
@@ -747,7 +757,6 @@ pub struct TwitchController {
     active_emote_preview_url: RefCell<Option<String>>,
 
     // Per-tab Twitch state
-    next_generation: Cell<u64>,
     channels: RefCell<HashMap<i32, ChannelTabState>>,
     homes: RefCell<HashMap<i32, HomeTabState>>,
     players: RefCell<HashMap<i32, Rc<MpvPlayer>>>,
@@ -823,7 +832,6 @@ impl TwitchController {
             hover: HoverCardController::new(),
             emote_preview_cache: RefCell::new(VecDeque::with_capacity(EMOTE_PREVIEW_CACHE_CAP)),
             active_emote_preview_url: RefCell::new(None),
-            next_generation: Cell::new(1),
             channels: RefCell::new(HashMap::new()),
             homes: RefCell::new(HashMap::new()),
             players: RefCell::new(HashMap::new()),
@@ -873,10 +881,11 @@ impl TwitchController {
         self.channels.borrow().contains_key(&tab_id)
     }
 
+    /// Unique in the whole process: a tab keeps its generation when it moves to another
+    /// window, where no later request may get the same one.
     fn alloc_generation(&self) -> u64 {
-        let g = self.next_generation.get();
-        self.next_generation.set(g.wrapping_add(1).max(1));
-        g
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
     }
 
     fn settings_path() -> PathBuf {
@@ -1279,6 +1288,88 @@ impl TwitchController {
         } else {
             self.prune_unused_slint_images();
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Moving a tab to another window: state, player and chat go on as they are
+    // -----------------------------------------------------------------------
+
+    /// Takes everything kept for a tab, for [`Self::insert_tab_state`] in another window.
+    /// `next_is_twitch` tells whether this window goes on to show a Twitch page. Call
+    /// [`Self::release_if_unused`] once the tab has arrived.
+    pub fn take_tab_state(&self, tab_id: i32, next_is_twitch: bool) -> Option<TwitchTabState> {
+        if !self.channels.borrow().contains_key(&tab_id)
+            && !self.homes.borrow().contains_key(&tab_id)
+        {
+            return None;
+        }
+        self.hover.hide();
+        if self.active_tab_id.get() == Some(tab_id) {
+            // Keeps the scroll position and queued chat, and empties this window's models.
+            self.on_tab_hidden(tab_id, next_is_twitch);
+            if let Some(ui) = self.ui.upgrade() {
+                ui.global::<TwitchChannel>().set_theater(false);
+            }
+        }
+        self.sync_settings_from_ui();
+        self.flush_settings_now();
+        let mut channel = self.channels.borrow_mut().remove(&tab_id);
+        if let Some(ch) = channel.as_mut() {
+            ch.theater = false;
+        }
+        Some(TwitchTabState {
+            channel,
+            home: self.homes.borrow_mut().remove(&tab_id),
+            player: self.players.borrow_mut().remove(&tab_id),
+            ads: self.ads_take(tab_id),
+            settings: self.settings.borrow().clone(),
+        })
+    }
+
+    /// Takes in a tab from another window; [`Self::on_tab_shown`] then draws it here.
+    pub fn insert_tab_state(self: &Rc<Self>, tab_id: i32, state: TwitchTabState, hwnd: isize) {
+        // Volume, chat and sidebar choices are the user's, not the window's: the ones the tab
+        // has been playing with are the latest.
+        if let Some(settings) = state.settings {
+            if let Some(ui) = self.ui.upgrade() {
+                ui.global::<TwitchShell>()
+                    .set_sidebar_collapsed(settings.sidebar_collapsed);
+            }
+            *self.settings.borrow_mut() = Some(settings);
+        }
+        self.ensure_resources();
+        if let Some(channel) = state.channel {
+            self.channels.borrow_mut().insert(tab_id, channel);
+        }
+        if let Some(home) = state.home {
+            self.homes.borrow_mut().insert(tab_id, home);
+        }
+        // Retiring and standby players lie below the visible one: moved first, they stay there.
+        self.ads_insert(tab_id, state.ads, hwnd);
+        if let Some(player) = state.player {
+            if let Err(e) = player.reparent(hwnd) {
+                memory::log_ram_line(&format!("[twitch] {e}"));
+            }
+            self.players.borrow_mut().insert(tab_id, player);
+        }
+    }
+
+    /// Frees what only Twitch tabs need, after the last one has left this window.
+    pub fn release_if_unused(&self) {
+        if self.client.borrow().is_none() {
+            return;
+        }
+        if self.has_any_tabs() {
+            self.prune_unused_slint_images();
+        } else {
+            self.teardown_all_resources();
+        }
+    }
+
+    /// A new window counts web sessions like the others, so that answers asked for in one
+    /// window still fit after their tab has moved.
+    pub fn adopt_web_epoch(&self, epoch: u64) {
+        self.web_epoch.set(epoch);
     }
 
     pub fn reload_tab(

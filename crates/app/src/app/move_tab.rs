@@ -8,6 +8,7 @@ struct TabBundle {
     entry: TabEntry,
     web: Option<Rc<WebTab>>,
     video: Option<Rc<MpvPlayer>>,
+    twitch: Option<crate::twitch::TwitchTabState>,
     video_url: Option<String>,
     /// The search typed on a history, bookmarks or downloads page.
     page_query: Option<String>,
@@ -48,6 +49,7 @@ impl SharedApp {
         };
         self.mark_window_active(target_id);
         target.insert_tab_state(index, bundle, target_hwnd);
+        source.twitch.release_if_unused();
 
         let (left, next_active) = {
             let tabs = source.tabs.borrow();
@@ -146,7 +148,7 @@ impl AppController {
         self.tabs
             .borrow()
             .get(tab_id)
-            .is_some_and(|t| !t.kind.is_twitch())
+            .is_some()
     }
 
     fn take_tab_state(&self, tab_id: i32) -> Option<TabBundle> {
@@ -154,8 +156,15 @@ impl AppController {
         let page_query = self
             .page_query(entry.kind)
             .map(|query| query.borrow().clone());
+        let next_is_twitch = self
+            .tabs
+            .borrow()
+            .active_tab()
+            .is_some_and(|t| t.kind.is_twitch());
+        let twitch = self.twitch.take_tab_state(tab_id, next_is_twitch);
         Some(TabBundle {
             entry,
+            twitch,
             web: self.web_tabs.borrow_mut().remove(&tab_id),
             video: self.video_tabs.borrow_mut().remove(&tab_id),
             video_url: self.video_urls.borrow_mut().remove(&tab_id),
@@ -208,6 +217,9 @@ impl AppController {
                 memory::log_ram_line(&format!("[web] {e}"));
             }
             view.notify_parent_position_changed();
+        }
+        if let Some(state) = bundle.twitch {
+            self.twitch.insert_tab_state(tab_id, state, hwnd);
         }
         if let Some(url) = bundle.video_url {
             self.video_urls.borrow_mut().insert(tab_id, url);

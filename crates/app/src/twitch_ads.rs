@@ -471,7 +471,40 @@ impl Opener<'_> {
     }
 }
 
+/// The ad-switching state of one tab, on its way to another window.
+pub(super) struct MovedAds {
+    tab: Option<AdTab>,
+    /// Script runs only: a simulated ad goes on in the new window.
+    fake: Fake,
+}
+
 impl TwitchController {
+    pub(super) fn ads_take(&self, tab_id: i32) -> MovedAds {
+        MovedAds {
+            tab: self.ads.tabs.borrow_mut().remove(&tab_id),
+            fake: self.ads.fake.get(),
+        }
+    }
+
+    /// Moves the hidden players under `hwnd` and takes over the switch in progress.
+    pub(super) fn ads_insert(&self, tab_id: i32, moved: MovedAds, hwnd: isize) {
+        self.ads.fake.set(moved.fake);
+        let Some(tab) = moved.tab else {
+            return;
+        };
+        let players = tab
+            .retiring
+            .iter()
+            .map(|(player, _)| player)
+            .chain(tab.standby.iter().map(|standby| &standby.player));
+        for player in players {
+            if let Err(e) = player.reparent(hwnd) {
+                crate::memory::log_ram_line(&format!("[twitch] {e}"));
+            }
+        }
+        self.ads.tabs.borrow_mut().insert(tab_id, tab);
+    }
+
     /// "Blockera reklam på Twitch". Off: no watcher and no extra traffic.
     pub fn set_block_ads(&self, on: bool) {
         self.ads.enabled.set(on);

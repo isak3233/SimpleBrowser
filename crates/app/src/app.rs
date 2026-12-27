@@ -1066,11 +1066,15 @@ impl SharedApp {
             twitch: Rc::clone(&twitch),
         });
 
+        let other = self.windows_snapshot().into_iter().next();
         self.windows
             .borrow_mut()
             .insert(window_id, Rc::clone(&controller));
         self.account
             .register_window(window_id, ui.clone(), Rc::downgrade(&twitch));
+        if let Some(other) = other {
+            twitch.adopt_web_epoch(other.twitch.web_epoch());
+        }
 
         if let Some(ui_strong) = ui.upgrade() {
             twitch_account::wire_ui(&ui_strong, window_id);
