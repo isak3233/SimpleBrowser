@@ -1,6 +1,8 @@
 import { ListView } from "std-widgets.slint";
+import { NativeLinkArea, NativeLinks } from "../native_link.slint";
 import { TwitchTheme } from "theme.slint";
 import {
+    ChatBadge,
     ChatLine,
     ChatToken,
     ChatTokenKind,
@@ -74,10 +76,14 @@ component ChatRow inherits Rectangle {
     in property <ChatLine> line;
     in property <length> viewport-width;
 
-    property <bool> is-emphasized: root.line.is-system || root.line.is-highlight;
+    callback emote-hover-changed(bool, string, string, string, string, image, length, length, length, length, length, length);
+    callback emote-clicked(string, string, string, image, length, length, length, length, length, length);
+    callback badge-hover-changed(bool, string, string, length, length, length, length);
+
+    property <bool> is-emphasized: (root.line.is-system && !root.line.is-notice) || root.line.is-highlight;
     property <bool> can-reply-row: TwitchChannel.chat-can-send && root.line.can-reply;
-    property <length> h-pad-left: 20px;
-    property <length> h-pad-right: 20px;
+    property <length> h-pad-left: 10px;
+    property <length> h-pad-right: 10px;
     property <length> inner-width: max(40px, root.viewport-width - root.h-pad-left - root.h-pad-right);
     property <bool> has-body: root.line.name != "" || root.line.deleted || root.line.tokens.length > 0;
 
@@ -131,24 +137,36 @@ component ChatRow inherits Rectangle {
                 text: "Svarar till @" + root.line.reply-to;
                 color: TwitchTheme.text-secondary;
                 font-family: TwitchTheme.font-family;
-                font-size: 11.5px;
+                font-size: 12px;
                 overflow: elide;
             }
         }
 
-        // System notice text (subscriptions, gifts, raids)
-        if root.line.is-system && root.line.system-text != "" : Text {
+        // Grey IRC NOTICE system line (modes, refusals, room notices)
+        if root.line.is-notice && root.line.system-text != "" : Text {
+            width: root.inner-width;
+            text: root.line.system-text;
+            color: TwitchTheme.text-secondary;
+            font-family: TwitchTheme.font-family;
+            font-size: 13px;
+            font-weight: 400;
+            wrap: word-wrap;
+            overflow: clip;
+        }
+
+        // Emphasized system notice text (subscriptions, gifts, raids)
+        if root.line.is-system && !root.line.is-notice && root.line.system-text != "" : Text {
             width: root.inner-width;
             text: root.line.system-text;
             color: TwitchTheme.text-alt;
             font-family: TwitchTheme.font-family;
-            font-size: 12.5px;
+            font-size: 13px;
             font-weight: 600;
             wrap: word-wrap;
             overflow: clip;
         }
 
-        // Inline chat message: 18px badges + bold coloured username + 13px text/mention/emote tokens (~20px lines)
+        // Inline chat message: 18px badges + bold coloured username + 14px text/mention/link/emote tokens (22px lines)
         if root.has-body : FlexboxLayout {
             width: root.inner-width;
             flex-direction: row;
@@ -156,50 +174,117 @@ component ChatRow inherits Rectangle {
             alignment: start;
             cross-axis-alignment: center;
             spacing-horizontal: 4px;
-            spacing-vertical: 3px;
+            spacing-vertical: 0px;
 
-            for badge in root.line.badges : Image {
+            for badge[b-idx] in root.line.badges : Rectangle {
+                property <string> badge-key: root.line.id + ":b:" + b-idx + ":" + badge.title;
+
                 width: 18px;
-                height: 18px;
-                source: badge;
-                image-fit: contain;
+                height: 22px;
+                background: transparent;
+
+                Image {
+                    x: 0px;
+                    y: 2px;
+                    width: 18px;
+                    height: 18px;
+                    source: badge.image;
+                    image-fit: contain;
+                }
+
+                badge-touch := TouchArea {
+                    width: parent.width;
+                    height: parent.height;
+
+                    changed has-hover => {
+                        if (badge.title != "") {
+                            root.badge-hover-changed(
+                                self.has-hover,
+                                parent.badge-key,
+                                badge.title,
+                                parent.absolute-position.x,
+                                parent.absolute-position.y,
+                                parent.width,
+                                parent.height
+                            );
+                        }
+                    }
+
+                    moved => {
+                        if (self.has-hover && badge.title != "") {
+                            root.badge-hover-changed(
+                                true,
+                                parent.badge-key,
+                                badge.title,
+                                parent.absolute-position.x,
+                                parent.absolute-position.y,
+                                parent.width,
+                                parent.height
+                            );
+                        }
+                    }
+                }
+
+                changed badge-key => {
+                    if (badge-touch.has-hover) {
+                        if (badge.title != "") {
+                            root.badge-hover-changed(
+                                true,
+                                self.badge-key,
+                                badge.title,
+                                self.absolute-position.x,
+                                self.absolute-position.y,
+                                self.width,
+                                self.height
+                            );
+                        } else {
+                            root.badge-hover-changed(false, "", "", 0px, 0px, 0px, 0px);
+                        }
+                    }
+                }
             }
 
             if root.line.name != "" : Text {
                 text: root.line.is-action ? root.line.name : (root.line.name + ":");
                 color: root.line.name-color;
                 font-family: TwitchTheme.font-family;
-                font-size: 13px;
+                font-size: 14px;
                 font-weight: 700;
                 font-italic: root.line.is-action;
+                min-height: 22px;
+                vertical-alignment: center;
                 max-width: root.inner-width;
                 overflow: elide;
             }
 
             if root.line.deleted : Text {
                 text: "<meddelande borttaget>";
-                color: TwitchTheme.text-muted;
+                color: TwitchTheme.text-secondary;
                 font-family: TwitchTheme.font-family;
-                font-size: 13px;
+                font-size: 14px;
                 font-italic: true;
+                min-height: 22px;
+                vertical-alignment: center;
                 max-width: root.inner-width;
                 overflow: elide;
             }
 
-            for tok in root.line.deleted ? [] : root.line.tokens : Rectangle {
+            for tok[t-idx] in root.line.deleted ? [] : root.line.tokens : Rectangle {
                 property <bool> is-img: tok.kind == ChatTokenKind.image;
                 property <bool> is-mention: tok.kind == ChatTokenKind.mention;
+                property <bool> is-link: tok.kind == ChatTokenKind.link;
+                property <string> emote-key: root.line.id + ":e:" + t-idx + ":" + tok.text + ":" + tok.url;
                 property <length> pad-x: is-mention ? 4px : 0px;
                 property <length> pad-y: is-mention ? 1px : 0px;
 
                 background: is-mention ? #9147ff29 : transparent;
                 border-radius: is-mention ? 3px : 0px;
                 width: is-img
-                    ? min(root.inner-width, tok.width > 0px ? tok.width : 26px)
+                    ? min(root.inner-width, tok.width > 0px ? tok.width : 28px)
                     : min(root.inner-width, tok-txt.preferred-width + pad-x * 2);
                 height: is-img
-                    ? min(32px, tok.height > 0px ? tok.height : 26px)
-                    : max(18px, tok-txt.preferred-height + pad-y * 2);
+                    ? min(28px, tok.height > 0px ? tok.height : 28px)
+                    : max(22px, tok-txt.preferred-height + pad-y * 2);
 
                 if is-img : Image {
                     width: parent.width;
@@ -208,21 +293,133 @@ component ChatRow inherits Rectangle {
                     image-fit: contain;
                 }
 
+                emote-touch := TouchArea {
+                    visible: parent.is-img;
+                    enabled: parent.is-img;
+                    width: parent.width;
+                    height: parent.height;
+                    mouse-cursor: pointer;
+
+                    changed has-hover => {
+                        if (parent.is-img) {
+                            root.emote-hover-changed(
+                                self.has-hover,
+                                parent.emote-key,
+                                tok.text,
+                                tok.source,
+                                tok.url,
+                                tok.image,
+                                parent.width,
+                                parent.height,
+                                parent.absolute-position.x,
+                                parent.absolute-position.y,
+                                parent.width,
+                                parent.height
+                            );
+                        }
+                    }
+
+                    moved => {
+                        if (self.has-hover && parent.is-img) {
+                            root.emote-hover-changed(
+                                true,
+                                parent.emote-key,
+                                tok.text,
+                                tok.source,
+                                tok.url,
+                                tok.image,
+                                parent.width,
+                                parent.height,
+                                parent.absolute-position.x,
+                                parent.absolute-position.y,
+                                parent.width,
+                                parent.height
+                            );
+                        }
+                    }
+
+                    clicked => {
+                        if (parent.is-img) {
+                            root.emote-clicked(
+                                tok.text,
+                                tok.source,
+                                tok.url,
+                                tok.image,
+                                parent.width,
+                                parent.height,
+                                parent.absolute-position.x,
+                                parent.absolute-position.y,
+                                parent.width,
+                                parent.height
+                            );
+                        }
+                    }
+                }
+
+                changed emote-key => {
+                    if (emote-touch.has-hover) {
+                        if (self.is-img) {
+                            root.emote-hover-changed(
+                                true,
+                                self.emote-key,
+                                tok.text,
+                                tok.source,
+                                tok.url,
+                                tok.image,
+                                self.width,
+                                self.height,
+                                self.absolute-position.x,
+                                self.absolute-position.y,
+                                self.width,
+                                self.height
+                            );
+                        } else {
+                            root.emote-hover-changed(
+                                false, "", "", "", "", tok.image, 0px, 0px, 0px, 0px, 0px, 0px
+                            );
+                        }
+                    }
+                }
+
                 tok-txt := Text {
                     visible: !parent.is-img;
                     x: parent.pad-x;
                     y: (parent.height - self.preferred-height) / 2;
                     width: max(0px, parent.width - parent.pad-x * 2);
                     text: !parent.is-img ? tok.text : "";
-                    color: parent.is-mention
-                        ? TwitchTheme.link
-                        : (root.line.is-action ? root.line.name-color : TwitchTheme.text-primary);
+                    color: parent.is-link
+                        ? (link-touch.has-hover ? TwitchTheme.link-hover : TwitchTheme.link)
+                        : (parent.is-mention
+                            ? TwitchTheme.link
+                            : (root.line.is-action ? root.line.name-color : TwitchTheme.text-primary));
                     font-family: TwitchTheme.font-family;
-                    font-size: 13px;
+                    font-size: 14px;
                     font-weight: parent.is-mention ? 600 : 400;
-                    font-italic: root.line.is-action && !parent.is-mention;
+                    font-italic: root.line.is-action && !parent.is-mention && !parent.is-link;
                     wrap: word-wrap;
                     overflow: clip;
+                }
+
+                if is-link && link-touch.has-hover : Rectangle {
+                    x: 0px;
+                    y: parent.height - 2px;
+                    width: parent.width;
+                    height: 1px;
+                    background: TwitchTheme.link-hover;
+                }
+
+                link-touch := NativeLinkArea {
+                    visible: parent.is-link;
+                    enabled: parent.is-link;
+                    width: parent.width;
+                    height: parent.height;
+                    destination: tok.url;
+                    mouse-cursor: pointer;
+                    accessible-role: button;
+                    accessible-label: tok.text;
+                    activate => {
+                        NativeLinks.open(tok.url, false, false);
+                    }
                 }
             }
         }
@@ -547,6 +744,7 @@ export component TwitchChat inherits Rectangle {
     property <bool> following-bottom: true;
     property <bool> has-new-messages: false;
     property <bool> programmatic-scroll: false;
+    property <length> header-h: root.compact-header ? 38px : 50px;
 
     property <int> chat-count: TwitchChannel.chat.length;
     property <int> rev: TwitchChannel.chat-revision;
@@ -555,11 +753,150 @@ export component TwitchChat inherits Rectangle {
     property <length> max-scroll: max(0px, chat-list.content-height - chat-list.visible-height);
     property <length> distance-from-bottom: root.max-scroll + chat-list.content-y;
     property <bool> scrollable: root.max-scroll > 2px;
+    property <length> last-content-y: 0px;
+
+    // Hover tooltip state: 0 = none, 1 = emote, 2 = badge
+    property <int> hover-kind: 0;
+    property <string> hover-key: "";
+    property <string> hover-title: "";
+    property <string> hover-source: "";
+    property <string> hover-url: "";
+    property <image> hover-fallback-img;
+    property <length> hover-fallback-w: 28px;
+    property <length> hover-fallback-h: 28px;
+    property <length> hover-anchor-x: 0px;
+    property <length> hover-anchor-y: 0px;
+    property <length> hover-anchor-w: 0px;
+    property <length> hover-anchor-h: 0px;
+
+    // Pinned click card state for an emote
+    property <bool> card-open: false;
+    property <string> card-name: "";
+    property <string> card-source: "";
+    property <string> card-url: "";
+    property <image> card-fallback-img;
+    property <length> card-fallback-w: 28px;
+    property <length> card-fallback-h: 28px;
+    property <length> card-anchor-x: 0px;
+    property <length> card-anchor-y: 0px;
+    property <length> card-anchor-w: 0px;
+    property <length> card-anchor-h: 0px;
 
     background: TwitchTheme.bg-surface;
     clip: true;
 
+    function clear-hover() {
+        root.hover-kind = 0;
+        root.hover-key = "";
+    }
+
+    function close-emote-card() {
+        if (root.card-open) {
+            root.card-open = false;
+            card-focus.clear-focus();
+        }
+    }
+
+    function open-emote-card(
+        name: string,
+        source: string,
+        url: string,
+        fallback-img: image,
+        fallback-w: length,
+        fallback-h: length,
+        abs-x: length,
+        abs-y: length,
+        w: length,
+        h: length
+    ) {
+        root.clear-hover();
+        root.card-name = name;
+        root.card-source = source;
+        root.card-url = url;
+        root.card-fallback-img = fallback-img;
+        root.card-fallback-w = max(16px, fallback-w);
+        root.card-fallback-h = max(16px, fallback-h);
+        root.card-anchor-x = abs-x - root.absolute-position.x;
+        root.card-anchor-y = abs-y - root.absolute-position.y;
+        root.card-anchor-w = w;
+        root.card-anchor-h = h;
+        root.card-open = true;
+        if (url != "") {
+            TwitchChannel.request-emote-preview(url);
+        }
+        card-focus.focus();
+    }
+
+    function handle-emote-hover(
+        entered: bool,
+        key: string,
+        name: string,
+        source: string,
+        url: string,
+        fallback-img: image,
+        fallback-w: length,
+        fallback-h: length,
+        abs-x: length,
+        abs-y: length,
+        w: length,
+        h: length
+    ) {
+        if (!entered) {
+            if (key == "" || root.hover-key == key) {
+                root.clear-hover();
+            }
+            return;
+        }
+        if (root.card-open) {
+            return;
+        }
+        let changed-url = root.hover-kind != 1 || root.hover-url != url;
+        root.hover-kind = 1;
+        root.hover-key = key;
+        root.hover-title = name;
+        root.hover-source = source;
+        root.hover-url = url;
+        root.hover-fallback-img = fallback-img;
+        root.hover-fallback-w = max(16px, fallback-w);
+        root.hover-fallback-h = max(16px, fallback-h);
+        root.hover-anchor-x = abs-x - root.absolute-position.x;
+        root.hover-anchor-y = abs-y - root.absolute-position.y;
+        root.hover-anchor-w = w;
+        root.hover-anchor-h = h;
+        if (changed-url && url != "") {
+            TwitchChannel.request-emote-preview(url);
+        }
+    }
+
+    function handle-badge-hover(
+        entered: bool,
+        key: string,
+        title: string,
+        abs-x: length,
+        abs-y: length,
+        w: length,
+        h: length
+    ) {
+        if (!entered) {
+            if (key == "" || root.hover-key == key) {
+                root.clear-hover();
+            }
+            return;
+        }
+        if (root.card-open || title == "") {
+            return;
+        }
+        root.hover-kind = 2;
+        root.hover-key = key;
+        root.hover-title = title;
+        root.hover-anchor-x = abs-x - root.absolute-position.x;
+        root.hover-anchor-y = abs-y - root.absolute-position.y;
+        root.hover-anchor-w = w;
+        root.hover-anchor-h = h;
+    }
+
     public function jump-to-bottom() {
+        root.clear-hover();
         root.following-bottom = true;
         root.has-new-messages = false;
         TwitchChannel.set-chat-at-bottom(true);
@@ -567,22 +904,29 @@ export component TwitchChat inherits Rectangle {
             root.programmatic-scroll = true;
             chat-list.ensure-row-visible(TwitchChannel.chat.length - 1, ScrollBehavior.instant);
             chat-list.content-y = -root.max-scroll;
+            root.last-content-y = chat-list.content-y;
             root.programmatic-scroll = false;
         }
     }
 
     function on-incoming-chat() {
         if (TwitchChannel.chat.length == 0) {
+            root.clear-hover();
             root.following-bottom = true;
             root.has-new-messages = false;
             TwitchChannel.set-chat-at-bottom(true);
             return;
         }
         if (root.following-bottom) {
+            let prev-y = chat-list.content-y;
             root.programmatic-scroll = true;
             chat-list.ensure-row-visible(TwitchChannel.chat.length - 1, ScrollBehavior.instant);
             chat-list.content-y = -root.max-scroll;
             root.programmatic-scroll = false;
+            if (chat-list.content-y != prev-y) {
+                root.last-content-y = chat-list.content-y;
+                root.clear-hover();
+            }
         } else {
             root.has-new-messages = true;
         }
@@ -591,6 +935,10 @@ export component TwitchChat inherits Rectangle {
     function on-user-scrolled() {
         if (root.programmatic-scroll) {
             return;
+        }
+        if (chat-list.content-y != root.last-content-y) {
+            root.last-content-y = chat-list.content-y;
+            root.clear-hover();
         }
         if (!root.scrollable || root.distance-from-bottom <= 24px) {
             root.following-bottom = true;
@@ -615,7 +963,11 @@ export component TwitchChat inherits Rectangle {
         }
     }
 
-    changed session => { root.jump-to-bottom(); }
+    changed session => {
+        root.clear-hover();
+        root.close-emote-card();
+        root.jump-to-bottom();
+    }
     changed chat-count => { root.on-incoming-chat(); }
     changed rev => { root.on-incoming-chat(); }
 
@@ -631,9 +983,14 @@ export component TwitchChat inherits Rectangle {
         triggered => {
             root.follow-pending = false;
             if (root.following-bottom && root.scrollable) {
+                let prev-y = chat-list.content-y;
                 root.programmatic-scroll = true;
                 chat-list.content-y = -root.max-scroll;
                 root.programmatic-scroll = false;
+                if (chat-list.content-y != prev-y) {
+                    root.last-content-y = chat-list.content-y;
+                    root.clear-hover();
+                }
             }
         }
     }
@@ -679,16 +1036,16 @@ export component TwitchChat inherits Rectangle {
                 }
             }
 
-            // Centered "Livechatt" title
+            // Centered "Streamchatt" title
             Text {
                 x: 44px;
                 y: 0px;
                 width: max(0px, parent.width - 88px);
                 height: parent.height;
-                text: "Livechatt";
+                text: "Streamchatt";
                 color: TwitchTheme.text-primary;
                 font-family: TwitchTheme.font-family;
-                font-size: 13px;
+                font-size: 14px;
                 font-weight: 600;
                 horizontal-alignment: center;
                 vertical-alignment: center;
@@ -742,6 +1099,15 @@ export component TwitchChat inherits Rectangle {
                 for line[idx] in TwitchChannel.chat : ChatRow {
                     line: line;
                     viewport-width: chat-list.visible-width;
+                    emote-hover-changed(entered, key, name, source, url, img, fw, fh, ax, ay, aw, ah) => {
+                        root.handle-emote-hover(entered, key, name, source, url, img, fw, fh, ax, ay, aw, ah);
+                    }
+                    emote-clicked(name, source, url, img, fw, fh, ax, ay, aw, ah) => {
+                        root.open-emote-card(name, source, url, img, fw, fh, ax, ay, aw, ah);
+                    }
+                    badge-hover-changed(entered, key, title, ax, ay, aw, ah) => {
+                        root.handle-badge-hover(entered, key, title, ax, ay, aw, ah);
+                    }
                 }
             }
 
@@ -957,6 +1323,37 @@ export component TwitchChat inherits Rectangle {
             }
         }
 
+        // === ACTIVE CHAT MODES ROW (shown both logged in and logged out) ===
+        if TwitchChannel.chat-modes != "" : Rectangle {
+            vertical-stretch: 0;
+            height: modes-lay.preferred-height;
+            background: TwitchTheme.bg-surface;
+
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: 1px;
+                background: TwitchTheme.border-divider;
+            }
+
+            modes-lay := HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                padding-top: 5px;
+                padding-bottom: 4px;
+
+                Text {
+                    text: TwitchChannel.chat-modes;
+                    color: TwitchTheme.text-secondary;
+                    font-family: TwitchTheme.font-family;
+                    font-size: 12px;
+                    font-weight: 400;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
         // === CHAT ERROR NOTICE ===
         if TwitchChannel.chat-error != "" : Rectangle {
             vertical-stretch: 0;
@@ -964,8 +1361,8 @@ export component TwitchChat inherits Rectangle {
             background: #2b1a1c;
 
             err-lay := HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 12px;
+                padding-left: 10px;
+                padding-right: 10px;
                 padding-top: 6px;
                 padding-bottom: 6px;
 
@@ -1189,6 +1586,264 @@ export component TwitchChat inherits Rectangle {
                             clicked => { TwitchShell.login(); }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    // === HOVER TOOLTIP: EMOTE ===
+    if root.hover-kind == 1 && !root.card-open : emote-tip := Rectangle {
+        property <bool> has-hi-res: TwitchChannel.emote-preview-url != ""
+            && TwitchChannel.emote-preview-url == root.hover-url;
+        property <length> raw-w: self.has-hi-res && TwitchChannel.emote-preview-width > 0px
+            ? TwitchChannel.emote-preview-width
+            : root.hover-fallback-w;
+        property <length> raw-h: self.has-hi-res && TwitchChannel.emote-preview-height > 0px
+            ? TwitchChannel.emote-preview-height
+            : root.hover-fallback-h;
+        property <length> img-h: 56px;
+        property <length> img-w: clamp(
+            self.raw-h > 0px ? (self.raw-w * (self.img-h / self.raw-h)) : 56px,
+            32px,
+            min(168px, max(56px, root.width - 40px))
+        );
+        property <length> above-y: root.hover-anchor-y - self.height - 6px;
+        property <length> below-y: root.hover-anchor-y + root.hover-anchor-h + 6px;
+
+        width: clamp(emote-tip-lay.preferred-width, 108px, max(108px, root.width - 16px));
+        height: emote-tip-lay.preferred-height;
+        x: clamp(
+            root.hover-anchor-x + root.hover-anchor-w / 2 - self.width / 2,
+            8px,
+            max(8px, root.width - self.width - 8px)
+        );
+        y: clamp(
+            self.above-y >= root.header-h + 4px ? self.above-y : self.below-y,
+            root.header-h + 4px,
+            max(root.header-h + 4px, root.height - self.height - 4px)
+        );
+        background: #18181b;
+        border-width: 1px;
+        border-color: #3a3a44;
+        border-radius: 6px;
+        drop-shadow-blur: 10px;
+        drop-shadow-color: #00000099;
+        drop-shadow-offset-y: 3px;
+
+        emote-tip-lay := VerticalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            padding-top: 10px;
+            padding-bottom: 10px;
+            spacing: 4px;
+            alignment: center;
+
+            HorizontalLayout {
+                alignment: center;
+
+                Image {
+                    width: emote-tip.img-w;
+                    height: emote-tip.img-h;
+                    source: emote-tip.has-hi-res ? TwitchChannel.emote-preview-image : root.hover-fallback-img;
+                    image-fit: contain;
+                }
+            }
+
+            Text {
+                text: root.hover-title;
+                color: TwitchTheme.text-primary;
+                font-family: TwitchTheme.font-family;
+                font-size: 14px;
+                font-weight: 600;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+
+            if root.hover-source != "" : Text {
+                text: root.hover-source;
+                color: TwitchTheme.text-secondary;
+                font-family: TwitchTheme.font-family;
+                font-size: 12px;
+                font-weight: 400;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+
+    // === HOVER TOOLTIP: BADGE ===
+    if root.hover-kind == 2 && !root.card-open && root.hover-title != "" : Rectangle {
+        property <length> above-y: root.hover-anchor-y - self.height - 6px;
+        property <length> below-y: root.hover-anchor-y + root.hover-anchor-h + 6px;
+
+        width: min(badge-tip-lay.preferred-width, max(80px, root.width - 16px));
+        height: badge-tip-lay.preferred-height;
+        x: clamp(
+            root.hover-anchor-x + root.hover-anchor-w / 2 - self.width / 2,
+            8px,
+            max(8px, root.width - self.width - 8px)
+        );
+        y: clamp(
+            self.above-y >= root.header-h + 4px ? self.above-y : self.below-y,
+            root.header-h + 4px,
+            max(root.header-h + 4px, root.height - self.height - 4px)
+        );
+        background: #18181b;
+        border-width: 1px;
+        border-color: #3a3a44;
+        border-radius: 6px;
+        drop-shadow-blur: 8px;
+        drop-shadow-color: #00000099;
+        drop-shadow-offset-y: 2px;
+
+        badge-tip-lay := HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            padding-top: 5px;
+            padding-bottom: 5px;
+
+            Text {
+                text: root.hover-title;
+                color: TwitchTheme.text-primary;
+                font-family: TwitchTheme.font-family;
+                font-size: 12px;
+                font-weight: 600;
+                overflow: elide;
+            }
+        }
+    }
+
+    // === PINNED CLICK CARD: EMOTE (stays until click outside / Esc) ===
+    card-focus := FocusScope {
+        enabled: root.card-open;
+        x: 0px;
+        y: 0px;
+        width: root.card-open ? parent.width : 0px;
+        height: root.card-open ? parent.height : 0px;
+
+        key-pressed(ev) => {
+            if (ev.text == Key.Escape && root.card-open) {
+                root.close-emote-card();
+                return accept;
+            }
+            return reject;
+        }
+
+        if root.card-open : TouchArea {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            clicked => { root.close-emote-card(); }
+        }
+
+        if root.card-open : emote-card := Rectangle {
+            property <bool> has-hi-res: TwitchChannel.emote-preview-url != ""
+                && TwitchChannel.emote-preview-url == root.card-url;
+            property <length> raw-w: self.has-hi-res && TwitchChannel.emote-preview-width > 0px
+                ? TwitchChannel.emote-preview-width
+                : root.card-fallback-w;
+            property <length> raw-h: self.has-hi-res && TwitchChannel.emote-preview-height > 0px
+                ? TwitchChannel.emote-preview-height
+                : root.card-fallback-h;
+            property <length> img-h: 64px;
+            property <length> img-w: clamp(
+                self.raw-h > 0px ? (self.raw-w * (self.img-h / self.raw-h)) : 64px,
+                36px,
+                min(180px, max(64px, root.width - 44px))
+            );
+            property <length> above-y: root.card-anchor-y - self.height - 6px;
+            property <length> below-y: root.card-anchor-y + root.card-anchor-h + 6px;
+
+            width: clamp(emote-card-lay.preferred-width, 136px, max(136px, root.width - 16px));
+            height: emote-card-lay.preferred-height;
+            x: clamp(
+                root.card-anchor-x + root.card-anchor-w / 2 - self.width / 2,
+                8px,
+                max(8px, root.width - self.width - 8px)
+            );
+            y: clamp(
+                self.above-y >= root.header-h + 4px ? self.above-y : self.below-y,
+                root.header-h + 4px,
+                max(root.header-h + 4px, root.height - self.height - 4px)
+            );
+            background: #18181b;
+            border-width: 1px;
+            border-color: #464652;
+            border-radius: 6px;
+            drop-shadow-blur: 14px;
+            drop-shadow-color: #000000b3;
+            drop-shadow-offset-y: 4px;
+
+            // Swallow clicks inside the card so only clicking outside dismisses it.
+            TouchArea {
+                width: parent.width;
+                height: parent.height;
+            }
+
+            emote-card-lay := VerticalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                padding-top: 12px;
+                padding-bottom: 12px;
+                spacing: 5px;
+                alignment: center;
+
+                HorizontalLayout {
+                    alignment: center;
+
+                    Image {
+                        width: emote-card.img-w;
+                        height: emote-card.img-h;
+                        source: emote-card.has-hi-res ? TwitchChannel.emote-preview-image : root.card-fallback-img;
+                        image-fit: contain;
+                    }
+                }
+
+                Text {
+                    text: root.card-name;
+                    color: TwitchTheme.text-primary;
+                    font-family: TwitchTheme.font-family;
+                    font-size: 14px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    overflow: elide;
+                }
+
+                if root.card-source != "" : Text {
+                    text: root.card-source;
+                    color: TwitchTheme.text-secondary;
+                    font-family: TwitchTheme.font-family;
+                    font-size: 12px;
+                    font-weight: 400;
+                    horizontal-alignment: center;
+                    overflow: elide;
+                }
+            }
+
+            Rectangle {
+                x: parent.width - 24px;
+                y: 4px;
+                width: 20px;
+                height: 20px;
+                border-radius: TwitchTheme.radius-sm;
+                background: card-close-touch.has-hover ? TwitchTheme.bg-hover : transparent;
+
+                Image {
+                    x: 4px;
+                    y: 4px;
+                    width: 12px;
+                    height: 12px;
+                    source: @image-url("icons/close.svg");
+                    colorize: TwitchTheme.text-secondary;
+                    image-fit: contain;
+                }
+
+                card-close-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    accessible-role: button;
+                    accessible-label: "Stäng";
+                    clicked => { root.close-emote-card(); }
                 }
             }
         }

@@ -5388,6 +5388,14 @@ impl AppController {
                 self.twitch.scroll_chat_for_script(notches);
                 self.schedule_script_step(Duration::ZERO);
             }
+            ScriptCommand::TwitchChatIrc(line) => {
+                self.twitch.inject_chat_irc_for_script(&line);
+                self.schedule_script_step(Duration::ZERO);
+            }
+            ScriptCommand::TwitchPointer(action, x, y) => {
+                self.twitch.dispatch_pointer_for_script(&action, x, y);
+                self.schedule_script_step(Duration::ZERO);
+            }
             ScriptCommand::Scroll(px) => {
                 if let Some(ui) = self.ui.upgrade() {
                     ui.global::<crate::TwitchChannel>().invoke_scroll_page(-px as f32);

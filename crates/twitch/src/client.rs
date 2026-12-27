@@ -30,8 +30,10 @@ const MAX_TAGS: usize = 5;
 const MAX_TAG_CHARS: usize = 64;
 const MAX_DESCRIPTION_CHARS: usize = 4096;
 
-/// (set, version, image URL)
-type BadgeEntry = (Box<str>, Box<str>, Box<str>);
+/// (set, version, image URL, title)
+type BadgeEntry = (Box<str>, Box<str>, Box<str>, Box<str>);
+type BadgeKey = (Box<str>, Box<str>);
+type BadgeValue = (Box<str>, Box<str>);
 
 static RNG_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -112,7 +114,18 @@ impl BadgeMap {
     pub fn from_map(map: HashMap<(Box<str>, Box<str>), Box<str>>) -> Self {
         let mut entries: Vec<BadgeEntry> = map
             .into_iter()
-            .map(|((set, ver), url)| (set, ver, url))
+            .map(|((set, ver), url)| (set, ver, url, Box::from("")))
+            .collect();
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        Self {
+            entries: Arc::from(entries.into_boxed_slice()),
+        }
+    }
+
+    pub fn from_entries(map: HashMap<BadgeKey, BadgeValue>) -> Self {
+        let mut entries: Vec<BadgeEntry> = map
+            .into_iter()
+            .map(|((set, ver), (url, title))| (set, ver, url, title))
             .collect();
         entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         Self {
@@ -122,9 +135,21 @@ impl BadgeMap {
 
     pub fn get(&self, set: &str, version: &str) -> Option<&str> {
         self.entries
-            .binary_search_by(|(s, v, _)| s.as_ref().cmp(set).then_with(|| v.as_ref().cmp(version)))
+            .binary_search_by(|(s, v, _, _)| {
+                s.as_ref().cmp(set).then_with(|| v.as_ref().cmp(version))
+            })
             .ok()
             .map(|idx| self.entries[idx].2.as_ref())
+    }
+
+    pub fn title(&self, set: &str, version: &str) -> Option<&str> {
+        self.entries
+            .binary_search_by(|(s, v, _, _)| {
+                s.as_ref().cmp(set).then_with(|| v.as_ref().cmp(version))
+            })
+            .ok()
+            .map(|idx| self.entries[idx].3.as_ref())
+            .filter(|t| !t.is_empty())
     }
 
     pub fn len(&self) -> usize {
@@ -138,7 +163,7 @@ impl BadgeMap {
     pub fn iter(&self) -> impl Iterator<Item = ((&str, &str), &str)> {
         self.entries
             .iter()
-            .map(|(s, v, u)| ((s.as_ref(), v.as_ref()), u.as_ref()))
+            .map(|(s, v, u, _)| ((s.as_ref(), v.as_ref()), u.as_ref()))
     }
 }
 
@@ -557,8 +582,8 @@ impl TwitchClient {
     pub fn badges(&self, login: &str) -> Result<BadgeMap, TwitchError> {
         let login = normalize_login(login)?;
         const QUERY: &str = "query($login: String!) { \
-            badges { setID version imageURL(size: NORMAL) } \
-            user(login: $login) { broadcastBadges { setID version imageURL(size: NORMAL) } } \
+            badges { setID version title imageURL(size: NORMAL) } \
+            user(login: $login) { broadcastBadges { setID version title imageURL(size: NORMAL) } } \
         }";
 
         let resp: GqlResponse<BadgesData> =
@@ -569,7 +594,7 @@ impl TwitchClient {
                 .unwrap_or_else(|| TwitchError::Protocol("no badges in response".into())));
         };
 
-        let mut map: HashMap<(Box<str>, Box<str>), Box<str>> = HashMap::new();
+        let mut map: HashMap<BadgeKey, BadgeValue> = HashMap::new();
 
         // Channel badges come last and replace global ones with the same key.
         let channel = data.user.and_then(|u| u.broadcast_badges).unwrap_or_default();
@@ -579,14 +604,15 @@ impl TwitchClient {
                 && !version.is_empty()
                 && !url.is_empty()
             {
+                let title = b.title.unwrap_or_default();
                 map.insert(
                     (set.into_boxed_str(), version.into_boxed_str()),
-                    url.into_boxed_str(),
+                    (url.into_boxed_str(), title.into_boxed_str()),
                 );
             }
         }
 
-        Ok(BadgeMap::from_map(map))
+        Ok(BadgeMap::from_entries(map))
     }
 
     /// Fetches global + channel emotes from 7TV, BTTV, and FFZ.
@@ -1328,6 +1354,7 @@ struct GqlBadge {
     #[serde(rename = "setID")]
     set_id: Option<String>,
     version: Option<String>,
+    title: Option<String>,
     #[serde(rename = "imageURL")]
     image_url: Option<String>,
 }
@@ -1550,6 +1577,36 @@ mod tests {
             Some("https://static-cdn.jtvnw.net/badges/v1/sub12/1")
         );
         assert_eq!(map.get("subscriber", "6"), None);
+    }
+
+    #[test]
+    fn badge_map_stores_and_returns_titles() {
+        let mut raw = HashMap::new();
+        raw.insert(
+            ("moderator".into(), "1".into()),
+            (
+                "https://static-cdn.jtvnw.net/badges/v1/mod/1".into(),
+                "Moderator".into(),
+            ),
+        );
+        raw.insert(
+            ("subscriber".into(), "12".into()),
+            (
+                "https://static-cdn.jtvnw.net/badges/v1/sub12/1".into(),
+                "1-Year Subscriber".into(),
+            ),
+        );
+        raw.insert(
+            ("vip".into(), "1".into()),
+            (
+                "https://static-cdn.jtvnw.net/badges/v1/vip/1".into(),
+                "".into(),
+            ),
+        );
+        let map = BadgeMap::from_entries(raw);
+        assert_eq!(map.title("moderator", "1"), Some("Moderator"));
+        assert_eq!(map.title("subscriber", "12"), Some("1-Year Subscriber"));
+        assert_eq!(map.title("vip", "1"), None);
     }
 
     #[test]

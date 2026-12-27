@@ -21,8 +21,9 @@ use std::time::{Duration, Instant};
 
 use sb_twitch::{
     BadgeMap, Category, ChannelInfo, ChannelPoints, ChatConnection, ChatEvent, ChatMessage,
-    EmoteMap, Fragment, ImageLoader, Playback, Quality, StreamCard, TwitchClient, TwitchError,
-    TwitchRoute, WebError, apply_third_party, twitch_emote_url,
+    EmoteMap, Fragment, ImageLoader, Playback, Quality, RoomState, StreamCard, TwitchClient,
+    TwitchError, TwitchRoute, WebError, apply_third_party, emote_large_url,
+    emote_provider_from_url, extract_chat_link, notice_text_sv, parse_irc_event, twitch_emote_url,
 };
 use slint::{
     Color, ComponentHandle, Image, Model, ModelExt, ModelRc, Rgba8Pixel, SharedPixelBuffer,
@@ -44,8 +45,9 @@ use crate::twitch_util::{
 };
 use crate::web::PhysicalBounds;
 use crate::{
-    CategoryInfo, ChatLine, ChatToken, ChatTokenKind, MainWindow, QualityOption, SidebarChannel,
-    StreamCardInfo, TwitchChannel, TwitchHome, TwitchShell, TwitchStatus, TwitchView, window_ops,
+    CategoryInfo, ChatBadge, ChatLine, ChatToken, ChatTokenKind, MainWindow, QualityOption,
+    SidebarChannel, StreamCardInfo, TwitchChannel, TwitchHome, TwitchShell, TwitchStatus,
+    TwitchView, window_ops,
 };
 
 const WORKER_STACK_SIZE: usize = 256 * 1024;
@@ -67,6 +69,8 @@ const SETTINGS_SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
 
 const BADGE_DIM: (u32, u32) = (18, 18);
 const EMOTE_DIM: (u32, u32) = (84, 28);
+const EMOTE_PREVIEW_DIM: (u32, u32) = (192, 64);
+const EMOTE_PREVIEW_CACHE_CAP: usize = 16;
 
 // Image sizes in logical pixels, as shown; `physical_size` scales them and caps at the source size.
 const SIDEBAR_AVATAR: f32 = 30.0;
@@ -114,6 +118,7 @@ pub enum TwitchEvent {
     ToggleChat,
     ToggleTheater,
     OpenGame,
+    RequestEmotePreview(String),
 
     // UI callbacks (navigation and browse pages)
     Open(TwitchRoute),
@@ -245,6 +250,7 @@ struct CachedSlintImage {
 
 struct StoredChatLine {
     msg: ChatMessage,
+    is_notice: bool,
     deleted: bool,
     third_party_applied: bool,
     /// Image URLs referenced by this line (badges + emotes) so ImageReady patches only affected rows.
@@ -299,6 +305,7 @@ struct ChannelTabState {
     chat_conn: Option<ChatConnection>,
     chat_connected: bool,
     chat_status: String,
+    room_state: RoomState,
     stored_chat: VecDeque<StoredChatLine>,
     pending_chat: Vec<ChatEvent>,
     rewards: ChannelRewards,
@@ -368,6 +375,7 @@ impl ChannelTabState {
             chat_conn: None,
             chat_connected: false,
             chat_status: "Ansluter till chatten…".to_string(),
+            room_state: RoomState::default(),
             stored_chat: VecDeque::with_capacity(CHAT_CAP_NORMAL),
             pending_chat: Vec::new(),
             rewards: ChannelRewards::default(),
@@ -516,6 +524,7 @@ pub fn wire_ui(ui: &MainWindow, post: EventPoster) {
     on!(TwitchChannel.on_retry() => E::Retry);
     on!(TwitchChannel.on_layout_changed() => E::LayoutChanged);
     on!(TwitchChannel.on_open_game() => E::OpenGame);
+    on!(TwitchChannel.on_request_emote_preview(url) => E::RequestEmotePreview(url.into()));
     on!(TwitchShell.on_open_home() => E::Open(TwitchRoute::Home));
     on!(TwitchShell.on_open_following() => E::Open(TwitchRoute::Following));
     on!(TwitchShell.on_open_browse() => E::Open(TwitchRoute::Categories));
@@ -617,6 +626,9 @@ pub struct TwitchController {
     pending_image_urls: RefCell<HashSet<String>>,
     /// Sizes asked for and not yet converted, by URL.
     requested_images: RefCell<HashMap<String, Vec<(u32, u32)>>>,
+    /// Small bounded LRU cache of 2x/3x emote images loaded only on hover/click.
+    emote_preview_cache: RefCell<VecDeque<(String, Image, u32, u32)>>,
+    active_emote_preview_url: RefCell<Option<String>>,
 
     // Per-tab Twitch state
     next_generation: Cell<u64>,
@@ -690,6 +702,8 @@ impl TwitchController {
             slint_images: RefCell::new(HashMap::new()),
             pending_image_urls: RefCell::new(HashSet::new()),
             requested_images: RefCell::new(HashMap::new()),
+            emote_preview_cache: RefCell::new(VecDeque::with_capacity(EMOTE_PREVIEW_CACHE_CAP)),
+            active_emote_preview_url: RefCell::new(None),
             next_generation: Cell::new(1),
             channels: RefCell::new(HashMap::new()),
             homes: RefCell::new(HashMap::new()),
@@ -1006,6 +1020,8 @@ impl TwitchController {
             self.requested_images.borrow_mut().clear();
             self.slint_images.borrow_mut().clear();
             self.animations.borrow_mut().clear();
+            self.emote_preview_cache.borrow_mut().clear();
+            *self.active_emote_preview_url.borrow_mut() = None;
             if let Some(loader) = self.image_loader.borrow().as_ref() {
                 loader.clear();
             }
@@ -1304,12 +1320,19 @@ impl TwitchController {
         self.requested_images.borrow_mut().clear();
         self.slint_images.borrow_mut().clear();
         self.animations.borrow_mut().clear();
+        self.emote_preview_cache.borrow_mut().clear();
+        *self.active_emote_preview_url.borrow_mut() = None;
         self.clear_page_input();
 
         if let Some(ui) = self.ui.upgrade() {
             let tc = ui.global::<TwitchChannel>();
             tc.set_avatar(Image::default());
             tc.set_has_avatar(false);
+            tc.set_chat_modes(SharedString::default());
+            tc.set_emote_preview_url(SharedString::default());
+            tc.set_emote_preview_image(Image::default());
+            tc.set_emote_preview_width(0.0);
+            tc.set_emote_preview_height(0.0);
             tc.set_qualities(ModelRc::default());
             tc.set_quality_id(SharedString::default());
             tc.set_quality_menu_open(false);
@@ -1386,6 +1409,10 @@ impl TwitchController {
                 }
             }
             TwitchEvent::ToggleTheater => self.toggle_theater(),
+            TwitchEvent::RequestEmotePreview(url) => {
+                self.handle_request_emote_preview(url);
+                Vec::new()
+            }
             TwitchEvent::LoadMore => self.load_more(),
             TwitchEvent::ImageWanted {
                 kind,
@@ -1804,6 +1831,53 @@ impl TwitchController {
         }
     }
 
+    /// Feeds a raw IRC line (e.g. `ROOMSTATE`, `NOTICE`, `PRIVMSG`) into the active channel's
+    /// chat through the normal IRC parser, for test scripts. Since `SIMPLEBROWSER_SCRIPT` splits
+    /// commands on `;`, `|` inside the leading `@tags` prefix is accepted as a tag separator.
+    pub fn inject_chat_irc_for_script(&self, raw_line: &str) {
+        let Some(tab_id) = self.active_tab_id.get() else {
+            return;
+        };
+        let Some(generation) = self.channels.borrow().get(&tab_id).map(|c| c.generation) else {
+            return;
+        };
+        let normalized = normalize_script_irc_line(raw_line);
+        let Some(event) = parse_irc_event(&normalized) else {
+            eprintln!("script: ignored twitch-irc line: {raw_line}");
+            return;
+        };
+        self.handle_chat_event(tab_id, generation, event);
+        self.flush_active_channel_chat(tab_id);
+    }
+
+    /// Dispatches a logical pointer move or click on the main window without touching the real
+    /// cursor, for test scripts.
+    pub fn dispatch_pointer_for_script(&self, action: &str, x: f32, y: f32) {
+        let Some(ui) = self.ui.upgrade() else {
+            return;
+        };
+        let pos = slint::LogicalPosition::new(x, y);
+        ui.window()
+            .dispatch_event(slint::platform::WindowEvent::PointerMoved { position: pos });
+        let button = match action {
+            "left" => Some(slint::platform::PointerEventButton::Left),
+            "right" => Some(slint::platform::PointerEventButton::Right),
+            _ => None,
+        };
+        if let Some(button) = button {
+            ui.window()
+                .dispatch_event(slint::platform::WindowEvent::PointerPressed {
+                    position: pos,
+                    button,
+                });
+            ui.window()
+                .dispatch_event(slint::platform::WindowEvent::PointerReleased {
+                    position: pos,
+                    button,
+                });
+        }
+    }
+
     pub fn format_dump_json(&self, active_tab_id: i32) -> Option<String> {
         let total_twitch_tabs = self.channels.borrow().len() + self.homes.borrow().len();
         let img_cache_entries = self.slint_images.borrow().len();
@@ -1877,6 +1951,8 @@ impl TwitchController {
                 "has_client": has_client,
                 "has_image_loader": has_image_loader,
             });
+            val["chat_modes"] = serde_json::json!(ch.room_state.format_modes_sv());
+            val["emote_preview_cache"] = serde_json::json!(self.emote_preview_cache.borrow().len());
             val["page_scroll"] = serde_json::json!(self.ui.upgrade().map(|ui| {
                 let tc = ui.global::<TwitchChannel>();
                 [tc.get_page_scroll(), tc.get_page_scroll_max()]
@@ -3112,11 +3188,41 @@ impl TwitchController {
             ChatEvent::Disconnected { retry_in_secs } => {
                 ch.chat_connected = false;
                 ch.chat_status = format!("Återansluter om {retry_in_secs} s…");
-                Some(ChatBatchOp::StatusOnly)
+                ch.room_state = RoomState::default();
+                Some(ChatBatchOp::StatusAndModes)
             }
-            ChatEvent::Notice(msg) => {
-                ch.chat_status = msg;
-                Some(ChatBatchOp::StatusOnly)
+            ChatEvent::RoomState(update) => {
+                ch.room_state.apply(&update);
+                Some(ChatBatchOp::ModesOnly)
+            }
+            ChatEvent::Notice { msg_id, text } => {
+                let sv = notice_text_sv(msg_id.as_deref(), &text);
+                if sv.is_empty() {
+                    return None;
+                }
+                ch.stored_chat.push_back(StoredChatLine {
+                    msg: ChatMessage {
+                        id: String::new(),
+                        login: String::new(),
+                        display_name: String::new(),
+                        color: None,
+                        badges: Vec::new(),
+                        fragments: Vec::new(),
+                        is_action: false,
+                        reply_to: None,
+                        system_text: Some(sv),
+                    },
+                    is_notice: true,
+                    deleted: false,
+                    third_party_applied: true,
+                    image_urls: Vec::new(),
+                });
+                let mut trimmed = 0usize;
+                while ch.stored_chat.len() > cap {
+                    ch.stored_chat.pop_front();
+                    trimmed += 1;
+                }
+                Some(ChatBatchOp::Appended { trimmed })
             }
             ChatEvent::ClearAll => {
                 for line in &mut ch.stored_chat {
@@ -3147,6 +3253,7 @@ impl TwitchController {
                 }
                 ch.stored_chat.push_back(StoredChatLine {
                     msg,
+                    is_notice: false,
                     deleted: false,
                     third_party_applied: applied,
                     image_urls: Vec::new(),
@@ -3190,6 +3297,11 @@ impl TwitchController {
             }
             if self.channels.borrow().contains_key(&active_id) {
                 self.apply_ready_images_to_channel(active_id, &ready_urls);
+                if let Some(preview_url) = self.active_emote_preview_url.borrow().clone()
+                    && ready_urls.contains(&preview_url)
+                {
+                    self.try_load_emote_preview(&preview_url);
+                }
             } else if self.homes.borrow().contains_key(&active_id) {
                 self.apply_ready_images_to_home(active_id, &ready_urls);
             }
@@ -3250,6 +3362,7 @@ impl TwitchController {
 
         let mut appended_lines: Vec<ChatRow> = Vec::new();
         let mut status_text: Option<String> = None;
+        let mut modes_text: Option<String> = None;
         let mut need_full_refresh = false;
         let mut trim_front = 0usize;
 
@@ -3276,6 +3389,13 @@ impl TwitchController {
                         Some(ChatBatchOp::StatusOnly) => {
                             status_text = Some(ch.chat_status.clone());
                         }
+                        Some(ChatBatchOp::ModesOnly) => {
+                            modes_text = Some(ch.room_state.format_modes_sv());
+                        }
+                        Some(ChatBatchOp::StatusAndModes) => {
+                            status_text = Some(ch.chat_status.clone());
+                            modes_text = Some(ch.room_state.format_modes_sv());
+                        }
                         Some(ChatBatchOp::Deleted) => {
                             need_full_refresh = true;
                         }
@@ -3301,6 +3421,9 @@ impl TwitchController {
 
         if let Some(st) = status_text {
             tc.set_chat_status(SharedString::from(st.as_str()));
+        }
+        if let Some(modes) = modes_text {
+            tc.set_chat_modes(SharedString::from(modes.as_str()));
         }
 
         if need_full_refresh {
@@ -3477,6 +3600,7 @@ impl TwitchController {
                 ch.paused,
                 ch.muted,
                 ch.chat_status.clone(),
+                ch.room_state.format_modes_sv(),
                 ch.awaiting_play,
             )
         };
@@ -3495,6 +3619,7 @@ impl TwitchController {
             paused,
             ch_muted,
             chat_status,
+            chat_modes,
             awaiting_play,
         ) = snapshot;
 
@@ -3513,6 +3638,7 @@ impl TwitchController {
         tc.set_muted(self.env_muted || ch_muted);
         tc.set_chat_visible(settings.chat_visible);
         tc.set_chat_status(SharedString::from(chat_status.as_str()));
+        tc.set_chat_modes(SharedString::from(chat_modes.as_str()));
         tc.set_fullscreen(self.fullscreen_active.get());
         self.sync_overlay(tab_id);
         self.sync_rewards_ui();
@@ -3857,14 +3983,21 @@ impl TwitchController {
         let [r, g, b] = name_color_rgb(&msg.login, msg.color);
         let mut referenced_urls = Vec::new();
 
-        let mut badge_imgs = Vec::new();
+        let mut badge_items = Vec::new();
         for (set, version) in &msg.badges {
             if let Some(url) = badge_map.get(set, version) {
                 referenced_urls.push(url.to_string());
                 if let Some((img, _, _)) =
                     self.get_or_request_image(url, BADGE_DIM.0, BADGE_DIM.1)
                 {
-                    badge_imgs.push(img);
+                    let title = badge_map
+                        .title(set, version)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| fallback_badge_title(set));
+                    badge_items.push(ChatBadge {
+                        image: img,
+                        title: SharedString::from(title.as_str()),
+                    });
                 }
             }
         }
@@ -3876,18 +4009,39 @@ impl TwitchController {
                 match frag {
                     Fragment::Text(text) => {
                         for word in text.split_whitespace() {
-                            let is_mention = word.starts_with('@') && word.len() >= 2;
-                            tokens.push(ChatToken {
-                                kind: if is_mention {
-                                    ChatTokenKind::Mention
-                                } else {
-                                    ChatTokenKind::Text
-                                },
-                                text: SharedString::from(word),
-                                image: Image::default(),
-                                width: 0.0,
-                                height: 0.0,
-                            });
+                            if let Some((leading, display, url, trailing)) = extract_chat_link(word)
+                            {
+                                if !leading.is_empty() {
+                                    tokens.push(plain_chat_token(leading));
+                                }
+                                tokens.push(ChatToken {
+                                    kind: ChatTokenKind::Link,
+                                    text: SharedString::from(display),
+                                    image: Image::default(),
+                                    width: 0.0,
+                                    height: 0.0,
+                                    url: SharedString::from(url.as_str()),
+                                    source: SharedString::default(),
+                                });
+                                if !trailing.is_empty() {
+                                    tokens.push(plain_chat_token(trailing));
+                                }
+                            } else {
+                                let is_mention = word.starts_with('@') && word.len() >= 2;
+                                tokens.push(ChatToken {
+                                    kind: if is_mention {
+                                        ChatTokenKind::Mention
+                                    } else {
+                                        ChatTokenKind::Text
+                                    },
+                                    text: SharedString::from(word),
+                                    image: Image::default(),
+                                    width: 0.0,
+                                    height: 0.0,
+                                    url: SharedString::default(),
+                                    source: SharedString::default(),
+                                });
+                            }
                         }
                     }
                     Fragment::Emote { id, name } => {
@@ -3910,7 +4064,7 @@ impl TwitchController {
         }
 
         // A sub or raid notice without a message of its own has no "Name:" line.
-        let bodyless = msg.system_text.is_some() && !has_body(&msg.fragments);
+        let bodyless = (stored.is_notice || msg.system_text.is_some()) && !has_body(&msg.fragments);
         let name = if bodyless {
             ""
         } else {
@@ -3920,16 +4074,20 @@ impl TwitchController {
             id: SharedString::from(msg.id.as_str()),
             name: SharedString::from(name),
             name_color: Color::from_rgb_u8(r, g, b),
-            badges: ModelRc::from(Rc::new(VecModel::from(badge_imgs))),
+            badges: ModelRc::from(Rc::new(VecModel::from(badge_items))),
             tokens: ModelRc::from(Rc::new(VecModel::from(tokens))),
             is_action: msg.is_action,
-            is_system: msg.system_text.is_some(),
+            is_system: !stored.is_notice && msg.system_text.is_some(),
+            is_notice: stored.is_notice,
             system_text: SharedString::from(msg.system_text.as_deref().unwrap_or("")),
             reply_to: SharedString::from(msg.reply_to.as_deref().unwrap_or("")),
             deleted: stored.deleted && !bodyless,
             login: SharedString::from(msg.login.as_str()),
             is_highlight: false,
-            can_reply: !stored.deleted && msg.system_text.is_none() && !msg.id.is_empty(),
+            can_reply: !stored.deleted
+                && !stored.is_notice
+                && msg.system_text.is_none()
+                && !msg.id.is_empty(),
         };
 
         (
@@ -3939,12 +4097,14 @@ impl TwitchController {
     }
 
     fn build_emote_token(&self, name: &str, url: &str) -> ChatToken {
+        let large_url = emote_large_url(url);
+        let source = emote_provider_from_url(url);
         if let Some((img, w, h)) = self.get_or_request_image(url, EMOTE_DIM.0, EMOTE_DIM.1) {
-            let dh = (h.clamp(16, 28)) as f32;
+            let dh = (h.clamp(18, 28)) as f32;
             let dw = if h > 0 {
-                ((w as f32) * (dh / (h as f32))).clamp(16.0, 84.0)
+                ((w as f32) * (dh / (h as f32))).clamp(18.0, 84.0)
             } else {
-                24.0
+                28.0
             };
             ChatToken {
                 kind: ChatTokenKind::Image,
@@ -3952,6 +4112,8 @@ impl TwitchController {
                 image: img,
                 width: dw,
                 height: dh,
+                url: SharedString::from(large_url.as_str()),
+                source: SharedString::from(source),
             }
         } else {
             ChatToken {
@@ -3960,7 +4122,85 @@ impl TwitchController {
                 image: Image::default(),
                 width: 0.0,
                 height: 0.0,
+                url: SharedString::default(),
+                source: SharedString::default(),
             }
+        }
+    }
+
+    /// Loads a 2x/3x emote preview image on demand when hovered or clicked, backed by a small
+    /// bounded LRU cache so unhovered emotes never allocate extra image data.
+    fn handle_request_emote_preview(&self, url: String) {
+        if url.is_empty() {
+            return;
+        }
+        *self.active_emote_preview_url.borrow_mut() = Some(url.clone());
+
+        let cached = {
+            let mut cache = self.emote_preview_cache.borrow_mut();
+            if let Some(pos) = cache.iter().position(|(u, _, _, _)| u == &url) {
+                let entry = cache.remove(pos).expect("position valid");
+                let hit = (entry.1.clone(), entry.2, entry.3);
+                cache.push_back(entry);
+                Some(hit)
+            } else {
+                None
+            }
+        };
+
+        if let Some((img, w, h)) = cached {
+            self.apply_emote_preview_to_ui(&url, img, w, h);
+            return;
+        }
+
+        if let Some(ui) = self.ui.upgrade() {
+            let tc = ui.global::<TwitchChannel>();
+            tc.set_emote_preview_url(SharedString::default());
+        }
+        self.try_load_emote_preview(&url);
+    }
+
+    fn try_load_emote_preview(&self, url: &str) {
+        let decoded = self
+            .image_loader
+            .borrow()
+            .as_ref()
+            .and_then(|loader| loader.get_decoded(url, EMOTE_PREVIEW_DIM.0, EMOTE_PREVIEW_DIM.1));
+        let Some(decoded) = decoded else {
+            return;
+        };
+        let frame = decoded.first_frame();
+        if frame.width == 0 || frame.height == 0 {
+            return;
+        }
+        let buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
+            &frame.data,
+            frame.width,
+            frame.height,
+        );
+        let img = Image::from_rgba8(buf);
+        {
+            let mut cache = self.emote_preview_cache.borrow_mut();
+            if let Some(pos) = cache.iter().position(|(u, _, _, _)| u == url) {
+                cache.remove(pos);
+            }
+            while cache.len() >= EMOTE_PREVIEW_CACHE_CAP {
+                cache.pop_front();
+            }
+            cache.push_back((url.to_string(), img.clone(), frame.width, frame.height));
+        }
+        if self.active_emote_preview_url.borrow().as_deref() == Some(url) {
+            self.apply_emote_preview_to_ui(url, img, frame.width, frame.height);
+        }
+    }
+
+    fn apply_emote_preview_to_ui(&self, url: &str, img: Image, w: u32, h: u32) {
+        if let Some(ui) = self.ui.upgrade() {
+            let tc = ui.global::<TwitchChannel>();
+            tc.set_emote_preview_image(img);
+            tc.set_emote_preview_width(w as f32);
+            tc.set_emote_preview_height(h as f32);
+            tc.set_emote_preview_url(SharedString::from(url));
         }
     }
 
@@ -4115,6 +4355,8 @@ impl TwitchController {
         let Some(active_id) = self.active_tab_id.get() else {
             self.slint_images.borrow_mut().clear();
             self.animations.borrow_mut().clear();
+            self.emote_preview_cache.borrow_mut().clear();
+            *self.active_emote_preview_url.borrow_mut() = None;
             return;
         };
 
@@ -4547,8 +4789,48 @@ fn has_body(fragments: &[Fragment]) -> bool {
     })
 }
 
+fn normalize_script_irc_line(raw: &str) -> String {
+    if let Some(after_at) = raw.strip_prefix('@')
+        && let Some((tags, rest)) = after_at.split_once(' ')
+    {
+        return format!("@{} {rest}", tags.replace('|', ";"));
+    }
+    raw.to_string()
+}
+
+fn plain_chat_token(text: &str) -> ChatToken {
+    ChatToken {
+        kind: ChatTokenKind::Text,
+        text: SharedString::from(text),
+        image: Image::default(),
+        width: 0.0,
+        height: 0.0,
+        url: SharedString::default(),
+        source: SharedString::default(),
+    }
+}
+
+fn fallback_badge_title(set: &str) -> String {
+    match set {
+        "broadcaster" => "Sändare".to_string(),
+        "moderator" => "Moderator".to_string(),
+        "vip" => "VIP".to_string(),
+        "subscriber" => "Prenumerant".to_string(),
+        "founder" => "Grundare".to_string(),
+        "premium" => "Prime Gaming".to_string(),
+        "turbo" => "Twitch Turbo".to_string(),
+        "staff" => "Twitch-personal".to_string(),
+        "partner" => "Verifierad".to_string(),
+        "sub-gifter" => "Prenumerationsgivare".to_string(),
+        "bits" => "Bits".to_string(),
+        other => other.replace(['-', '_'], " "),
+    }
+}
+
 enum ChatBatchOp {
     StatusOnly,
+    ModesOnly,
+    StatusAndModes,
     Appended { trimmed: usize },
     Deleted,
 }
@@ -4690,5 +4972,67 @@ mod tests {
         }
         assert!(!ctrl.channels.borrow().get(&10).unwrap().muted);
         assert!(ctrl.channels.borrow().get(&20).unwrap().muted);
+    }
+
+    #[test]
+    fn notice_appends_grey_line_without_overwriting_connected_status() {
+        let mut ch = ChannelTabState::new("xqc".into(), 1);
+        TwitchController::apply_chat_event_to_storage(&mut ch, ChatEvent::Connected, 150);
+        assert_eq!(ch.chat_status, "Ansluten");
+        assert!(ch.chat_connected);
+
+        let op = TwitchController::apply_chat_event_to_storage(
+            &mut ch,
+            ChatEvent::Notice {
+                msg_id: Some("emote_only_on".into()),
+                text: "This room is now in emote-only mode.".into(),
+            },
+            150,
+        );
+        assert!(matches!(op, Some(ChatBatchOp::Appended { trimmed: 0 })));
+        assert_eq!(ch.chat_status, "Ansluten");
+        assert!(ch.chat_connected);
+        assert_eq!(ch.stored_chat.len(), 1);
+        let line = &ch.stored_chat[0];
+        assert!(line.is_notice);
+        assert_eq!(
+            line.msg.system_text.as_deref(),
+            Some("Chatten är nu i läget endast emotes.")
+        );
+    }
+
+    #[test]
+    fn roomstate_updates_and_clears_chat_modes() {
+        let mut ch = ChannelTabState::new("xqc".into(), 1);
+        let ev1 = parse_irc_event(
+            "@emote-only=1;followers-only=10;slow=30;subs-only=0;r9k=0 :tmi.twitch.tv ROOMSTATE #xqc",
+        )
+        .unwrap();
+        let op1 = TwitchController::apply_chat_event_to_storage(&mut ch, ev1, 150);
+        assert!(matches!(op1, Some(ChatBatchOp::ModesOnly)));
+        assert_eq!(
+            ch.room_state.format_modes_sv(),
+            "Chatt med endast emotes · Chatt endast för följare (10 minuter) · Långsam chatt (30 s)"
+        );
+
+        let ev2 = parse_irc_event("@emote-only=0;followers-only=-1;slow=0 :tmi.twitch.tv ROOMSTATE #xqc")
+            .unwrap();
+        TwitchController::apply_chat_event_to_storage(&mut ch, ev2, 150);
+        assert_eq!(ch.room_state.format_modes_sv(), "");
+    }
+
+    #[test]
+    fn script_irc_normalizes_pipe_separators_only_in_tags() {
+        let norm = normalize_script_irc_line(
+            "@emote-only=1|slow=30 :tmi.twitch.tv ROOMSTATE #xqc",
+        );
+        assert_eq!(norm, "@emote-only=1;slow=30 :tmi.twitch.tv ROOMSTATE #xqc");
+        let privmsg = normalize_script_irc_line(
+            "@id=1|display-name=A :a!a@a PRIVMSG #xqc :hello | world",
+        );
+        assert_eq!(
+            privmsg,
+            "@id=1;display-name=A :a!a@a PRIVMSG #xqc :hello | world"
+        );
     }
 }

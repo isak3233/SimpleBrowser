@@ -39,6 +39,10 @@ pub enum ScriptCommand {
     TwitchHomeSearch(String),
     TwitchHomeRefresh,
     TwitchChatScroll(i32),
+    /// Feeds a raw IRC line into the active Twitch channel's chat (`ROOMSTATE`, `NOTICE`, etc.).
+    TwitchChatIrc(String),
+    /// Dispatches a Slint logical pointer event (`move`, `left`, `right`) at `(x, y)`.
+    TwitchPointer(String, f32, f32),
     /// Scrolls the channel page, in logical pixels; positive is down.
     Scroll(i32),
     TwitchSimulateFail(usize),
@@ -245,6 +249,26 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptCommand>, String> {
                         .map_err(|_| format!("script: invalid twitch-chat-scroll '{arg}'"))?
                 };
                 ScriptCommand::TwitchChatScroll(notches)
+            }
+            "twitch-irc" | "twitch_irc" => {
+                if arg.is_empty() {
+                    return Err("script: 'twitch-irc' requires a raw IRC line".into());
+                }
+                ScriptCommand::TwitchChatIrc(arg.to_string())
+            }
+            "twitch-pointer" | "twitch_pointer" => {
+                let parts: Vec<&str> = arg.split_whitespace().collect();
+                let valid = parts.len() == 3 && matches!(parts[0], "move" | "left" | "right");
+                match (
+                    valid,
+                    parts.get(1).and_then(|v| v.parse::<f32>().ok()),
+                    parts.get(2).and_then(|v| v.parse::<f32>().ok()),
+                ) {
+                    (true, Some(x), Some(y)) if x.is_finite() && y.is_finite() => {
+                        ScriptCommand::TwitchPointer(parts[0].to_string(), x, y)
+                    }
+                    _ => return Err(format!("script: invalid twitch-pointer '{arg}'")),
+                }
             }
             "scroll" => ScriptCommand::Scroll(
                 arg.parse::<i32>()

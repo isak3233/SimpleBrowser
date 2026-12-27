@@ -1895,6 +1895,7 @@ impl TwitchAccount {
                 return;
             };
             let draft = i.drafts.entry(channel_id.clone()).or_default();
+            draft.input = text.clone();
             draft.error.clear();
             let reply = draft.reply.as_ref().map(|(id, _, _)| id.clone());
             i.sending = Some(channel_id.clone());

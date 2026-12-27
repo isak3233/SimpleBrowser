@@ -30,15 +30,148 @@ const KEEPALIVE_IDLE: Duration = Duration::from_secs(6 * 60);
 const KEEPALIVE_PONG_TIMEOUT: Duration = Duration::from_secs(10);
 const BACKOFF_SECS: &[u64] = &[1, 2, 5, 10, 30];
 
+/// Active chat modes for a channel, kept in sync with IRC `ROOMSTATE`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoomState {
+    pub emote_only: bool,
+    /// `None` = off (`-1`), `Some(0)` = all followers, `Some(n)` = N minutes.
+    pub followers_only_mins: Option<u32>,
+    pub subs_only: bool,
+    /// `0` = off, `> 0` = seconds between messages.
+    pub slow_secs: u32,
+    pub r9k: bool,
+}
+
+/// Full or partial chat mode update parsed from an IRC `ROOMSTATE` line.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoomStateUpdate {
+    pub emote_only: Option<bool>,
+    /// `Some(None)` = turned off (`-1`), `Some(Some(0))` = all followers, `Some(Some(n))` = N minutes.
+    pub followers_only_mins: Option<Option<u32>>,
+    pub subs_only: Option<bool>,
+    pub slow_secs: Option<u32>,
+    pub r9k: Option<bool>,
+}
+
+impl RoomStateUpdate {
+    pub fn is_empty(&self) -> bool {
+        self.emote_only.is_none()
+            && self.followers_only_mins.is_none()
+            && self.subs_only.is_none()
+            && self.slow_secs.is_none()
+            && self.r9k.is_none()
+    }
+
+    pub(crate) fn from_tags(tags: &HashMap<String, String>) -> Self {
+        let parse_bool_tag = |key: &str| match tags.get(key).map(String::as_str) {
+            Some("1") => Some(true),
+            Some("0") => Some(false),
+            _ => None,
+        };
+        let followers_only_mins = tags.get("followers-only").and_then(|v| {
+            let n = v.trim().parse::<i64>().ok()?;
+            if n < 0 {
+                Some(None)
+            } else {
+                Some(Some(n.min(i64::from(u32::MAX)) as u32))
+            }
+        });
+        let slow_secs = tags
+            .get("slow")
+            .and_then(|v| v.trim().parse::<u32>().ok());
+        Self {
+            emote_only: parse_bool_tag("emote-only"),
+            followers_only_mins,
+            subs_only: parse_bool_tag("subs-only"),
+            slow_secs,
+            r9k: parse_bool_tag("r9k"),
+        }
+    }
+}
+
+impl RoomState {
+    pub fn apply(&mut self, update: &RoomStateUpdate) {
+        if let Some(v) = update.emote_only {
+            self.emote_only = v;
+        }
+        if let Some(v) = update.followers_only_mins {
+            self.followers_only_mins = v;
+        }
+        if let Some(v) = update.subs_only {
+            self.subs_only = v;
+        }
+        if let Some(v) = update.slow_secs {
+            self.slow_secs = v;
+        }
+        if let Some(v) = update.r9k {
+            self.r9k = v;
+        }
+    }
+
+    pub fn is_any_active(&self) -> bool {
+        self.emote_only
+            || self.followers_only_mins.is_some()
+            || self.subs_only
+            || self.slow_secs > 0
+            || self.r9k
+    }
+
+    /// Formats the active chat modes into a single Swedish summary row (empty if none are active).
+    pub fn format_modes_sv(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if self.emote_only {
+            parts.push("Chatt med endast emotes".to_string());
+        }
+        if let Some(mins) = self.followers_only_mins {
+            parts.push(format_followers_only_sv(mins));
+        }
+        if self.subs_only {
+            parts.push("Chatt endast för prenumeranter".to_string());
+        }
+        if self.slow_secs > 0 {
+            parts.push(format!("Långsam chatt ({} s)", self.slow_secs));
+        }
+        if self.r9k {
+            parts.push("Endast unika meddelanden".to_string());
+        }
+        parts.join(" · ")
+    }
+}
+
+fn format_followers_only_sv(mins: u32) -> String {
+    match mins {
+        0 => "Chatt endast för följare".to_string(),
+        1 => "Chatt endast för följare (1 minut)".to_string(),
+        m if m < 60 => format!("Chatt endast för följare ({m} minuter)"),
+        60 => "Chatt endast för följare (1 timme)".to_string(),
+        m if m.is_multiple_of(60) && m < 60 * 24 => {
+            format!("Chatt endast för följare ({} timmar)", m / 60)
+        }
+        m if m == 60 * 24 => "Chatt endast för följare (1 dag)".to_string(),
+        m if m.is_multiple_of(60 * 24) && m < 60 * 24 * 7 => {
+            format!("Chatt endast för följare ({} dagar)", m / (60 * 24))
+        }
+        m if m == 60 * 24 * 7 => "Chatt endast för följare (1 vecka)".to_string(),
+        m if m.is_multiple_of(60 * 24 * 7) => {
+            format!("Chatt endast för följare ({} veckor)", m / (60 * 24 * 7))
+        }
+        m => format!("Chatt endast för följare ({m} minuter)"),
+    }
+}
+
 /// Events delivered by [`ChatConnection`] to its callback sink.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatEvent {
     Connected,
     Message(ChatMessage),
+    RoomState(RoomStateUpdate),
     ClearAll,
     ClearUser { login: String },
     DeleteMessage { id: String },
-    Notice(String),
+    Notice {
+        msg_id: Option<String>,
+        text: String,
+    },
     Disconnected { retry_in_secs: u64 },
 }
 
@@ -68,6 +201,230 @@ pub enum Fragment {
 /// for a Twitch emote ID.
 pub fn twitch_emote_url(id: &str) -> String {
     format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/default/dark/1.0")
+}
+
+/// Returns the human-readable provider label for an emote image URL.
+pub fn emote_provider_from_url(url: &str) -> &'static str {
+    let Some(host) = crate::http::https_host(url) else {
+        return "";
+    };
+    if host.eq_ignore_ascii_case("static-cdn.jtvnw.net") {
+        "Twitch"
+    } else if host.eq_ignore_ascii_case("cdn.7tv.app") {
+        "7TV"
+    } else if host.eq_ignore_ascii_case("cdn.betterttv.net") {
+        "BetterTTV"
+    } else if host.eq_ignore_ascii_case("cdn.frankerfacez.com")
+        || host.eq_ignore_ascii_case("cdn2.frankerfacez.com")
+    {
+        "FrankerFaceZ"
+    } else {
+        ""
+    }
+}
+
+/// Derives the 2x/3x preview image URL for a known emote provider from its 1x URL.
+pub fn emote_large_url(url: &str) -> String {
+    match emote_provider_from_url(url) {
+        "Twitch" => {
+            if let Some(prefix) = url.strip_suffix("/1.0") {
+                return format!("{prefix}/3.0");
+            }
+        }
+        "7TV" => {
+            if let Some(prefix) = url.strip_suffix("/1x.webp") {
+                return format!("{prefix}/3x.webp");
+            }
+            if let Some(prefix) = url.strip_suffix("/1x_static.webp") {
+                return format!("{prefix}/3x_static.webp");
+            }
+            if let Some(prefix) = url.strip_suffix("/1x.png") {
+                return format!("{prefix}/3x.png");
+            }
+        }
+        "BetterTTV" => {
+            if let Some(prefix) = url.strip_suffix("/1x.webp") {
+                return format!("{prefix}/3x.webp");
+            }
+            if let Some(prefix) = url.strip_suffix("/1x") {
+                return format!("{prefix}/3x");
+            }
+        }
+        "FrankerFaceZ" => {
+            if let Some(prefix) = url.strip_suffix("/1") {
+                return format!("{prefix}/2");
+            }
+        }
+        _ => {}
+    }
+    url.to_string()
+}
+
+/// Returns a Swedish system line for known Twitch IRC `NOTICE` `msg-id`s, or falls back to
+/// Twitch's raw notice text when unknown.
+pub fn notice_text_sv(msg_id: Option<&str>, raw_text: &str) -> String {
+    let fallback = || raw_text.trim().to_string();
+    let Some(id) = msg_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return fallback();
+    };
+    match id {
+        "emote_only_on" => "Chatten är nu i läget endast emotes.".to_string(),
+        "emote_only_off" => "Chatten är inte längre i läget endast emotes.".to_string(),
+        "already_emote_only_on" => "Chatten är redan i läget endast emotes.".to_string(),
+        "already_emote_only_off" => "Chatten är inte i läget endast emotes.".to_string(),
+        "subs_on" => "Chatten är nu endast för prenumeranter.".to_string(),
+        "subs_off" => "Chatten är inte längre endast för prenumeranter.".to_string(),
+        "already_subs_on" => "Chatten är redan endast för prenumeranter.".to_string(),
+        "already_subs_off" => "Chatten är inte endast för prenumeranter.".to_string(),
+        "slow_on" => match extract_slow_seconds(raw_text) {
+            Some(secs) => format!("Långsam chatt är nu aktiverad ({secs} s)."),
+            None => "Långsam chatt är nu aktiverad.".to_string(),
+        },
+        "slow_off" => "Långsam chatt är inte längre aktiverad.".to_string(),
+        "followers_on" | "followers_on_zero" => "Chatten är nu endast för följare.".to_string(),
+        "followers_off" => "Chatten är inte längre endast för följare.".to_string(),
+        "r9k_on" => "Chatten kräver nu unika meddelanden.".to_string(),
+        "r9k_off" => "Chatten kräver inte längre unika meddelanden.".to_string(),
+        "already_r9k_on" => "Chatten kräver redan unika meddelanden.".to_string(),
+        "already_r9k_off" => "Chatten kräver inte unika meddelanden.".to_string(),
+        "msg_emoteonly" => {
+            "Meddelandet kunde inte skickas: chatten har endast emotes.".to_string()
+        }
+        "msg_subsonly" => {
+            "Meddelandet kunde inte skickas: chatten är endast för prenumeranter.".to_string()
+        }
+        "msg_followersonly" | "msg_followersonly_followed" | "msg_followersonly_zero" => {
+            "Meddelandet kunde inte skickas: chatten är endast för följare.".to_string()
+        }
+        "msg_slowmode" => {
+            "Meddelandet kunde inte skickas: långsam chatt är aktiv.".to_string()
+        }
+        "msg_r9k" => {
+            "Meddelandet kunde inte skickas: chatten kräver unika meddelanden.".to_string()
+        }
+        "msg_duplicate" => "Samma meddelande kan inte skickas två gånger i rad.".to_string(),
+        "msg_banned" => "Du är avstängd från den här chatten.".to_string(),
+        "msg_timedout" => "Du har fått en timeout i den här chatten.".to_string(),
+        "msg_ratelimit" => "Du skickar meddelanden för snabbt. Vänta en stund.".to_string(),
+        "msg_rejected" | "msg_rejected_mandatory" => {
+            "Meddelandet blockerades av kanalens moderering.".to_string()
+        }
+        "msg_verified_email" => "Chatten kräver verifierad e-postadress på Twitch.".to_string(),
+        "msg_requires_verified_phone_number" => {
+            "Chatten kräver verifierat telefonnummer på Twitch.".to_string()
+        }
+        "msg_bad_characters" => "Meddelandet innehåller ogiltiga tecken.".to_string(),
+        "msg_channel_suspended" => "Kanalen är avstängd.".to_string(),
+        "msg_suspended" => "Kontot är avstängt.".to_string(),
+        "msg_room_not_found" => "Chattrummet hittades inte.".to_string(),
+        "msg_facebook" => "Meddelandet kunde inte skickas.".to_string(),
+        "msg_banned_email_alias" => "Du kan inte chatta med det här kontot.".to_string(),
+        _ => fallback(),
+    }
+}
+
+fn extract_slow_seconds(raw_text: &str) -> Option<u32> {
+    let words: Vec<&str> = raw_text.split_whitespace().collect();
+    for pair in words.windows(2) {
+        if let Ok(n) = pair[0].parse::<u32>()
+            && n > 0
+            && pair[1].to_ascii_lowercase().starts_with("second")
+        {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// Extracts an `http://`, `https://`, or `www.` link from a single whitespace-delimited chat
+/// word, separating any wrapping punctuation. Returns `(leading, display, url, trailing)`.
+pub fn extract_chat_link(word: &str) -> Option<(&str, &str, String, &str)> {
+    let lead_len = word
+        .find(|c: char| !matches!(c, '(' | '[' | '<' | '"' | '\''))
+        .unwrap_or(word.len());
+    let (leading, mut core) = word.split_at(lead_len);
+    if core.is_empty() {
+        return None;
+    }
+
+    let mut trail_start = core.len();
+    while let Some(ch) = core[..trail_start].chars().next_back() {
+        let strip = match ch {
+            '.' | ',' | '!' | '?' | ';' | ':' | '>' | '"' | '\'' => true,
+            ')' => {
+                let open = core[..trail_start].chars().filter(|&c| c == '(').count();
+                let close = core[..trail_start].chars().filter(|&c| c == ')').count();
+                close > open
+            }
+            ']' => {
+                let open = core[..trail_start].chars().filter(|&c| c == '[').count();
+                let close = core[..trail_start].chars().filter(|&c| c == ']').count();
+                close > open
+            }
+            _ => false,
+        };
+        if strip {
+            trail_start -= ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let trailing = &core[trail_start..];
+    core = &core[..trail_start];
+    if core.is_empty() || core.chars().any(char::is_control) {
+        return None;
+    }
+
+    let lower = core.to_ascii_lowercase();
+    let (after_scheme, normalized) = if lower.starts_with("https://") {
+        (&core[8..], format!("https://{}", &core[8..]))
+    } else if lower.starts_with("http://") {
+        (&core[7..], format!("http://{}", &core[7..]))
+    } else if lower.starts_with("www.") {
+        (core, format!("https://{core}"))
+    } else {
+        return None;
+    };
+
+    let host_port = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    let host = match host_port.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => host_port,
+    };
+    if !is_plausible_link_host(host) {
+        return None;
+    }
+
+    Some((leading, core, normalized, trailing))
+}
+
+fn is_plausible_link_host(host: &str) -> bool {
+    if host.len() < 4 || host.len() > 253 || !host.contains('.') {
+        return false;
+    }
+    let mut last_label = "";
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+        last_label = label;
+    }
+    last_label.len() >= 2 && last_label.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+/// Parses a single raw IRCv3 line into a [`ChatEvent`] (used by tests and script commands).
+pub fn parse_irc_event(raw: &str) -> Option<ChatEvent> {
+    let parsed = parse_irc_line(raw)?;
+    irc_to_chat_event(&parsed)
 }
 
 /// Replaces whole whitespace-delimited words in [`Fragment::Text`] segments that match
@@ -267,7 +624,10 @@ impl ChatConnection {
                 if is_valid_channel_login(&channel) {
                     run_chat_loop(&host, port, &channel, &ctrl_bg, &emit);
                 } else {
-                    emit(ChatEvent::Notice("Ogiltigt kanalnamn.".to_string()));
+                    emit(ChatEvent::Notice {
+                        msg_id: None,
+                        text: "Ogiltigt kanalnamn.".to_string(),
+                    });
                 }
             });
 
@@ -555,7 +915,16 @@ fn handle_irc_line(
         "JOIN" => parsed
             .prefix_nick()
             .is_some_and(|n| n.eq_ignore_ascii_case(our_nick)),
-        "ROOMSTATE" => true,
+        "ROOMSTATE" => {
+            if joined_at.is_none() {
+                *joined_at = Some(Instant::now());
+                emit(ChatEvent::Connected);
+            }
+            if let Some(event) = irc_to_chat_event(&parsed) {
+                emit(event);
+            }
+            return LineAction::None;
+        }
         _ => {
             if let Some(event) = irc_to_chat_event(&parsed) {
                 emit(event);
@@ -800,12 +1169,24 @@ pub(crate) fn irc_to_chat_event(line: &IrcLine) -> Option<ChatEvent> {
             let id = non_empty_tag(&line.tags, "target-msg-id")?.to_string();
             Some(ChatEvent::DeleteMessage { id })
         }
+        "ROOMSTATE" => {
+            let update = RoomStateUpdate::from_tags(&line.tags);
+            if update.is_empty() {
+                None
+            } else {
+                Some(ChatEvent::RoomState(update))
+            }
+        }
         "NOTICE" => {
             let text = line.trailing.as_deref()?.trim();
             if text.is_empty() {
                 None
             } else {
-                Some(ChatEvent::Notice(text.to_string()))
+                let msg_id = non_empty_tag(&line.tags, "msg-id").map(str::to_string);
+                Some(ChatEvent::Notice {
+                    msg_id,
+                    text: text.to_string(),
+                })
             }
         }
         _ => None,
@@ -1048,7 +1429,10 @@ mod tests {
         let notice = parse_irc_line(":tmi.twitch.tv NOTICE #test :Slow mode enabled").unwrap();
         assert_eq!(
             irc_to_chat_event(&notice),
-            Some(ChatEvent::Notice("Slow mode enabled".into()))
+            Some(ChatEvent::Notice {
+                msg_id: None,
+                text: "Slow mode enabled".into(),
+            })
         );
 
         let mut joined = None;
@@ -1267,5 +1651,247 @@ mod tests {
         let start = Instant::now();
         while matches!(peer.read(&mut buf), Ok(n) if n > 0) {}
         assert!(start.elapsed() < Duration::from_secs(1), "socket left open");
+    }
+
+    #[test]
+    fn parses_roomstate_full_and_partial_updates_and_formats_sv() {
+        let full = parse_irc_event(
+            "@emote-only=0;followers-only=10;r9k=0;room-id=123;slow=30;subs-only=0 :tmi.twitch.tv ROOMSTATE #xqc",
+        )
+        .unwrap();
+        let mut state = RoomState::default();
+        match full {
+            ChatEvent::RoomState(u) => state.apply(&u),
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert_eq!(
+            state.format_modes_sv(),
+            "Chatt endast för följare (10 minuter) · Långsam chatt (30 s)"
+        );
+
+        // Partial update turns on emote-only without changing followers-only or slow.
+        let partial_on =
+            parse_irc_event("@emote-only=1;room-id=123 :tmi.twitch.tv ROOMSTATE #xqc").unwrap();
+        match partial_on {
+            ChatEvent::RoomState(u) => state.apply(&u),
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert_eq!(
+            state.format_modes_sv(),
+            "Chatt med endast emotes · Chatt endast för följare (10 minuter) · Långsam chatt (30 s)"
+        );
+
+        // Partial updates for subs-only, r9k, and followers-only=0 (all followers).
+        let partial_more = parse_irc_event(
+            "@subs-only=1;r9k=1;followers-only=0;slow=0;emote-only=0 :tmi.twitch.tv ROOMSTATE #xqc",
+        )
+        .unwrap();
+        match partial_more {
+            ChatEvent::RoomState(u) => state.apply(&u),
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert_eq!(
+            state.format_modes_sv(),
+            "Chatt endast för följare · Chatt endast för prenumeranter · Endast unika meddelanden"
+        );
+
+        // Turning every mode off hides the row completely.
+        let partial_off = parse_irc_event(
+            "@followers-only=-1;subs-only=0;r9k=0 :tmi.twitch.tv ROOMSTATE #xqc",
+        )
+        .unwrap();
+        match partial_off {
+            ChatEvent::RoomState(u) => state.apply(&u),
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert!(!state.is_any_active());
+        assert_eq!(state.format_modes_sv(), "");
+    }
+
+    #[test]
+    fn formats_followers_only_durations_sv() {
+        let mut state = RoomState::default();
+        for (mins, expected) in [
+            (0, "Chatt endast för följare"),
+            (1, "Chatt endast för följare (1 minut)"),
+            (10, "Chatt endast för följare (10 minuter)"),
+            (60, "Chatt endast för följare (1 timme)"),
+            (180, "Chatt endast för följare (3 timmar)"),
+            (1440, "Chatt endast för följare (1 dag)"),
+            (10080, "Chatt endast för följare (1 vecka)"),
+        ] {
+            state.followers_only_mins = Some(mins);
+            assert_eq!(state.format_modes_sv(), expected);
+        }
+    }
+
+    #[test]
+    fn roomstate_first_join_emits_connected_then_roomstate() {
+        let events = Mutex::new(Vec::new());
+        let emit = |e| events.lock().unwrap().push(e);
+        let mut joined = None;
+        handle_irc_line(
+            "@emote-only=1;followers-only=-1;r9k=0;room-id=1;slow=0;subs-only=0 :tmi.twitch.tv ROOMSTATE #test",
+            "justinfan1",
+            &mut joined,
+            &emit,
+        );
+        let evs = events.lock().unwrap();
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[0], ChatEvent::Connected);
+        assert!(matches!(evs[1], ChatEvent::RoomState(ref u) if u.emote_only == Some(true)));
+    }
+
+    #[test]
+    fn parses_notice_msg_id_and_maps_known_texts_to_sv() {
+        let line = "@msg-id=slow_on :tmi.twitch.tv NOTICE #xqc :This room is now in slow mode. You may send messages every 30 seconds.";
+        let ev = parse_irc_event(line).unwrap();
+        match ev {
+            ChatEvent::Notice { msg_id, text } => {
+                assert_eq!(msg_id.as_deref(), Some("slow_on"));
+                assert_eq!(
+                    notice_text_sv(msg_id.as_deref(), &text),
+                    "Långsam chatt är nu aktiverad (30 s)."
+                );
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        assert_eq!(
+            notice_text_sv(Some("emote_only_on"), "raw"),
+            "Chatten är nu i läget endast emotes."
+        );
+        assert_eq!(
+            notice_text_sv(Some("emote_only_off"), "raw"),
+            "Chatten är inte längre i läget endast emotes."
+        );
+        assert_eq!(
+            notice_text_sv(Some("subs_on"), "raw"),
+            "Chatten är nu endast för prenumeranter."
+        );
+        assert_eq!(
+            notice_text_sv(Some("subs_off"), "raw"),
+            "Chatten är inte längre endast för prenumeranter."
+        );
+        assert_eq!(
+            notice_text_sv(Some("followers_on"), "raw"),
+            "Chatten är nu endast för följare."
+        );
+        assert_eq!(
+            notice_text_sv(Some("followers_off"), "raw"),
+            "Chatten är inte längre endast för följare."
+        );
+        assert_eq!(
+            notice_text_sv(Some("r9k_on"), "raw"),
+            "Chatten kräver nu unika meddelanden."
+        );
+        assert_eq!(
+            notice_text_sv(Some("r9k_off"), "raw"),
+            "Chatten kräver inte längre unika meddelanden."
+        );
+        assert_eq!(
+            notice_text_sv(Some("msg_subsonly"), "raw"),
+            "Meddelandet kunde inte skickas: chatten är endast för prenumeranter."
+        );
+        assert_eq!(
+            notice_text_sv(Some("msg_emoteonly"), "raw"),
+            "Meddelandet kunde inte skickas: chatten har endast emotes."
+        );
+        assert_eq!(
+            notice_text_sv(Some("msg_followersonly"), "raw"),
+            "Meddelandet kunde inte skickas: chatten är endast för följare."
+        );
+        assert_eq!(
+            notice_text_sv(Some("msg_slowmode"), "raw"),
+            "Meddelandet kunde inte skickas: långsam chatt är aktiv."
+        );
+        assert_eq!(
+            notice_text_sv(Some("msg_r9k"), "raw"),
+            "Meddelandet kunde inte skickas: chatten kräver unika meddelanden."
+        );
+        // Unknown msg-id falls back to Twitch's own text.
+        assert_eq!(
+            notice_text_sv(Some("some_future_notice"), "Custom Twitch notice"),
+            "Custom Twitch notice"
+        );
+        assert_eq!(
+            notice_text_sv(None, "Plain server notice"),
+            "Plain server notice"
+        );
+    }
+
+    #[test]
+    fn derives_emote_provider_and_large_preview_urls() {
+        let tw = "https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/1.0";
+        assert_eq!(emote_provider_from_url(tw), "Twitch");
+        assert_eq!(
+            emote_large_url(tw),
+            "https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/3.0"
+        );
+
+        let stv = "https://cdn.7tv.app/emote/01F6M/1x.webp";
+        assert_eq!(emote_provider_from_url(stv), "7TV");
+        assert_eq!(
+            emote_large_url(stv),
+            "https://cdn.7tv.app/emote/01F6M/3x.webp"
+        );
+
+        let bttv = "https://cdn.betterttv.net/emote/5f1b/1x.webp";
+        assert_eq!(emote_provider_from_url(bttv), "BetterTTV");
+        assert_eq!(
+            emote_large_url(bttv),
+            "https://cdn.betterttv.net/emote/5f1b/3x.webp"
+        );
+
+        let ffz = "https://cdn.frankerfacez.com/emote/214129/1";
+        assert_eq!(emote_provider_from_url(ffz), "FrankerFaceZ");
+        assert_eq!(
+            emote_large_url(ffz),
+            "https://cdn.frankerfacez.com/emote/214129/2"
+        );
+    }
+
+    #[test]
+    fn extracts_safe_chat_links_and_preserves_punctuation() {
+        assert_eq!(
+            extract_chat_link("https://www.twitch.tv/xqc"),
+            Some((
+                "",
+                "https://www.twitch.tv/xqc",
+                "https://www.twitch.tv/xqc".to_string(),
+                ""
+            ))
+        );
+        assert_eq!(
+            extract_chat_link("(https://example.com/a?x=1)."),
+            Some((
+                "(",
+                "https://example.com/a?x=1",
+                "https://example.com/a?x=1".to_string(),
+                ")."
+            ))
+        );
+        assert_eq!(
+            extract_chat_link("https://en.wikipedia.org/wiki/Rust_(programming_language)"),
+            Some((
+                "",
+                "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+                "https://en.wikipedia.org/wiki/Rust_(programming_language)".to_string(),
+                ""
+            ))
+        );
+        assert_eq!(
+            extract_chat_link("www.example.org/test,"),
+            Some((
+                "",
+                "www.example.org/test",
+                "https://www.example.org/test".to_string(),
+                ","
+            ))
+        );
+        assert_eq!(extract_chat_link("javascript:alert(1)"), None);
+        assert_eq!(extract_chat_link("file:///C:/Windows"), None);
+        assert_eq!(extract_chat_link("notalink"), None);
+        assert_eq!(extract_chat_link("https://localhost"), None);
     }
 }

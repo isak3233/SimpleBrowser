@@ -75,6 +75,7 @@ struct Config {
     login_state: TwitchLoginState,
     reply_active: bool,
     emote_picker_open: bool,
+    chat_modes: String,
     sidebar_collapsed: bool,
     empty_shell: bool,
     hover_pos: Option<(f32, f32)>,
@@ -210,6 +211,7 @@ impl Config {
                 .unwrap_or(TwitchLoginState::LoggedOut),
             reply_active: env_flag("TWITCH_PREVIEW_REPLY"),
             emote_picker_open: env_flag("TWITCH_PREVIEW_EMOTE_PICKER"),
+            chat_modes: env::var("TWITCH_PREVIEW_CHAT_MODES").unwrap_or_default(),
             sidebar_collapsed: env_flag("TWITCH_PREVIEW_SIDEBAR_COLLAPSED"),
             empty_shell: env_flag("TWITCH_PREVIEW_EMPTY_SHELL"),
             hover_pos: None,
@@ -303,6 +305,11 @@ impl Config {
                 "--logged-in" => cfg.logged_in = true,
                 "--reply" => cfg.reply_active = true,
                 "--emote-picker" => cfg.emote_picker_open = true,
+                "--chat-modes" => {
+                    if let Some(v) = args.next() {
+                        cfg.chat_modes = v;
+                    }
+                }
                 "--sidebar-collapsed" => cfg.sidebar_collapsed = true,
                 "--empty-shell" => cfg.empty_shell = true,
                 "--control-bar" => cfg.show_control_bar = true,
@@ -925,27 +932,35 @@ fn make_box_art(seed: usize) -> Image {
 // ============================================================================
 
 struct EmoteSet {
-    badges: Vec<Image>,
+    badges: Vec<(Image, &'static str)>,
     kekw: Image,
+    kekw_hi: Image,
     pog: Image,
+    pog_hi: Image,
     wide: Image,
+    wide_hi: Image,
     heart: Image,
+    heart_hi: Image,
     picker_items: Vec<EmoteItem>,
 }
 
 impl EmoteSet {
     fn new() -> Self {
         let badges = vec![
-            make_badge_icon((226, 40, 40), (255, 255, 255), 0),
-            make_badge_icon((42, 168, 72), (255, 255, 255), 1),
-            make_badge_icon((212, 58, 178), (255, 255, 255), 2),
-            make_badge_icon((145, 71, 255), (255, 232, 130), 3),
-            make_badge_icon((56, 146, 235), (255, 255, 255), 4),
+            (make_badge_icon((226, 40, 40), (255, 255, 255), 0), "Sändare"),
+            (make_badge_icon((42, 168, 72), (255, 255, 255), 1), "Moderator"),
+            (make_badge_icon((212, 58, 178), (255, 255, 255), 2), "VIP"),
+            (make_badge_icon((145, 71, 255), (255, 232, 130), 3), "Prenumerant (12 månader)"),
+            (make_badge_icon((56, 146, 235), (255, 255, 255), 4), "Prime Gaming"),
         ];
         let kekw = make_emote_image(28, 28, (245, 206, 66), (210, 74, 42), 0);
+        let kekw_hi = make_emote_image(84, 84, (245, 206, 66), (210, 74, 42), 0);
         let pog = make_emote_image(28, 28, (112, 208, 118), (44, 118, 56), 1);
+        let pog_hi = make_emote_image(84, 84, (112, 208, 118), (44, 118, 56), 1);
         let wide = make_emote_image(56, 28, (96, 178, 245), (34, 78, 162), 2);
+        let wide_hi = make_emote_image(168, 84, (96, 178, 245), (34, 78, 162), 2);
         let heart = make_emote_image(28, 28, (238, 72, 108), (255, 198, 210), 3);
+        let heart_hi = make_emote_image(84, 84, (238, 72, 108), (255, 198, 210), 3);
 
         let names = [
             "KEKW", "PogChamp", "LUL", "Kappa", "nordicHype", "nordicGG", "nordicLove",
@@ -981,9 +996,13 @@ impl EmoteSet {
         Self {
             badges,
             kekw,
+            kekw_hi,
             pog,
+            pog_hi,
             wide,
+            wide_hi,
             heart,
+            heart_hi,
             picker_items,
         }
     }
@@ -996,6 +1015,8 @@ fn text_tok(s: &str) -> ChatToken {
         image: Image::default(),
         width: 0.0,
         height: 0.0,
+        url: "".into(),
+        source: "".into(),
     }
 }
 
@@ -1006,16 +1027,32 @@ fn mention_tok(s: &str) -> ChatToken {
         image: Image::default(),
         width: 0.0,
         height: 0.0,
+        url: "".into(),
+        source: "".into(),
     }
 }
 
-fn emote_tok(name: &str, img: &Image, w: f32, h: f32) -> ChatToken {
+fn link_tok(url: &str) -> ChatToken {
+    ChatToken {
+        kind: ChatTokenKind::Link,
+        text: url.into(),
+        image: Image::default(),
+        width: 0.0,
+        height: 0.0,
+        url: url.into(),
+        source: "".into(),
+    }
+}
+
+fn emote_tok(name: &str, source: &str, url: &str, img: &Image, w: f32, h: f32) -> ChatToken {
     ChatToken {
         kind: ChatTokenKind::Image,
         text: name.into(),
         image: img.clone(),
         width: w,
         height: h,
+        url: url.into(),
+        source: source.into(),
     }
 }
 
@@ -1039,15 +1076,19 @@ fn build_chat_line(seq: usize, emotes: &EmoteSet, seq_prefix: bool) -> ChatLine 
 
     let (login, name, rgb, badge_idxs) = users[seq % users.len()];
     let name_color = Color::from_rgb_u8(rgb.0, rgb.1, rgb.2);
-    let badges: Vec<Image> = badge_idxs
+    let badges: Vec<ChatBadge> = badge_idxs
         .iter()
-        .map(|&i| emotes.badges[i].clone())
+        .map(|&i| ChatBadge {
+            image: emotes.badges[i].0.clone(),
+            title: emotes.badges[i].1.into(),
+        })
         .collect();
     let id = SharedString::from(format!("msg-{seq}"));
 
     let pattern = seq % 12;
     let mut is_action = false;
     let mut is_system = false;
+    let mut is_notice = false;
     let mut is_highlight = false;
     let mut system_text = SharedString::default();
     let mut reply_to = SharedString::default();
@@ -1058,14 +1099,14 @@ fn build_chat_line(seq: usize, emotes: &EmoteSet, seq_prefix: bool) -> ChatLine 
             let mut t = words_to_tokens(
                 "Vilken otrolig runda nyss! Det där skottet genom röken var helt sjukt",
             );
-            t.push(emote_tok("POG", &emotes.pog, 24.0, 24.0));
-            t.push(emote_tok("KEKW", &emotes.kekw, 24.0, 24.0));
+            t.push(emote_tok("PogChamp", "Twitch", "preview://pog", &emotes.pog, 28.0, 28.0));
+            t.push(emote_tok("KEKW", "7TV", "preview://kekw", &emotes.kekw, 28.0, 28.0));
             t
         }
         1 => {
             let mut t =
                 words_to_tokens("Håller helt med om det där, man ser knappt fienden förrän");
-            t.push(emote_tok("WIDE", &emotes.wide, 48.0, 24.0));
+            t.push(emote_tok("widepeepoHappy", "BetterTTV", "preview://wide", &emotes.wide, 56.0, 28.0));
             t.extend(words_to_tokens("och sen smäller det direkt från mid!"));
             t
         }
@@ -1075,12 +1116,12 @@ fn build_chat_line(seq: usize, emotes: &EmoteSet, seq_prefix: bool) -> ChatLine 
             t.extend(words_to_tokens(
                 "Ja exakt, ping ligger stabilt på 14 ms idag och bildkvaliteten ser superfin ut",
             ));
-            t.push(emote_tok("HEART", &emotes.heart, 22.0, 22.0));
+            t.push(emote_tok("nordicLove", "FrankerFaceZ", "preview://heart", &emotes.heart, 28.0, 28.0));
             t
         }
         3 => {
             let mut t = words_to_tokens("Kolla klippet här:");
-            t.push(text_tok(
+            t.push(link_tok(
                 "https://www.example.invalid/klipp/superlangt_segment_utan_mellanslag_1234567890",
             ));
             t.push(text_tok("sjukt!"));
@@ -1090,14 +1131,14 @@ fn build_chat_line(seq: usize, emotes: &EmoteSet, seq_prefix: bool) -> ChatLine 
             is_system = true;
             system_text = format!("{name} prenumererade i 14 månader i rad!").into();
             let mut t = words_to_tokens("Tack för världens bästa sändningar varje fredag!");
-            t.push(emote_tok("HEART", &emotes.heart, 24.0, 24.0));
+            t.push(emote_tok("nordicLove", "FrankerFaceZ", "preview://heart", &emotes.heart, 28.0, 28.0));
             t
         }
         5 => {
             is_action = true;
             let mut t =
                 words_to_tokens("hämtar nybryggt kaffe och hejar på laget i förlängningen");
-            t.push(emote_tok("POG", &emotes.pog, 22.0, 22.0));
+            t.push(emote_tok("PogChamp", "Twitch", "preview://pog", &emotes.pog, 28.0, 28.0));
             t
         }
         6 => {
@@ -1107,10 +1148,29 @@ fn build_chat_line(seq: usize, emotes: &EmoteSet, seq_prefix: bool) -> ChatLine 
         7 => {
             is_highlight = true;
             let mut t = words_to_tokens("Snyggt jobbat 🔥🎉❤️ åäö ÅÄÖ det går som tåget 🚀");
-            t.push(emote_tok("KEKW", &emotes.kekw, 24.0, 24.0));
+            t.push(emote_tok("KEKW", "7TV", "preview://kekw", &emotes.kekw, 28.0, 28.0));
             t
         }
-        8 => words_to_tokens("Vilken clutch på B-site! Helt magiskt spelat av hela laget!"),
+        8 => {
+            is_notice = true;
+            system_text = "Långsam chatt är nu aktiverad (30 s).".into();
+            return ChatLine {
+                id,
+                name: SharedString::default(),
+                name_color,
+                badges: ModelRc::default(),
+                tokens: ModelRc::default(),
+                is_action: false,
+                is_system: false,
+                is_notice,
+                system_text,
+                reply_to: SharedString::default(),
+                deleted: false,
+                login: SharedString::default(),
+                is_highlight: false,
+                can_reply: false,
+            };
+        }
         9 => {
             system_text = "SvenskSpeedrun raidar med 420 tittare!".into();
             return ChatLine {
@@ -1121,6 +1181,7 @@ fn build_chat_line(seq: usize, emotes: &EmoteSet, seq_prefix: bool) -> ChatLine 
                 tokens: ModelRc::default(),
                 is_action: false,
                 is_system: true,
+                is_notice: false,
                 system_text,
                 reply_to: SharedString::default(),
                 deleted: false,
@@ -1130,10 +1191,10 @@ fn build_chat_line(seq: usize, emotes: &EmoteSet, seq_prefix: bool) -> ChatLine 
             };
         }
         10 => vec![
-            emote_tok("POG", &emotes.pog, 26.0, 26.0),
-            emote_tok("WIDE", &emotes.wide, 52.0, 26.0),
-            emote_tok("KEKW", &emotes.kekw, 26.0, 26.0),
-            emote_tok("HEART", &emotes.heart, 26.0, 26.0),
+            emote_tok("PogChamp", "Twitch", "preview://pog", &emotes.pog, 28.0, 28.0),
+            emote_tok("widepeepoHappy", "BetterTTV", "preview://wide", &emotes.wide, 56.0, 28.0),
+            emote_tok("KEKW", "7TV", "preview://kekw", &emotes.kekw, 28.0, 28.0),
+            emote_tok("nordicLove", "FrankerFaceZ", "preview://heart", &emotes.heart, 28.0, 28.0),
         ],
         _ => {
             let mut t = words_to_tokens("Hej");
@@ -1147,7 +1208,7 @@ fn build_chat_line(seq: usize, emotes: &EmoteSet, seq_prefix: bool) -> ChatLine 
         tokens.insert(0, text_tok(&format!("#{seq}")));
     }
 
-    let can_reply = !is_system && !deleted;
+    let can_reply = !is_system && !is_notice && !deleted;
     ChatLine {
         id,
         name: name.into(),
@@ -1156,6 +1217,7 @@ fn build_chat_line(seq: usize, emotes: &EmoteSet, seq_prefix: bool) -> ChatLine 
         tokens: ModelRc::new(VecModel::from(tokens)),
         is_action,
         is_system,
+        is_notice,
         system_text,
         reply_to,
         deleted,
@@ -1566,6 +1628,7 @@ fn populate_channel(
     ch.set_theater(cfg.theater);
     ch.set_quality_menu_open(cfg.quality_open);
     ch.set_chat(chat_model.clone().into());
+    ch.set_chat_modes(cfg.chat_modes.as_str().into());
     ch.set_chat_can_send(cfg.logged_in);
     ch.set_chat_sending(false);
     ch.set_chat_error("".into());
@@ -2085,6 +2148,7 @@ fn main() {
                     tokens: ModelRc::new(VecModel::from(words_to_tokens(txt.as_str()))),
                     is_action: false,
                     is_system: false,
+                    is_notice: false,
                     system_text: "".into(),
                     reply_to,
                     deleted: false,
@@ -2156,6 +2220,26 @@ fn main() {
     ui.global::<TwitchChannel>().on_open_game(|| {
         println!("[cb] open_game");
     });
+    {
+        let ui_weak = ui.as_weak();
+        let assets = Rc::clone(&assets);
+        ui.global::<TwitchChannel>().on_request_emote_preview(move |url| {
+            if let Some(ui) = ui_weak.upgrade() {
+                let ch = ui.global::<TwitchChannel>();
+                let (img, w, h) = match url.as_str() {
+                    "preview://kekw" => (assets.emotes.kekw_hi.clone(), 84.0, 84.0),
+                    "preview://pog" => (assets.emotes.pog_hi.clone(), 84.0, 84.0),
+                    "preview://wide" => (assets.emotes.wide_hi.clone(), 168.0, 84.0),
+                    "preview://heart" => (assets.emotes.heart_hi.clone(), 84.0, 84.0),
+                    _ => return,
+                };
+                ch.set_emote_preview_image(img);
+                ch.set_emote_preview_width(w);
+                ch.set_emote_preview_height(h);
+                ch.set_emote_preview_url(url);
+            }
+        });
+    }
     {
         let ui_weak = ui.as_weak();
         ui.global::<TwitchChannel>().on_layout_changed(move || {
