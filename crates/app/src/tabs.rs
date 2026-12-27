@@ -585,6 +585,36 @@ impl TabStore {
         })
     }
 
+    /// Removes a tab so that it can live on in another window: nothing is added to the closed
+    /// history, and the store is left empty if this was its only tab (the caller then closes
+    /// the window). Picks the next active tab the same way [`Self::close_tab`] does.
+    pub fn take_tab(&mut self, id: i32) -> Option<TabEntry> {
+        let idx = self.index_of(id)?;
+        let mut entry = self.tabs.remove(idx);
+        // Opener relations never reach across windows.
+        entry.opener_id = None;
+        for tab in &mut self.tabs {
+            if tab.opener_id == Some(id) {
+                tab.opener_id = None;
+            }
+        }
+        if self.active_id == id {
+            self.active_id = self
+                .tabs
+                .get(idx)
+                .or_else(|| self.tabs.last())
+                .map_or(0, |t| t.id);
+        }
+        Some(entry)
+    }
+
+    /// Adds a tab taken from another store (the id is unique in the whole process) and
+    /// activates it.
+    pub fn insert_tab_at(&mut self, index: usize, entry: TabEntry) {
+        self.active_id = entry.id;
+        self.tabs.insert(index.min(self.tabs.len()), entry);
+    }
+
     pub fn activate_tab(&mut self, id: i32) -> bool {
         if self.index_of(id).is_some() {
             self.active_id = id;
@@ -788,6 +818,61 @@ mod tests {
         let out = store.close_tab(t3).unwrap();
         assert_eq!(out.new_active_id, t2);
         assert_eq!(store.active_id(), t2);
+    }
+
+    #[test]
+    fn take_tab_picks_the_neighbour_and_keeps_no_closed_history() {
+        let mut store = TabStore::new();
+        let a = store.active_id();
+        let b = store.open_tab_for_page(OpenPosition::End, true);
+        let c = store.open_tab_for_page(OpenPosition::End, false);
+        store.get_mut(b).unwrap().url = "https://b.example/".into();
+
+        let taken = store.take_tab(b).unwrap();
+        assert_eq!(taken.id, b);
+        assert_eq!(store.active_id(), c);
+        assert!(store.closed_history().is_empty());
+
+        store.take_tab(c).unwrap();
+        assert_eq!(store.active_id(), a);
+        assert!(store.take_tab(c).is_none());
+
+        store.take_tab(a).unwrap();
+        assert_eq!(store.len(), 0);
+        assert!(store.active_tab().is_none());
+    }
+
+    #[test]
+    fn take_inactive_tab_keeps_the_active_one() {
+        let mut store = TabStore::new();
+        let a = store.active_id();
+        let b = store.open_tab_for_page(OpenPosition::End, false);
+        store.take_tab(b).unwrap();
+        assert_eq!(store.active_id(), a);
+    }
+
+    #[test]
+    fn moved_tab_is_inserted_active_and_without_opener_relations() {
+        let counter = Rc::new(Cell::new(1));
+        let mut source = TabStore::with_id_counter(counter.clone());
+        let mut target = TabStore::with_id_counter(counter);
+        let first = source.active_id();
+        let child = source.open_tab_for_page(OpenPosition::NextTo(first), true);
+        let grandchild = source.open_tab_for_page(OpenPosition::NextTo(child), false);
+
+        let taken = source.take_tab(child).unwrap();
+        assert_eq!(taken.opener_id, None);
+        assert_eq!(source.get(grandchild).unwrap().opener_id, None);
+
+        let other = target.active_id();
+        target.insert_tab_at(99, taken);
+        assert_eq!(target.active_id(), child);
+        assert_eq!(target.tabs().iter().map(|t| t.id).collect::<Vec<_>>(), [other, child]);
+
+        let taken = target.take_tab(child).unwrap();
+        source.insert_tab_at(0, taken);
+        assert_eq!(source.id_at(0), Some(child));
+        assert_eq!(source.len(), 3);
     }
 
     #[test]
