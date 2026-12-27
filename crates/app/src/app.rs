@@ -137,7 +137,6 @@ impl<T> WindowRegistry<T> {
         self.activation_order.push(id);
     }
 
-    #[allow(dead_code)]
     pub(crate) fn remove(&mut self, id: WindowId) -> Option<T> {
         self.activation_order.retain(|&wid| wid != id);
         let pos = self.windows.iter().position(|(wid, _)| *wid == id)?;
@@ -174,7 +173,6 @@ impl<T> WindowRegistry<T> {
         self.windows.iter().map(|(id, item)| (*id, item))
     }
 
-    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.windows.len()
     }
@@ -762,6 +760,7 @@ pub struct AppController {
     window: RefCell<Option<MainWindow>>,
     ui: Weak<MainWindow>,
     parent_hwnd: Cell<Option<isize>>,
+    closing: Cell<bool>,
 
     // Pure state (never borrowed across WebView2 / mpv / Win32 calls!)
     tabs: RefCell<TabStore>,
@@ -1008,6 +1007,7 @@ impl SharedApp {
             window: RefCell::new(Some(window)),
             ui: ui.clone(),
             parent_hwnd: Cell::new(None),
+            closing: Cell::new(false),
             tabs: RefCell::new(TabStore::with_id_counter(Rc::clone(&self.next_tab_id))),
             favicons: RefCell::new(HashMap::new()),
             hidden_since: RefCell::new(HashMap::new()),
@@ -1102,6 +1102,10 @@ impl SharedApp {
         controller.wire_popup_callbacks();
 
         controller
+    }
+
+    pub fn window_count(&self) -> usize {
+        self.windows.borrow().len()
     }
 
     pub fn windows_snapshot(&self) -> Vec<Rc<AppController>> {
@@ -1656,6 +1660,41 @@ impl SharedApp {
             });
     }
 
+    pub fn begin_exit(&self) {
+        self.exiting.set(true);
+        *self.script_timer.borrow_mut() = Timer::default();
+        *self.restore_guard_timer.borrow_mut() = Timer::default();
+        for win in self.windows_snapshot() {
+            win.begin_window_close();
+        }
+    }
+
+    pub fn save_session_from_last_active(&self) {
+        if self.cfg.read_only {
+            return;
+        }
+        if let Some(win) = self.last_active_window() {
+            win.save_session_now();
+        }
+    }
+
+    /// Quits the entire browser process cleanly (Menu -> Avsluta / Restart / scripted `quit`).
+    pub fn quit_all_windows(&self) {
+        if !self.cfg.read_only {
+            self.save_session_from_last_active();
+        }
+        self.begin_exit();
+        for win in self.windows_snapshot() {
+            if let Some(hwnd) = win.parent_hwnd.get() {
+                window_ops::hide(hwnd);
+            }
+            if let Some(ui) = win.ui.upgrade() {
+                let _ = ui.hide();
+            }
+        }
+        let _ = slint::quit_event_loop();
+    }
+
     pub fn shutdown(&self) -> bool {
         let deadline = self
             .shutdown_deadline
@@ -1669,7 +1708,7 @@ impl SharedApp {
         let last_active = self.last_active_window();
         let windows = self.windows_snapshot();
         for win in &windows {
-            win.begin_exit();
+            win.begin_window_close();
         }
         if let Some(win) = last_active.as_ref().or_else(|| windows.first()) {
             win.cancel_all_active_downloads_for_shutdown();
@@ -1742,7 +1781,9 @@ impl SharedApp {
         drop(windows);
 
         let _ = UI_APP.try_with(|slot| {
-            *slot.borrow_mut() = None;
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                *guard = None;
+            }
         });
 
         wait_for_teardowns(deadline)
@@ -1753,6 +1794,16 @@ impl SharedApp {
         if let Err(e) = self.updater.install(self.restart_for_update.get(), auto) {
             memory::log_ram_line(&format!("[update] {e}"));
         }
+    }
+}
+
+impl Drop for SharedApp {
+    fn drop(&mut self) {
+        let _ = UI_APP.try_with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                *guard = None;
+            }
+        });
     }
 }
 
@@ -1985,15 +2036,11 @@ impl AppController {
         self.sync_popup_ui_flags();
     }
 
-    /// Called on every path that closes the main window (`CloseRequested`, Menu -> Avsluta,
-    /// scripted quit, and `shutdown`). Hides and destroys the popup synchronously so Slint
-    /// exits `ui.run()` immediately, and prevents any timer or callback from recreating it.
-    pub fn begin_exit(&self) {
-        self.shared.exiting.set(true);
+    /// Stops timers, popup, and hover card owned by this window without ending the process.
+    fn begin_window_close(&self) {
         *self.pending_suggest_query.borrow_mut() = None;
-        *self.shared.script_timer.borrow_mut() = Timer::default();
         *self.blocked_ui_timer.borrow_mut() = Timer::default();
-        *self.shared.restore_guard_timer.borrow_mut() = Timer::default();
+        self.blocked_ui_timer_armed.set(false);
         *self.title_flush_timer.borrow_mut() = Timer::default();
         *self.spa_visit_timer.borrow_mut() = Timer::default();
         *self.downloads_ui_timer.borrow_mut() = Timer::default();
@@ -2001,6 +2048,148 @@ impl AppController {
         self.popup.close_for_exit();
         self.twitch.close_hover_for_exit();
         self.sync_popup_ui_flags();
+    }
+
+    /// Closes this single window and frees all of its tabs, web views, mpv players, Twitch
+    /// controllers, popup, and hover card. Ends the process cleanly when the last window closes.
+    pub fn close_window(self: &Rc<Self>) {
+        if self.closing.replace(true) {
+            return;
+        }
+        let is_last = self.shared.window_count() <= 1;
+
+        if !self.shared.cfg.read_only {
+            self.flush_pending_history_writes();
+            if is_last {
+                self.save_session_now();
+            }
+        }
+        if is_last {
+            self.shared.exiting.set(true);
+        }
+
+        self.begin_window_close();
+
+        // Hide immediately so sound and video disappear before teardown.
+        if let Some(hwnd) = self.parent_hwnd.get() {
+            window_ops::hide(hwnd);
+        }
+
+        // Tear down ONLY this window's video players and Twitch controller (zero borrows held).
+        let players: Vec<Rc<MpvPlayer>> = self
+            .video_tabs
+            .borrow_mut()
+            .drain()
+            .map(|(_, v)| v)
+            .collect();
+        drop(players);
+        self.twitch.shutdown();
+
+        // Find a surviving window HWND so parked downloads / hidden profile views outlive this window.
+        let surviving_hwnd = if !is_last {
+            self.shared
+                .windows_snapshot()
+                .into_iter()
+                .filter(|w| w.window_id != self.window_id)
+                .find_map(|w| w.parent_hwnd.get())
+        } else {
+            None
+        };
+
+        // Tear down ONLY this window's WebView2 tabs (parking any tab with an active download).
+        let web_views: Vec<(i32, Rc<WebTab>)> = self.web_tabs.borrow_mut().drain().collect();
+        let mut to_drop = Vec::new();
+        for (tab_id, wv) in web_views {
+            if twitch_login::with_guard(|g| g.forget(tab_id)) {
+                post_account_event_from_bg(AccountEvent::LoginTabGone(tab_id));
+            }
+            if !is_last && self.has_active_download_for_tab(tab_id) {
+                wv.park(!self.has_blob_download_for_tab(tab_id));
+                if let Some(target_hwnd) = surviving_hwnd {
+                    let _ = wv.reparent(target_hwnd);
+                }
+                self.shared
+                    .parked_download_webviews
+                    .borrow_mut()
+                    .push((tab_id, wv));
+            } else {
+                to_drop.push(wv);
+            }
+        }
+        drop(to_drop);
+
+        if let Some(target_hwnd) = surviving_hwnd {
+            let mut to_reparent: Vec<Rc<WebTab>> = self
+                .shared
+                .parked_download_webviews
+                .borrow()
+                .iter()
+                .map(|(_, wv)| Rc::clone(wv))
+                .collect();
+            if let Some(wv) = self.shared.temp_clear_webview.borrow().as_ref() {
+                to_reparent.push(Rc::clone(wv));
+            }
+            for (_, wv) in self.shared.temp_cookie_webviews.borrow().iter() {
+                to_reparent.push(Rc::clone(wv));
+            }
+            if let Some(job) = self.shared.integrity_job.borrow().as_ref()
+                && let Some(wv) = job.view.as_ref()
+            {
+                to_reparent.push(Rc::clone(wv));
+            }
+            for wv in to_reparent {
+                let _ = wv.reparent(target_hwnd);
+            }
+        }
+
+        // Clear per-window caches and Slint models to free memory promptly.
+        self.favicons.borrow_mut().clear();
+        self.hidden_since.borrow_mut().clear();
+        self.suspend_pending.borrow_mut().clear();
+        self.suspend_retry_after.borrow_mut().clear();
+        self.video_urls.borrow_mut().clear();
+        self.tab_model.set_vec(Vec::new());
+        self.bookmark_bar_model.set_vec(Vec::new());
+        self.history_model.set_vec(Vec::new());
+        self.bookmarks_page_model.set_vec(Vec::new());
+        self.downloads_model.set_vec(Vec::new());
+        self.adblock_paused_model.set_vec(Vec::new());
+
+        if is_last {
+            // Keep the last `MainWindow` registered until `SharedApp::shutdown()` runs after
+            // `slint::run_event_loop()` exits, so winit never drops a window inside its own
+            // `on_close_requested` callback and shutdown still cancels any active downloads.
+            if let Some(ui) = self.ui.upgrade() {
+                let _ = ui.hide();
+            }
+            self.shared.begin_exit();
+            let _ = slint::quit_event_loop();
+        } else {
+            // Unregister from TwitchAccount and the SharedApp window registry.
+            self.shared.account.unregister_window(self.window_id);
+            let removed = self.shared.windows.borrow_mut().remove(self.window_id);
+            let ui_handle = self.window.borrow_mut().take();
+
+            // Keep session.json synced to the surviving last active window.
+            self.shared.save_session_from_last_active();
+            self.release_env_if_no_web_tabs();
+            if !self.shared.any_window_needs_history() {
+                self.shared.store.unload_history();
+            }
+            crate::player::trim_after_teardowns();
+            trim_process_memory();
+
+            // Defer dropping `MainWindow` and the last `Rc<AppController>` until after winit
+            // returns from `on_close_requested`.
+            Timer::single_shot(Duration::ZERO, move || {
+                if let Some(ui) = ui_handle {
+                    let _ = ui.hide();
+                    drop(ui);
+                }
+                drop(removed);
+                trim_process_memory();
+            });
+        }
     }
 
     /// The browser menu of the toolbar button (context menus share its popup mode).
@@ -2664,16 +2853,11 @@ impl AppController {
                     return;
                 }
                 self.shared.restart_for_update.set(action == MenuAction::Restart);
-                if !self.handle_window_close_request() {
+                if self.should_block_quit_for_downloads() {
+                    self.show_close_confirm_bar(true);
                     return;
                 }
-                self.begin_exit();
-                if let Some(hwnd) = self.parent_hwnd.get() {
-                    window_ops::close(hwnd);
-                } else {
-                    self.shared.shutdown();
-                    let _ = slint::quit_event_loop();
-                }
+                self.shared.quit_all_windows();
             }
         }
     }
@@ -6199,9 +6383,11 @@ impl AppController {
             }
             ScriptCommand::RequestClose => {
                 if self.handle_window_close_request() {
-                    self.begin_exit();
-                    self.shared.shutdown();
-                    let _ = slint::quit_event_loop();
+                    let is_last = self.shared.window_count() <= 1;
+                    self.close_window();
+                    if !is_last {
+                        self.shared.schedule_script_step(Duration::ZERO);
+                    }
                 } else {
                     self.schedule_script_step(Duration::ZERO);
                 }
@@ -6296,9 +6482,7 @@ impl AppController {
                 self.schedule_script_step(Duration::ZERO);
             }
             ScriptCommand::Quit => {
-                self.begin_exit();
-                self.shared.shutdown();
-                let _ = slint::quit_event_loop();
+                self.shared.quit_all_windows();
             }
         }
     }
@@ -7324,11 +7508,7 @@ impl AppController {
     // --- Session save & restore ---
 
     fn schedule_session_save(&self) {
-        if self.shared.cfg.read_only {
-            return;
-        }
-        let snapshot = build_session_snapshot(&self.tabs.borrow());
-        self.shared.store.save_session(snapshot);
+        self.shared.save_session_from_last_active();
     }
 
     fn save_session_now(&self) {
@@ -8057,11 +8237,19 @@ impl AppController {
     }
 
     pub fn should_block_close_for_downloads(&self) -> bool {
-        !self.force_close_confirmed.get() && self.has_active_downloads()
+        should_block_window_close(
+            self.shared.window_count(),
+            self.has_active_downloads(),
+            self.force_close_confirmed.get(),
+        )
+    }
+
+    fn should_block_quit_for_downloads(&self) -> bool {
+        should_block_window_close(1, self.has_active_downloads(), self.force_close_confirmed.get())
     }
 
     /// Returns `true` if the window may close now, or `false` if active downloads triggered the
-    /// in-page confirmation bar instead.
+    /// in-page confirmation bar instead (only when closing the last window).
     pub fn handle_window_close_request(self: &Rc<Self>) -> bool {
         if !self.should_block_close_for_downloads() {
             return true;
@@ -8097,13 +8285,7 @@ impl AppController {
     fn cmd_confirm_close_with_downloads(self: &Rc<Self>) {
         self.force_close_confirmed.set(true);
         self.show_close_confirm_bar(false);
-        self.begin_exit();
-        if let Some(hwnd) = self.parent_hwnd.get() {
-            window_ops::close(hwnd);
-        } else {
-            self.shared.shutdown();
-            let _ = slint::quit_event_loop();
-        }
+        self.shared.quit_all_windows();
     }
 
     fn cmd_cancel_close_with_downloads(self: &Rc<Self>) {
@@ -9706,6 +9888,16 @@ impl AppController {
     }
 }
 
+/// Returns whether closing a browser window should prompt about active downloads.
+/// Only the last remaining window asks; earlier windows close freely while downloads continue.
+fn should_block_window_close(
+    window_count: usize,
+    has_active_downloads: bool,
+    force_confirmed: bool,
+) -> bool {
+    window_count <= 1 && has_active_downloads && !force_confirmed
+}
+
 /// Returns whether a web tab is actively producing audible sound for tab-suspend eligibility.
 fn is_web_tab_audible_for_suspend(tab: &TabEntry) -> bool {
     !tab.muted && tab.audible
@@ -10259,5 +10451,14 @@ mod tests {
         let t_pause = TwitchEvent::TogglePause;
         assert_eq!(t_overlay.tab_id(), Some(7));
         assert_eq!(t_pause.tab_id(), None);
+    }
+
+    #[test]
+    fn download_close_prompt_only_triggers_for_last_window() {
+        assert!(!should_block_window_close(2, true, false));
+        assert!(!should_block_window_close(3, true, false));
+        assert!(should_block_window_close(1, true, false));
+        assert!(!should_block_window_close(1, false, false));
+        assert!(!should_block_window_close(1, true, true));
     }
 }

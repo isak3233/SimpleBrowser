@@ -230,7 +230,7 @@ impl PendingCreateGuard {
 
 impl Drop for PendingCreateGuard {
     fn drop(&mut self) {
-        PENDING_CREATE.with(|cell| cell.set(None));
+        let _ = PENDING_CREATE.try_with(|cell| cell.set(None));
     }
 }
 
@@ -1828,8 +1828,10 @@ unsafe extern "system" fn popup_subclass_proc(
         }
         WM_NCDESTROY => {
             let hwnd_raw = hwnd.0 as isize;
-            POPUP_CONTROLLERS.with(|map| {
-                map.borrow_mut().remove(&hwnd_raw);
+            let _ = POPUP_CONTROLLERS.try_with(|map| {
+                if let Ok(mut map) = map.try_borrow_mut() {
+                    map.remove(&hwnd_raw);
+                }
             });
             let _ = unsafe { RemoveWindowSubclass(hwnd, Some(popup_subclass_proc), POPUP_SUBCLASS_ID) };
         }
@@ -1939,8 +1941,10 @@ unsafe extern "system" fn owner_subclass_proc(
             if let Some(ctrl) = lookup_owner_controller(hwnd_raw) {
                 ctrl.close_for_exit();
             }
-            OWNER_CONTROLLERS.with(|map| {
-                map.borrow_mut().remove(&hwnd_raw);
+            let _ = OWNER_CONTROLLERS.try_with(|map| {
+                if let Ok(mut map) = map.try_borrow_mut() {
+                    map.remove(&hwnd_raw);
+                }
             });
             let _ = unsafe { RemoveWindowSubclass(hwnd, Some(owner_subclass_proc), OWNER_SUBCLASS_ID) };
         }
@@ -2045,21 +2049,29 @@ unsafe extern "system" fn thread_mouse_hook_proc(
 }
 
 fn lookup_owner_controller(owner_hwnd: isize) -> Option<PopupController> {
-    OWNER_CONTROLLERS.with(|map| {
-        map.borrow()
-            .get(&owner_hwnd)
-            .and_then(Weak::upgrade)
-            .map(|inner| PopupController { inner })
-    })
+    OWNER_CONTROLLERS
+        .try_with(|map| {
+            map.try_borrow()
+                .ok()?
+                .get(&owner_hwnd)
+                .and_then(Weak::upgrade)
+                .map(|inner| PopupController { inner })
+        })
+        .ok()
+        .flatten()
 }
 
 fn lookup_popup_controller(popup_hwnd: isize) -> Option<PopupController> {
-    POPUP_CONTROLLERS.with(|map| {
-        map.borrow()
-            .get(&popup_hwnd)
-            .and_then(Weak::upgrade)
-            .map(|inner| PopupController { inner })
-    })
+    POPUP_CONTROLLERS
+        .try_with(|map| {
+            map.try_borrow()
+                .ok()?
+                .get(&popup_hwnd)
+                .and_then(Weak::upgrade)
+                .map(|inner| PopupController { inner })
+        })
+        .ok()
+        .flatten()
 }
 
 /// Ensures the popup stays cleanly positioned after a non-activating frame refresh.

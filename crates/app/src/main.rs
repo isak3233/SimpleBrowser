@@ -899,7 +899,8 @@ pub fn open_browser_window(
         memory::log_ram_line(&initial_snapshot.format_log_line(0));
     }
 
-    // Gate window closing with an in-page confirmation bar if downloads are actively running.
+    // Gate window closing with an in-page confirmation bar only when closing the last window
+    // while downloads are actively running.
     {
         let ctrl_weak = ctrl_weak.clone();
         ui.window().on_close_requested(move || {
@@ -907,7 +908,7 @@ pub fn open_browser_window(
                 return slint::CloseRequestResponse::HideWindow;
             };
             if controller.handle_window_close_request() {
-                controller.begin_exit();
+                controller.close_window();
                 slint::CloseRequestResponse::HideWindow
             } else {
                 slint::CloseRequestResponse::KeepWindowShown
@@ -926,11 +927,6 @@ pub fn open_browser_window(
                 return EventResult::Propagate;
             };
             match event {
-                WindowEvent::CloseRequested => {
-                    if !controller.should_block_close_for_downloads() {
-                        controller.begin_exit();
-                    }
-                }
                 WindowEvent::Focused(true) => {
                     controller.mark_active();
                 }

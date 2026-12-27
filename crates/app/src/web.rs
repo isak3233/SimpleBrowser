@@ -957,6 +957,14 @@ impl WebTab {
         }
     }
 
+    /// Moves this WebView2 child container under another top-level window HWND (used when a
+    /// closing window hands off a parked download or hidden profile view to a surviving window).
+    pub fn reparent(&self, parent_hwnd: isize) -> Result<(), String> {
+        self.webview
+            .reparent(parent_hwnd)
+            .map_err(|e| format!("Failed to reparent WebView2: {e}"))
+    }
+
     /// Clears WebView2 profile browsing data (cookies/site data and/or cache).
     /// `start_unix_secs == None` clears all time; `Some(start)` clears `[start, now]`.
     pub fn clear_browsing_data(

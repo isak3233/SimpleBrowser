@@ -122,7 +122,7 @@ impl PendingGuard {
 
 impl Drop for PendingGuard {
     fn drop(&mut self) {
-        PENDING_CREATE.with(|c| c.set(None));
+        let _ = PENDING_CREATE.try_with(|c| c.set(None));
     }
 }
 
@@ -789,15 +789,16 @@ fn apply_hover_win32_style(hover_hwnd: isize, owner_hwnd: isize, rect: HoverRect
 fn uninstall_owner_subclass(owner_hwnd: isize) {
     // Can run while the thread's data is torn down at exit, when the map may already be gone.
     let _ = OWNER_HOVERS.try_with(|map| {
-        map.borrow_mut().remove(&owner_hwnd);
+        if let Ok(mut map) = map.try_borrow_mut() {
+            map.remove(&owner_hwnd);
+        }
     });
     if owner_hwnd != 0 {
-        unsafe {
-            let _ = RemoveWindowSubclass(
-                HWND(owner_hwnd as *mut c_void),
-                Some(owner_subclass_proc),
-                OWNER_SUBCLASS_ID,
-            );
+        let win = HWND(owner_hwnd as *mut c_void);
+        if unsafe { IsWindow(Some(win)).as_bool() } {
+            unsafe {
+                let _ = RemoveWindowSubclass(win, Some(owner_subclass_proc), OWNER_SUBCLASS_ID);
+            }
         }
     }
 }
@@ -844,11 +845,15 @@ unsafe extern "system" fn owner_subclass_proc(
     _subclass_id: usize,
     _ref_data: usize,
 ) -> LRESULT {
-    let ctrl = OWNER_HOVERS.with(|map| {
-        map.borrow()
-            .get(&(hwnd.0 as isize))
-            .and_then(Weak::upgrade)
-    });
+    let ctrl = OWNER_HOVERS
+        .try_with(|map| {
+            map.try_borrow()
+                .ok()?
+                .get(&(hwnd.0 as isize))
+                .and_then(Weak::upgrade)
+        })
+        .ok()
+        .flatten();
 
     match msg {
         WM_MOVE | WM_WINDOWPOSCHANGED | WM_DPICHANGED => {
@@ -863,14 +868,18 @@ unsafe extern "system" fn owner_subclass_proc(
         }
         WM_ACTIVATE => {
             let state = (wparam.0 & 0xFFFF) as u32;
-            let creating = PENDING_CREATE.with(|c| c.get().is_some());
+            let creating = PENDING_CREATE
+                .try_with(|c| c.get().is_some())
+                .unwrap_or(false);
             if state == WA_INACTIVE && !creating && let Some(inner) = ctrl {
                 HoverCardController { inner }.hide();
             }
         }
         WM_NCDESTROY => {
-            OWNER_HOVERS.with(|map| {
-                map.borrow_mut().remove(&(hwnd.0 as isize));
+            let _ = OWNER_HOVERS.try_with(|map| {
+                if let Ok(mut map) = map.try_borrow_mut() {
+                    map.remove(&(hwnd.0 as isize));
+                }
             });
             unsafe {
                 let _ = RemoveWindowSubclass(hwnd, Some(owner_subclass_proc), OWNER_SUBCLASS_ID);
