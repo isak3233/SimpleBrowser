@@ -5,6 +5,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod ad_watcher;
+pub mod ads;
 mod auth;
 mod chat;
 mod client;
@@ -14,6 +16,7 @@ mod helix;
 mod hls;
 mod http;
 mod images;
+pub mod media_playlist;
 #[cfg(test)]
 mod mock_tests;
 mod route;

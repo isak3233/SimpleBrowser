@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 /// A playable HLS stream quality variant.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Quality {
     pub id: String,
     pub name: String,
@@ -14,6 +14,19 @@ pub struct Quality {
     pub url: String,
     pub is_source: bool,
     pub audio_only: bool,
+}
+
+impl std::fmt::Debug for Quality {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Even the display name and group ID come from the remote playlist.
+        f.debug_struct("Quality")
+            .field("height", &self.height)
+            .field("fps", &self.fps)
+            .field("bandwidth", &self.bandwidth)
+            .field("is_source", &self.is_source)
+            .field("audio_only", &self.audio_only)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A real master playlist has under a dozen variants.
@@ -209,7 +222,7 @@ fn parse_resolution(value: &str) -> Option<(u32, u32)> {
 }
 
 /// Parses an RFC 8216 HLS attribute-list (`KEY=VALUE,KEY2="QUOTED,VALUE"`).
-fn parse_attr_list(input: &str) -> HashMap<String, String> {
+pub(crate) fn parse_attr_list(input: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     let bytes = input.as_bytes();
     let mut i = 0;
