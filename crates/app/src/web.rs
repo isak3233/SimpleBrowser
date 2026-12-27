@@ -746,6 +746,8 @@ pub struct WebTab {
     parked: Rc<Cell<bool>>,
     nav: Rc<RefCell<NavState>>,
     twitch_force_web: Rc<Cell<bool>>,
+    /// The fullscreen flag of the window that holds the tab; swapped when the tab moves.
+    fullscreen_flag: Rc<RefCell<Rc<Cell<bool>>>>,
 }
 
 impl WebTab {
@@ -802,6 +804,7 @@ impl WebTab {
                 ..NavState::default()
             })),
             twitch_force_web: Rc::new(Cell::new(params.twitch_force_web)),
+            fullscreen_flag: Rc::new(RefCell::new(params.is_fullscreen)),
         };
 
         if params.muted {
@@ -810,7 +813,7 @@ impl WebTab {
 
         tab.attach_com_handlers(
             params.tab_id,
-            params.is_fullscreen,
+            Rc::clone(&tab.fullscreen_flag),
             Rc::clone(&tab.twitch_force_web),
             params.adblock,
             params.adblock_env_disabled,
@@ -823,6 +826,11 @@ impl WebTab {
 
     pub fn set_twitch_force_web(&self, force: bool) {
         self.twitch_force_web.set(force);
+    }
+
+    /// Points Esc at the window the tab is in now.
+    pub fn set_fullscreen_flag(&self, flag: Rc<Cell<bool>>) {
+        *self.fullscreen_flag.borrow_mut() = flag;
     }
 
     pub fn blocked_count(&self) -> u32 {
@@ -1100,7 +1108,7 @@ impl WebTab {
     fn attach_com_handlers(
         &self,
         tab_id: i32,
-        is_fullscreen: Rc<Cell<bool>>,
+        is_fullscreen: Rc<RefCell<Rc<Cell<bool>>>>,
         twitch_force_web: Rc<Cell<bool>>,
         adblock: Rc<AdblockRuntime>,
         adblock_env_disabled: bool,
@@ -1686,7 +1694,7 @@ impl WebTab {
                         let alt =
                             GetKeyState(i32::from(VK_MENU.0)) < 0 || phys.IsMenuKeyDown.as_bool();
 
-                        if vk == VK_ESCAPE && !ctrl && !shift && !alt && is_fullscreen.get() {
+                        if vk == VK_ESCAPE && !ctrl && !shift && !alt && is_fullscreen.borrow().get() {
                             args.SetHandled(true)?;
                             on_event(WebEvent::Shortcut {
                                 tab_id,

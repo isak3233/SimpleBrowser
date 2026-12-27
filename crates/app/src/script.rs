@@ -12,6 +12,8 @@ pub enum ScriptCommand {
     NewTab,
     NewWindow,
     FocusWindow(u64),
+    /// `movetab <id> <window id|new>`; `None` is a new window.
+    MoveTabToWindow { tab: i32, window: Option<u64> },
     Navigate(String),
     Activate(usize),
     ActivateId(i32),
@@ -133,6 +135,16 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptCommand>, String> {
                     .parse::<u64>()
                     .map_err(|_| format!("script: invalid focuswindow id '{arg}'"))?;
                 ScriptCommand::FocusWindow(id)
+            }
+            "movetab" => {
+                let invalid = || format!("script: 'movetab' needs <id> <window|new>, got '{arg}'");
+                let mut parts = arg.split_whitespace();
+                let tab = parts.next().and_then(|t| t.parse().ok()).ok_or_else(invalid)?;
+                let window = match parts.next().ok_or_else(invalid)? {
+                    "new" => None,
+                    id => Some(id.parse().map_err(|_| invalid())?),
+                };
+                ScriptCommand::MoveTabToWindow { tab, window }
             }
             "navigate" => {
                 if arg.is_empty() {
@@ -839,5 +851,13 @@ mod tests {
             ]
         );
         assert!(parse_script("focuswindow abc").is_err());
+        assert_eq!(
+            parse_script("movetab 3 2;movetab 4 new").unwrap(),
+            vec![
+                ScriptCommand::MoveTabToWindow { tab: 3, window: Some(2) },
+                ScriptCommand::MoveTabToWindow { tab: 4, window: None },
+            ]
+        );
+        assert!(parse_script("movetab 3").is_err());
     }
 }

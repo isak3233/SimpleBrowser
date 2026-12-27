@@ -94,6 +94,8 @@ const MAX_TITLE_WRITES_PER_VISIT: u8 = 3;
 const SPA_VISIT_STABLE_DELAY: Duration = Duration::from_millis(1500);
 /// Minimum time a SPA URL must remain unchanged before a title change can commit it early.
 const SPA_TITLE_COMMIT_MIN_AGE: Duration = Duration::from_millis(500);
+mod move_tab;
+
 const ZOOM_LEVELS: &[f64] = &[
     0.25, 0.33, 0.50, 0.67, 0.75, 0.80, 0.90, 1.0, 1.10, 1.25, 1.50, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0,
 ];
@@ -761,6 +763,8 @@ pub struct AppController {
     ui: Weak<MainWindow>,
     parent_hwnd: Cell<Option<isize>>,
     closing: Cell<bool>,
+    /// A tab to move here as soon as this new window has its HWND.
+    adopt_tab: Cell<Option<i32>>,
 
     // Pure state (never borrowed across WebView2 / mpv / Win32 calls!)
     tabs: RefCell<TabStore>,
@@ -1008,6 +1012,7 @@ impl SharedApp {
             ui: ui.clone(),
             parent_hwnd: Cell::new(None),
             closing: Cell::new(false),
+            adopt_tab: Cell::new(None),
             tabs: RefCell::new(TabStore::with_id_counter(Rc::clone(&self.next_tab_id))),
             favicons: RefCell::new(HashMap::new()),
             hidden_since: RefCell::new(HashMap::new()),
@@ -2005,6 +2010,7 @@ impl AppController {
         self.update_maximized_property();
         self.refresh_chrome_rects(None);
         self.schedule_chrome_rects_refresh(None);
+        self.finish_adoption();
 
         // Focus address bar on initial new tab without eagerly loading history into startup RAM.
         let is_new_tab = self
@@ -3759,12 +3765,9 @@ impl AppController {
         self.enqueue_shortcut(action);
     }
 
-    pub fn cmd_new_window(self: &Rc<Self>) {
-        if self.shared.exiting.get() {
-            return;
-        }
-        self.hide_popup();
-        let (pos, size) = match self
+    /// Position and size of a window opened from this one.
+    fn new_window_placement(&self) -> (Option<(i32, i32)>, Option<(u32, u32)>) {
+        match self
             .parent_hwnd
             .get()
             .and_then(window_ops::cascaded_placement_from_hwnd)
@@ -3779,7 +3782,15 @@ impl AppController {
                 }),
                 self.shared.cfg.window_size,
             ),
-        };
+        }
+    }
+
+    pub fn cmd_new_window(self: &Rc<Self>) {
+        if self.shared.exiting.get() {
+            return;
+        }
+        self.hide_popup();
+        let (pos, size) = self.new_window_placement();
         crate::open_browser_window(
             &self.shared,
             crate::MainWindowPlacement {
@@ -6005,6 +6016,16 @@ impl AppController {
             }
             ScriptCommand::NewWindow => {
                 self.cmd_new_window();
+                self.schedule_script_step(Duration::ZERO);
+            }
+            ScriptCommand::MoveTabToWindow { tab, window } => {
+                let moved = match window {
+                    Some(window) => self.shared.move_tab(tab, window, usize::MAX),
+                    None => self.shared.move_tab_to_new_window(tab, None),
+                };
+                if !moved {
+                    memory::log_ram_line(&format!("[script] movetab {tab}: not moved"));
+                }
                 self.schedule_script_step(Duration::ZERO);
             }
             ScriptCommand::FocusWindow(id) => {
