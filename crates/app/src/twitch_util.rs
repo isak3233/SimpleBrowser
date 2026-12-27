@@ -474,31 +474,26 @@ pub fn format_viewers_sv(viewers: u64) -> String {
     out
 }
 
-/// Formats stream uptime in Swedish from an RFC3339 UTC timestamp (`2026-01-01T12:00:00Z`).
-pub fn format_uptime_sv(started_at: &str) -> String {
+/// Formats stream uptime like twitch.tv (`1:09:03`) from an RFC3339 UTC timestamp (`2026-01-01T12:00:00Z`).
+pub fn format_uptime(started_at: &str) -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    format_uptime_sv_at(started_at, now)
+    format_uptime_at(started_at, now)
 }
 
-pub fn format_uptime_sv_at(started_at: &str, now_unix_secs: i64) -> String {
+pub fn format_uptime_at(started_at: &str, now_unix_secs: i64) -> String {
     let Some(start) = parse_rfc3339_utc_secs(started_at) else {
         return String::new();
     };
     let elapsed = now_unix_secs.saturating_sub(start).max(0) as u64;
-    let total_mins = elapsed / 60;
-    if total_mins == 0 {
-        return "< 1 m".to_string();
-    }
-    let hours = total_mins / 60;
-    let mins = total_mins % 60;
-    if hours == 0 {
-        format!("{mins} m")
-    } else {
-        format!("{hours} t {mins:02} m")
-    }
+    format!(
+        "{}:{:02}:{:02}",
+        elapsed / 3600,
+        elapsed / 60 % 60,
+        elapsed % 60
+    )
 }
 
 /// Parses `"YYYY-MM-DDTHH:MM:SSZ"` (with optional `.fractional` seconds) into Unix seconds.
@@ -691,11 +686,11 @@ mod tests {
         assert_eq!(format_viewers_sv(1_234_567), "1 234 567");
 
         let start = parse_rfc3339_utc_secs("2026-01-01T10:00:00Z").unwrap();
-        assert_eq!(format_uptime_sv_at("2026-01-01T10:00:00Z", start + 30), "< 1 m");
-        assert_eq!(format_uptime_sv_at("2026-01-01T10:00:00Z", start + 15 * 60), "15 m");
+        assert_eq!(format_uptime_at("2026-01-01T10:00:00Z", start + 30), "0:00:30");
+        assert_eq!(format_uptime_at("2026-01-01T10:00:00Z", start + 15 * 60), "0:15:00");
         assert_eq!(
-            format_uptime_sv_at("2026-01-01T10:00:00Z", start + 2 * 3600 + 7 * 60),
-            "2 t 07 m"
+            format_uptime_at("2026-01-01T10:00:00Z", start + 26 * 3600 + 7 * 60 + 5),
+            "26:07:05"
         );
     }
 

@@ -37,7 +37,7 @@ use crate::player::{
 };
 use crate::player_overlay::{OverlayAction, OverlayState};
 use crate::twitch_util::{
-    RetryDecision, SettingsWriter, StreamRetryState, TwitchSettings, format_uptime_sv,
+    RetryDecision, SettingsWriter, StreamRetryState, TwitchSettings, format_uptime,
     format_viewers_sv, match_preferred_quality, name_color_rgb, pick_quality, quality_label,
 };
 use crate::web::PhysicalBounds;
@@ -1645,10 +1645,8 @@ impl TwitchController {
                     ch.last_meta_refresh = now;
                     due_meta_refreshes.push((aid, ch.generation, ch.login.clone()));
                 }
-                if tick.is_multiple_of(30) && ch.status == TwitchStatus::Live && !ch.started_at.is_empty()
-                {
-                    update_active_uptime = true;
-                }
+                update_active_uptime =
+                    ch.status == TwitchStatus::Live && !ch.started_at.is_empty();
             }
         }
 
@@ -1658,7 +1656,7 @@ impl TwitchController {
             && let Some(ch) = self.channels.borrow().get(&aid)
         {
             ui.global::<TwitchChannel>()
-                .set_uptime(SharedString::from(format_uptime_sv(&ch.started_at).as_str()));
+                .set_uptime(SharedString::from(format_uptime(&ch.started_at).as_str()));
         }
 
         let client = self.client.borrow().clone();
@@ -3407,7 +3405,7 @@ impl TwitchController {
                     String::new()
                 },
                 if ch.status == TwitchStatus::Live {
-                    format_uptime_sv(&ch.started_at)
+                    format_uptime(&ch.started_at)
                 } else {
                     String::new()
                 },
