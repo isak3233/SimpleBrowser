@@ -58,7 +58,7 @@ use crate::store::{
     Bookmark, HistoryEntry as StoreHistoryEntry, Session, SessionTab, Store,
     SuggestionKind as StoreSuggestionKind, sanitize_http_url,
 };
-use crate::tabs::{
+use crate::tabs::{Closed, ClosedList, remember_closed, 
     HistoryEntry, HistoryMode, ModelDiffOp, OpenPosition, TabEntry, TabKind, TabStore, diff_rows,
 };
 use crate::twitch::{TwitchAction, TwitchController, TwitchEvent};
@@ -96,6 +96,7 @@ const SPA_VISIT_STABLE_DELAY: Duration = Duration::from_millis(1500);
 const SPA_TITLE_COMMIT_MIN_AGE: Duration = Duration::from_millis(500);
 mod drag;
 mod move_tab;
+mod session;
 
 const ZOOM_LEVELS: &[f64] = &[
     0.25, 0.33, 0.50, 0.67, 0.75, 0.80, 0.90, 1.0, 1.10, 1.25, 1.50, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0,
@@ -173,6 +174,11 @@ impl<T> WindowRegistry<T> {
             .iter()
             .find(|(_, item)| pred(item))
             .map(|(_, item)| item)
+    }
+
+    /// The ids of the windows that have been active, the latest first.
+    pub(crate) fn by_recency(&self) -> impl Iterator<Item = WindowId> {
+        self.activation_order.iter().rev().copied()
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (WindowId, &T)> {
@@ -265,11 +271,22 @@ pub fn raise_last_active_window_on_ui(no_activate: bool) -> bool {
     true
 }
 
+/// Windows is ending the session: the windows are saved now, there may be no later.
+pub fn end_session_on_ui() {
+    if let Some(shared) = current_shared_app()
+        && !shared.exiting.get()
+    {
+        shared.save_session();
+        shared.store.flush();
+    }
+}
+
 /// True once the browser has started closing (events are dropped from then on).
 pub fn is_exiting_on_ui() -> bool {
     current_shared_app().is_none_or(|shared| shared.exiting.get())
 }
 
+#[derive(Clone)]
 pub struct AppConfig {
     pub window_pos: Option<(i32, i32)>,
     pub window_size: Option<(u32, u32)>,
@@ -769,6 +786,10 @@ pub struct AppController {
     ui: Weak<MainWindow>,
     parent_hwnd: Cell<Option<isize>>,
     closing: Cell<bool>,
+    pending_restore: RefCell<Option<session::PendingRestore>>,
+    /// Restored behind another window: it takes no focus until the user goes to it.
+    stay_behind: Cell<bool>,
+    last_place: Cell<Option<(crate::store::WindowPlace, bool)>>,
     /// A tab to move here as soon as this new window has its HWND.
     adopt_tab: Cell<Option<i32>>,
     /// Last pointer position reported to this window, client px.
@@ -883,6 +904,14 @@ pub struct SharedApp {
     script_timer: RefCell<Timer>,
     /// A tab held with the mouse.
     drag: RefCell<Option<Box<drag::DragSession>>>,
+    /// The closed tabs and windows, one list for all windows.
+    closed: ClosedList,
+    /// False until the startup has its windows back; nothing is saved before that.
+    session_live: Cell<bool>,
+    layout_save_timer: RefCell<Timer>,
+    /// The restored window that the next `create_window` is for.
+    next_window: RefCell<Option<session::RestoreWindow>>,
+    windows_to_restore: RefCell<Vec<session::RestoreWindow>>,
 }
 
 impl SharedApp {
@@ -960,6 +989,11 @@ impl SharedApp {
             script_queue: RefCell::new(script_queue),
             script_timer: RefCell::new(Timer::default()),
             drag: RefCell::new(None),
+            closed: ClosedList::default(),
+            session_live: Cell::new(false),
+            layout_save_timer: RefCell::new(Timer::default()),
+            next_window: RefCell::new(None),
+            windows_to_restore: RefCell::new(Vec::new()),
         });
         UI_APP.with(|slot| {
             *slot.borrow_mut() = Some(Rc::downgrade(&shared));
@@ -979,6 +1013,8 @@ impl SharedApp {
                 id,
                 active: Some(id) == active_id,
                 tab_ids: win.tabs.borrow().tabs().iter().map(|t| t.id).collect(),
+                active_tab: win.tabs.borrow().active_id(),
+                place: win.current_place(),
             })
             .collect()
     }
@@ -1028,7 +1064,13 @@ impl SharedApp {
             adopt_tab: Cell::new(None),
             pointer: Cell::new((0, 0)),
             uncover: Cell::new(false),
-            tabs: RefCell::new(TabStore::with_id_counter(Rc::clone(&self.next_tab_id))),
+            tabs: RefCell::new(TabStore::with_shared(
+                Rc::clone(&self.next_tab_id),
+                Rc::clone(&self.closed),
+            )),
+            pending_restore: RefCell::new(None),
+            stay_behind: Cell::new(false),
+            last_place: Cell::new(None),
             favicons: RefCell::new(HashMap::new()),
             hidden_since: RefCell::new(HashMap::new()),
             suspend_pending: RefCell::new(HashSet::new()),
@@ -1125,6 +1167,10 @@ impl SharedApp {
         });
         controller.wire_popup_callbacks();
 
+        if let Some(restore) = self.next_window.borrow_mut().take() {
+            controller.take_restore(restore);
+        }
+
         controller
     }
 
@@ -1156,7 +1202,20 @@ impl SharedApp {
     }
 
     pub fn mark_window_active(&self, id: WindowId) {
+        // Hiding the windows on the way out hands the focus around.
+        if self.exiting.get() {
+            return;
+        }
+        if let Some(window) = self.window_by_id(id)
+            && window.parent_hwnd.get().is_some_and(window_ops::is_foreground)
+        {
+            window.stay_behind.set(false);
+        }
+        let before = self.windows.borrow().last_active_id();
         self.windows.borrow_mut().mark_active(id);
+        if self.windows.borrow().last_active_id() != before {
+            self.schedule_layout_save();
+        }
     }
 
     pub fn any_window_has_web_tabs(&self) -> bool {
@@ -1689,25 +1748,15 @@ impl SharedApp {
         self.drag.borrow_mut().take();
         *self.script_timer.borrow_mut() = Timer::default();
         *self.restore_guard_timer.borrow_mut() = Timer::default();
+        *self.layout_save_timer.borrow_mut() = Timer::default();
         for win in self.windows_snapshot() {
             win.begin_window_close();
         }
     }
 
-    pub fn save_session_from_last_active(&self) {
-        if self.cfg.read_only {
-            return;
-        }
-        if let Some(win) = self.last_active_window() {
-            win.save_session_now();
-        }
-    }
-
     /// Quits the entire browser process cleanly (Menu -> Avsluta / Restart / scripted `quit`).
     pub fn quit_all_windows(&self) {
-        if !self.cfg.read_only {
-            self.save_session_from_last_active();
-        }
+        self.save_session();
         self.begin_exit();
         for win in self.windows_snapshot() {
             if let Some(hwnd) = win.parent_hwnd.get() {
@@ -1742,9 +1791,7 @@ impl SharedApp {
             for win in &windows {
                 win.flush_pending_history_writes();
             }
-            if let Some(win) = last_active.as_ref() {
-                win.save_session_now();
-            }
+            self.save_session();
         }
         self.settings_writer.shutdown();
         self.download_store.borrow().shutdown();
@@ -1835,6 +1882,15 @@ impl Drop for SharedApp {
 impl AppController {
     pub fn mark_active(&self) {
         self.shared.mark_window_active(self.window_id);
+    }
+
+    fn may_take_focus(&self) -> bool {
+        !self.shared.cfg.no_activate && !self.stay_behind.get()
+    }
+
+    /// The window was moved, resized, maximized or restored.
+    pub fn note_layout_change(&self) {
+        self.shared.schedule_layout_save();
     }
 
     pub fn enqueue_ui(&self, cmd: UiCommand) {
@@ -1959,8 +2015,14 @@ impl AppController {
             self.sync_bookmark_bar_items();
         }
 
+        let restore = self.pending_restore.borrow_mut().take();
+        if let Some(restore) = &restore {
+            self.finish_restore(hwnd, restore);
+        }
+
         if is_initial {
-            // Apply startup mode (Continue / NewTab / CustomUrl) unless SIMPLEBROWSER_NO_RESTORE=1.
+            // Apply startup mode (NewTab / CustomUrl) unless SIMPLEBROWSER_NO_RESTORE=1; the
+            // tabs of "continue" are in the window already.
             let (startup_mode, startup_url, new_tab_mode, new_tab_url) = {
                 let s = self.shared.settings.borrow();
                 (
@@ -1970,13 +2032,11 @@ impl AppController {
                     s.new_tab_url.clone(),
                 )
             };
-            // After an update the tabs come back whatever the startup mode is.
-            let after_update = std::env::args_os().any(|a| a == sb_setup::RESTORE_ARG);
-            let restored = if after_update && self.try_restore_session() {
+            let restored = if restore.is_some() {
                 true
             } else if !self.shared.cfg.no_restore {
                 match startup_mode {
-                    StartupMode::Continue => self.try_restore_session(),
+                    StartupMode::Continue => false,
                     StartupMode::CustomUrl => {
                         if self.shared.cfg.initial_urls.is_empty()
                             && validate_http_url(&startup_url).is_ok()
@@ -2023,6 +2083,8 @@ impl AppController {
                     }
                 }
             }
+
+            self.complete_startup(restore.as_ref().is_some_and(|r| r.load_active));
         }
 
         self.sync_ui(true);
@@ -2038,7 +2100,8 @@ impl AppController {
             .borrow()
             .active_tab()
             .is_some_and(|t| t.kind == TabKind::NewTab);
-        if is_new_tab {
+        // Not in a window restored behind another: the focus would bring it forward.
+        if is_new_tab && restore.as_ref().is_none_or(|r| r.behind.is_none()) {
             self.ignore_next_focus_load.set(true);
             self.focus_address_bar();
         }
@@ -2087,8 +2150,11 @@ impl AppController {
         if !self.shared.cfg.read_only {
             self.flush_pending_history_writes();
             if is_last {
-                self.save_session_now();
+                self.shared.save_session();
             }
+        }
+        if !is_last && let Some(closed) = self.session_window() {
+            remember_closed(&self.shared.closed, Closed::Window(closed));
         }
         if is_last {
             self.shared.exiting.set(true);
@@ -2196,8 +2262,8 @@ impl AppController {
             let removed = self.shared.windows.borrow_mut().remove(self.window_id);
             let ui_handle = self.window.borrow_mut().take();
 
-            // Keep session.json synced to the surviving last active window.
-            self.shared.save_session_from_last_active();
+            // The closed window leaves the session.
+            self.shared.save_session();
             self.release_env_if_no_web_tabs();
             if !self.shared.any_window_needs_history() {
                 self.shared.store.unload_history();
@@ -2269,7 +2335,7 @@ impl AppController {
 
     pub fn focus_host(&self) {
         if let Some(hwnd) = self.parent_hwnd.get() {
-            window_ops::focus_host(hwnd, self.shared.cfg.no_activate);
+            window_ops::focus_host(hwnd, !self.may_take_focus());
         }
     }
 
@@ -4000,8 +4066,15 @@ impl AppController {
 
     pub fn cmd_reopen_last_closed(self: &Rc<Self>) {
         self.hide_popup();
-        let Some(closed) = self.tabs.borrow_mut().pop_last_closed() else {
-            return;
+        let closed = self.tabs.borrow_mut().pop_last_closed();
+        let closed = match closed {
+            Some(Closed::Tab(tab)) => tab,
+            Some(Closed::Window(window)) => {
+                self.shared.reopen_window(self, window);
+                self.schedule_session_save();
+                return;
+            }
+            None => return,
         };
         let prev_active = self.tabs.borrow().active_id();
         let new_id = self
@@ -4039,7 +4112,7 @@ impl AppController {
         self.clear_address_focus();
         self.sync_ui(true);
         self.maybe_unload_history();
-        if !self.shared.cfg.no_activate {
+        if self.may_take_focus() {
             let active_web = self
                 .tabs
                 .borrow()
@@ -4115,7 +4188,7 @@ impl AppController {
                     let bounds = self.current_content_bounds();
                     let _ = wv.set_bounds(bounds);
                     let _ = wv.set_visible(true);
-                    if !self.shared.cfg.no_activate {
+                    if self.may_take_focus() {
                         wv.focus();
                     }
 
@@ -4987,7 +5060,7 @@ impl AppController {
             } else if self.tabs.borrow().active_id() == tab_id {
                 let _ = wv.set_bounds(self.current_content_bounds());
                 let _ = wv.set_visible(true);
-                if !self.shared.cfg.no_activate {
+                if self.may_take_focus() {
                     wv.focus();
                 }
             }
@@ -5078,7 +5151,7 @@ impl AppController {
                     let _ = wv.set_bounds(self.current_content_bounds());
                     let _ = wv.set_visible(true);
                     wv.set_memory_usage_low(false);
-                    if !self.shared.cfg.no_activate {
+                    if self.may_take_focus() {
                         wv.focus();
                     }
                 } else {
@@ -5437,7 +5510,7 @@ impl AppController {
                 wv.set_memory_usage_low(false);
                 let _ = wv.set_bounds(bounds);
                 let _ = wv.set_visible(true);
-                if !self.shared.cfg.no_activate {
+                if self.may_take_focus() {
                     wv.focus();
                 }
             } else {
@@ -6167,6 +6240,21 @@ impl AppController {
                 }
                 self.schedule_script_step(Duration::ZERO);
             }
+            ScriptCommand::MoveWindow(x, y) => {
+                if let Some(window) = self.window.borrow().as_ref() {
+                    window
+                        .window()
+                        .set_position(slint::PhysicalPosition::new(x, y));
+                }
+                self.schedule_script_step(Duration::ZERO);
+            }
+            ScriptCommand::CloseWindow => {
+                // The next step runs in the window that is left.
+                self.schedule_script_step(Duration::from_millis(500));
+                if let Some(hwnd) = self.parent_hwnd.get() {
+                    window_ops::close(hwnd);
+                }
+            }
             ScriptCommand::Resize(w, h) => {
                 if let Some(hwnd) = self.parent_hwnd.get() {
                     window_ops::resize_window(hwnd, w as i32, h as i32, self.shared.cfg.no_activate);
@@ -6539,7 +6627,7 @@ impl AppController {
                 if !self.shared.cfg.read_only {
                     self.flush_pending_history_writes();
                 }
-                self.save_session_now();
+                self.shared.save_session();
                 self.shared.settings_writer.flush();
                 self.shared.download_store.borrow().flush();
                 self.shared.store.flush();
@@ -7470,7 +7558,7 @@ impl AppController {
             }
             Some(TabKind::Web) => {
                 if let Some((_, wv)) = self.active_web_tab() {
-                    if !self.shared.cfg.no_activate {
+                    if self.may_take_focus() {
                         wv.focus();
                     }
                     if let Err(err) = wv.open_find_bar() {
@@ -7586,86 +7674,7 @@ impl AppController {
     // --- Session save & restore ---
 
     fn schedule_session_save(&self) {
-        self.shared.save_session_from_last_active();
-    }
-
-    fn save_session_now(&self) {
-        if self.shared.cfg.read_only {
-            return;
-        }
-        let snapshot = build_session_snapshot(&self.tabs.borrow());
-        self.shared.store.save_session(snapshot);
-    }
-
-    fn try_restore_session(self: &Rc<Self>) -> bool {
-        let Some(session) = self.shared.store.load_session() else {
-            return false;
-        };
-        // Nothing is restored if the last session was only new-tab page(s).
-        let has_real_tab = session.tabs.iter().any(|t| {
-            let u = t.url.trim();
-            !u.is_empty() && !u.eq_ignore_ascii_case("simple://newtab")
-        });
-        if !has_real_tab {
-            return false;
-        }
-
-        let mut allow_active_load = true;
-        if !self.shared.cfg.read_only {
-            let data_dir = memory::app_data_dir();
-            let prev_guard = load_restore_guard(&data_dir);
-            let (allow_restore, next_guard) = evaluate_restore_guard(prev_guard, now_unix_secs());
-            save_restore_guard(&data_dir, &next_guard);
-            if !allow_restore {
-                memory::log_ram_line(
-                    "[session] crash-loop guard: restoring all tabs unloaded with new-tab active",
-                );
-                allow_active_load = false;
-            }
-        }
-
-        let Some((restored_entries, active_index)) =
-            plan_session_restore(session, allow_active_load)
-        else {
-            return false;
-        };
-
-        let Some(active_id) = self
-            .tabs
-            .borrow_mut()
-            .restore_tabs(restored_entries, active_index)
-        else {
-            return false;
-        };
-
-        if allow_active_load {
-            // Mark restore stable after 10 s alive so a later crash does not look like a restore crash.
-            if !self.shared.cfg.read_only {
-                self.shared.restore_guard_active.set(true);
-                let shared_weak = Rc::downgrade(&self.shared);
-                self.shared.restore_guard_timer.borrow().start(
-                    TimerMode::SingleShot,
-                    Duration::from_secs(RESTORE_STABLE_SECS),
-                    move || {
-                        if let Some(shared) = shared_weak.upgrade()
-                            && shared.restore_guard_active.replace(false)
-                        {
-                            let mut stable = RestoreGuardState::default();
-                            mark_restore_stable(&mut stable);
-                            save_restore_guard(&memory::app_data_dir(), &stable);
-                        }
-                    },
-                );
-            }
-
-            // Load ONLY the active tab; all other tabs stay unloaded until selected.
-            self.load_restored_tab(active_id, true);
-        } else {
-            // Crash-loop safe mode: active tab is a fresh NewTab and every restored tab stays
-            // unloaded so nothing dangerous loads while no tabs are lost.
-            self.sync_ui(true);
-        }
-        true
+        self.shared.save_session();
     }
 
     fn load_restored_tab(self: &Rc<Self>, tab_id: i32, is_initial_active: bool) {

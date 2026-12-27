@@ -3,6 +3,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 
+use crate::store::WindowPlace;
 use crate::memory::{RamSnapshot, bytes_to_mb};
 use crate::tabs::TabStore;
 
@@ -31,6 +32,10 @@ pub enum ScriptCommand {
     ToggleAdblock,
     Eval(String),
     Resize(u32, u32),
+    /// Moves the window to an outer position on screen.
+    MoveWindow(i32, i32),
+    /// Closes the window as its close button does.
+    CloseWindow,
     Screenshot(String),
     TwitchSetQuality(String),
     TwitchTogglePause,
@@ -267,6 +272,14 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptCommand>, String> {
                     .map_err(|_| format!("script: invalid resize height '{arg}'"))?;
                 ScriptCommand::Resize(w, h)
             }
+            "movewindow" => {
+                let (x, y) = arg
+                    .split_once(' ')
+                    .and_then(|(x, y)| Some((x.trim().parse().ok()?, y.trim().parse().ok()?)))
+                    .ok_or_else(|| "script: 'movewindow' requires <x> <y>".to_string())?;
+                ScriptCommand::MoveWindow(x, y)
+            }
+            "closewindow" => ScriptCommand::CloseWindow,
             "screenshot" => {
                 if arg.is_empty() {
                     return Err("script: 'screenshot' requires a file path".into());
@@ -578,6 +591,9 @@ pub struct WindowDumpInfo {
     pub id: u64,
     pub active: bool,
     pub tab_ids: Vec<i32>,
+    pub active_tab: i32,
+    /// Outer position and client size when not maximized, and whether it is maximized.
+    pub place: Option<(WindowPlace, bool)>,
 }
 
 pub struct DumpContext<'a> {
@@ -635,7 +651,14 @@ pub fn format_dump_json_line(ctx: &DumpContext<'_>) -> String {
             }
             out.push_str(&tab_id.to_string());
         }
-        out.push_str("]}");
+        out.push_str(&format!("],\"active_tab\":{}", win.active_tab));
+        if let Some((p, maximized)) = win.place {
+            out.push_str(&format!(
+                ",\"place\":[{},{},{},{}],\"maximized\":{maximized}",
+                p.x, p.y, p.width, p.height
+            ));
+        }
+        out.push('}');
     }
     out.push_str("],");
 
@@ -800,11 +823,23 @@ mod tests {
                 id: 1,
                 active: true,
                 tab_ids: vec![1],
+                active_tab: 1,
+                place: Some((
+                    WindowPlace {
+                        x: 2660,
+                        y: 239,
+                        width: 800,
+                        height: 600,
+                    },
+                    false,
+                )),
             },
             WindowDumpInfo {
                 id: 2,
                 active: false,
                 tab_ids: vec![2, 3],
+                active_tab: 3,
+                place: None,
             },
         ];
         let line = format_dump_json_line(&DumpContext {
@@ -823,7 +858,7 @@ mod tests {
         });
         assert!(!line.contains('\n'));
         assert!(line.contains("\"label\":\"init\""));
-        assert!(line.contains("\"windows\":[{\"id\":1,\"active\":true,\"tab_ids\":[1]},{\"id\":2,\"active\":false,\"tab_ids\":[2,3]}]"));
+        assert!(line.contains("\"windows\":[{\"id\":1,\"active\":true,\"tab_ids\":[1],\"active_tab\":1,\"place\":[2660,239,800,600],\"maximized\":false},{\"id\":2,\"active\":false,\"tab_ids\":[2,3],\"active_tab\":3}]"));
         assert!(line.contains("\"title\":\"Hello \\\"World\\\"\\nLine2\""));
         assert!(line.contains("\"webview2_procs\":0"));
         assert!(line.contains("\"total_pws_mb\":64"));

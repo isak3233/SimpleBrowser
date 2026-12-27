@@ -1,7 +1,9 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::hash::Hash;
 use std::rc::Rc;
+
+use crate::store::SessionWindow;
 
 pub const MAX_CLOSED_HISTORY: usize = 10;
 pub const MAX_TAB_HISTORY: usize = 20;
@@ -357,6 +359,25 @@ pub struct ClosedTab {
     pub original_index: usize,
 }
 
+/// What `Ctrl+Shift+T` can bring back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Closed {
+    Tab(ClosedTab),
+    /// A window that was closed while others stayed open.
+    Window(SessionWindow),
+}
+
+/// The closed tabs and windows, newest last; one list for all windows.
+pub type ClosedList = Rc<RefCell<VecDeque<Closed>>>;
+
+pub fn remember_closed(list: &ClosedList, closed: Closed) {
+    let mut list = list.borrow_mut();
+    if list.len() >= MAX_CLOSED_HISTORY {
+        list.pop_front();
+    }
+    list.push_back(closed);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenPosition {
     End,
@@ -376,7 +397,7 @@ pub struct TabStore {
     next_id: Rc<Cell<i32>>,
     tabs: Vec<TabEntry>,
     active_id: i32,
-    closed_history: VecDeque<ClosedTab>,
+    closed_history: ClosedList,
 }
 
 impl Default for TabStore {
@@ -391,6 +412,11 @@ impl TabStore {
     }
 
     pub fn with_id_counter(next_id: Rc<Cell<i32>>) -> Self {
+        Self::with_shared(next_id, ClosedList::default())
+    }
+
+    /// The store of one window of several: ids and the closed list are common to all of them.
+    pub fn with_shared(next_id: Rc<Cell<i32>>, closed_history: ClosedList) -> Self {
         let initial_id = alloc_tab_id(&next_id);
         let initial = TabEntry::new(
             initial_id,
@@ -403,7 +429,7 @@ impl TabStore {
             next_id,
             tabs: vec![initial],
             active_id: initial_id,
-            closed_history: VecDeque::with_capacity(MAX_CLOSED_HISTORY),
+            closed_history,
         }
     }
 
@@ -492,8 +518,8 @@ impl TabStore {
     }
 
     #[cfg(test)]
-    pub fn closed_history(&self) -> &VecDeque<ClosedTab> {
-        &self.closed_history
+    pub fn closed_history(&self) -> std::cell::Ref<'_, VecDeque<Closed>> {
+        self.closed_history.borrow()
     }
 
     pub fn open_tab(
@@ -551,15 +577,15 @@ impl TabStore {
 
         // Remember closed tabs that had a navigable URL (keep the last MAX_CLOSED_HISTORY).
         if !closed.url.is_empty() {
-            if self.closed_history.len() >= MAX_CLOSED_HISTORY {
-                self.closed_history.pop_front();
-            }
-            self.closed_history.push_back(ClosedTab {
-                url: closed.url.clone(),
-                kind: closed.kind,
-                title: closed.title.clone(),
-                original_index: idx,
-            });
+            remember_closed(
+                &self.closed_history,
+                Closed::Tab(ClosedTab {
+                    url: closed.url.clone(),
+                    kind: closed.kind,
+                    title: closed.title.clone(),
+                    original_index: idx,
+                }),
+            );
         }
 
         if self.tabs.is_empty() {
@@ -650,8 +676,8 @@ impl TabStore {
         true
     }
 
-    pub fn pop_last_closed(&mut self) -> Option<ClosedTab> {
-        self.closed_history.pop_back()
+    pub fn pop_last_closed(&mut self) -> Option<Closed> {
+        self.closed_history.borrow_mut().pop_back()
     }
 
     pub fn cycle_next(&mut self) -> i32 {
@@ -913,7 +939,9 @@ mod tests {
 
         assert_eq!(store.closed_history().len(), MAX_CLOSED_HISTORY);
         for expected in (3..=12).rev() {
-            let popped = store.pop_last_closed().unwrap();
+            let Some(Closed::Tab(popped)) = store.pop_last_closed() else {
+                panic!("expected a closed tab");
+            };
             assert_eq!(popped.url, format!("https://site{expected}.test"));
         }
         assert!(store.pop_last_closed().is_none());

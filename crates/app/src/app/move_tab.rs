@@ -70,7 +70,7 @@ impl SharedApp {
         target.schedule_chrome_rects_refresh(None);
         self.mark_window_active(target_id);
         window_ops::bring_to_front(target_hwnd, self.cfg.no_activate);
-        self.save_session_from_last_active();
+        self.save_session();
         true
     }
 
@@ -163,7 +163,7 @@ impl AppController {
                 window_ops::set_cloaked(hwnd, false);
             });
         }
-        self.shared.save_session_from_last_active();
+        self.shared.save_session();
     }
 
     fn can_move_tab(&self, tab_id: i32) -> bool {

@@ -78,8 +78,9 @@ pub mod window_ops {
     use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
-        DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST,
-        MONITORINFO, MonitorFromWindow, ReleaseDC, SelectObject,
+        DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetMonitorInfoW, HDC,
+        HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ReleaseDC,
+        SelectObject,
     };
     use windows::Win32::Foundation::POINT;
     use windows::Win32::Graphics::Gdi::ClientToScreen;
@@ -87,14 +88,14 @@ pub mod window_ops {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
     use windows::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, EnumChildWindows, GWL_STYLE, GetClassNameW, GetClientRect,
-        GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, ICON_BIG, ICON_SMALL, IMAGE_ICON,
+        GetForegroundWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, ICON_BIG, ICON_SMALL, IMAGE_ICON,
         IsIconic, IsWindowVisible, LR_DEFAULTSIZE, LR_SHARED, LoadImageW, PostMessageW, SW_HIDE,
         SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
         SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
         SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, WINDOWPLACEMENT, WM_CLOSE, WM_MOUSEWHEEL,
         WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PARENTNOTIFY, WM_RBUTTONDOWN,
-        WM_RBUTTONUP, WM_SETICON, WM_XBUTTONDOWN, WM_XBUTTONUP, WS_CLIPCHILDREN, WS_MAXIMIZE,
-        WS_OVERLAPPEDWINDOW,
+        WM_RBUTTONUP, WM_SETICON, WM_XBUTTONDOWN, WM_XBUTTONUP, WPF_RESTORETOMAXIMIZED,
+        WS_CLIPCHILDREN, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW,
     };
     use windows_core::PCWSTR;
 
@@ -242,6 +243,155 @@ pub mod window_ops {
             (rect.right - rect.left).max(0),
             (rect.bottom - rect.top).max(0),
         )
+    }
+
+    /// The work areas of the monitors there are.
+    pub fn work_areas() -> Vec<crate::tab_drag::Rect> {
+        unsafe extern "system" fn add(
+            monitor: HMONITOR,
+            _: HDC,
+            _: *mut RECT,
+            data: LPARAM,
+        ) -> windows_core::BOOL {
+            // SAFETY: `data` is the vector on the caller's stack during the enumeration.
+            let areas = unsafe { &mut *(data.0 as *mut Vec<crate::tab_drag::Rect>) };
+            if let Some(info) = monitor_info(monitor) {
+                areas.push(crate::tab_drag::Rect {
+                    left: info.rcWork.left,
+                    top: info.rcWork.top,
+                    right: info.rcWork.right,
+                    bottom: info.rcWork.bottom,
+                });
+            }
+            true.into()
+        }
+        let mut areas: Vec<crate::tab_drag::Rect> = Vec::new();
+        // SAFETY: the callback only runs during the call.
+        let _ = unsafe {
+            EnumDisplayMonitors(None, None, Some(add), LPARAM((&raw mut areas) as isize))
+        };
+        areas
+    }
+
+    fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: valid out pointer of the stated length.
+        unsafe { GetMonitorInfoW(monitor, &mut info) }
+            .as_bool()
+            .then_some(info)
+    }
+
+    fn place_of(hwnd: isize, outer: RECT) -> crate::store::WindowPlace {
+        let (frame_x, frame_y) = crate::chrome::frame_metrics_of(hwnd);
+        crate::store::WindowPlace {
+            x: outer.left,
+            y: outer.top,
+            width: (outer.right - outer.left - 2 * frame_x).max(1) as u32,
+            height: (outer.bottom - outer.top - frame_y).max(1) as u32,
+        }
+    }
+
+    /// `rcNormalPosition` is relative to the work area, not to the screen.
+    fn normal_place(hwnd: isize, placement: &WINDOWPLACEMENT) -> crate::store::WindowPlace {
+        // SAFETY: a plain query.
+        let monitor =
+            unsafe { MonitorFromWindow(HWND(hwnd as *mut c_void), MONITOR_DEFAULTTONEAREST) };
+        let (dx, dy) = monitor_info(monitor).map_or((0, 0), |m| {
+            (
+                m.rcWork.left - m.rcMonitor.left,
+                m.rcWork.top - m.rcMonitor.top,
+            )
+        });
+        let r = placement.rcNormalPosition;
+        place_of(
+            hwnd,
+            RECT {
+                left: r.left + dx,
+                top: r.top + dy,
+                right: r.right + dx,
+                bottom: r.bottom + dy,
+            },
+        )
+    }
+
+    /// Where the window is when not maximized or minimized, and whether it is maximized (or
+    /// goes back to that from the taskbar).
+    pub fn window_place(hwnd: isize) -> Option<(crate::store::WindowPlace, bool)> {
+        let h = HWND(hwnd as *mut c_void);
+        let mut placement = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: valid out pointer of the stated length.
+        unsafe { GetWindowPlacement(h, &mut placement) }.ok()?;
+        let minimized = is_minimized(hwnd);
+        let maximized = is_maximized(hwnd)
+            || (minimized && (placement.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0);
+        if minimized || maximized {
+            return Some((normal_place(hwnd, &placement), maximized));
+        }
+        let mut rect = RECT::default();
+        // SAFETY: valid out pointer.
+        unsafe { GetWindowRect(h, &mut rect) }.ok()?;
+        Some((place_of(hwnd, rect), false))
+    }
+
+    /// The same for a window in fullscreen, from what was kept when it entered it.
+    pub fn place_before_fullscreen(
+        hwnd: isize,
+        saved: &SavedWindowPlacement,
+    ) -> Option<(crate::store::WindowPlace, bool)> {
+        let place = if saved.was_maximized {
+            normal_place(hwnd, &saved.placement)
+        } else {
+            place_of(hwnd, saved.rect)
+        };
+        Some((place, saved.was_maximized))
+    }
+
+    /// Moves a window to a saved place without activating it.
+    pub fn set_place(hwnd: isize, place: crate::store::WindowPlace) {
+        let h = HWND(hwnd as *mut c_void);
+        // Twice: arriving on a monitor with another scale resizes the window.
+        for _ in 0..2 {
+            let (frame_x, frame_y) = crate::chrome::frame_metrics_of(hwnd);
+            // SAFETY: a window of our own.
+            unsafe {
+                let _ = SetWindowPos(
+                    h,
+                    None,
+                    place.x,
+                    place.y,
+                    place.width as i32 + 2 * frame_x,
+                    place.height as i32 + frame_y,
+                    SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+
+    /// Puts a window right behind another without activating either.
+    pub fn place_behind(hwnd: isize, front: isize) {
+        // SAFETY: windows of our own.
+        unsafe {
+            let _ = SetWindowPos(
+                HWND(hwnd as *mut c_void),
+                Some(HWND(front as *mut c_void)),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    pub fn is_foreground(hwnd: isize) -> bool {
+        // SAFETY: a plain query.
+        unsafe { GetForegroundWindow().0 as isize == hwnd }
     }
 
     /// Hides a window from the screen without it being hidden to itself.
@@ -879,6 +1029,7 @@ fn finish_window_hwnd_setup(
     is_initial: bool,
 ) {
     window_ops::install_chrome(hwnd);
+    chrome::set_end_session_callback(app::end_session_on_ui);
     let ui_for_max = ui.as_weak();
     window_ops::set_max_button_state_callback(hwnd, move |hovered, pressed| {
         let ui_weak = ui_for_max.clone();
@@ -955,10 +1106,12 @@ pub fn open_browser_window(
                     controller.relayout(true, None);
                     controller.update_maximized_property();
                     controller.schedule_chrome_rects_refresh(None);
+                    controller.note_layout_change();
                 }
                 WindowEvent::Moved(_) => {
                     controller.hide_popup();
                     controller.notify_window_moved();
+                    controller.note_layout_change();
                 }
                 WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                     controller.hide_popup();
@@ -1404,6 +1557,8 @@ fn main() {
     });
     shared.start_adblock_background_updater();
 
+    // The first window of a restored session is created where it was.
+    let initial_placement = shared.plan_startup_restore().unwrap_or(initial_placement);
     open_browser_window(&shared, initial_placement, true);
 
     // 1-second periodic timer: RAM sampling, hidden-tab suspend check, mpv diagnostics.

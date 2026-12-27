@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTTOPLEFT, HTTOPRIGHT, IsIconic, IsZoomed, NCCALCSIZE_PARAMS, SM_CXFRAME, SM_CXPADDEDBORDER,
     SM_CYFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ACTIVATE,
-    WM_CAPTURECHANGED, WM_ERASEBKGND, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
+    WM_CAPTURECHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
     WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WS_CAPTION, WS_MAXIMIZEBOX,
     WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
 };
@@ -401,6 +401,14 @@ fn track_nonclient_leave(hwnd: HWND) {
     }
 }
 
+static END_SESSION: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Called when Windows ends the session (log-off, shutdown), which closes no window first.
+#[allow(dead_code)] // not used by the UI examples
+pub fn set_end_session_callback(callback: fn()) {
+    let _ = END_SESSION.set(callback);
+}
+
 unsafe extern "system" fn subclass_proc(
     hwnd: HWND,
     msg: u32,
@@ -412,6 +420,12 @@ unsafe extern "system" fn subclass_proc(
     let hwnd_raw = hwnd.0 as isize;
 
     match msg {
+        WM_ENDSESSION if wparam.0 != 0 => {
+            if let Some(callback) = END_SESSION.get() {
+                callback();
+            }
+        }
+
         WM_NCCALCSIZE if wparam.0 != 0 => {
             let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
             let has_thickframe = (style & (WS_THICKFRAME.0 as isize)) != 0;
