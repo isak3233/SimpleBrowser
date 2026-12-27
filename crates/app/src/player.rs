@@ -32,7 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, MSG, SWP_NOMOVE, SWP_NOSIZE, WS_VISIBLE,
     MsgWaitForMultipleObjects, PM_NOREMOVE, PM_QS_SENDMESSAGE, PeekMessageW, PostMessageW,
     QS_SENDMESSAGE, RegisterClassW, SW_HIDE, SW_SHOWNA, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetTimer,
-    SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED,
+    SetParent, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED,
     WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PARENTNOTIFY, WM_SETCURSOR, WM_SHOWWINDOW,
     WM_SIZE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
@@ -1626,6 +1626,21 @@ impl MpvPlayer {
 
     pub fn reload(&self, url: &str) -> Result<(), String> {
         self.play(url)
+    }
+
+    /// Moves the video window, overlay included, under another top-level window. Playback goes
+    /// on; the caller places it.
+    pub fn reparent(&self, parent_hwnd: isize) -> Result<(), String> {
+        let parent = HWND(parent_hwnd as *mut c_void);
+        // SAFETY: our own child window and a live window of this process.
+        unsafe { SetParent(self.hwnd, Some(parent)) }
+            .map_err(|e| format!("Failed to move the video window: {e}"))?;
+        // Another monitor's scale sends no WM_SIZE of its own.
+        with_host_dispatch(self.hwnd, |entry| {
+            let viewport = read_viewport(self.hwnd, entry.dpi_override);
+            entry.overlay.set_viewport(viewport)
+        });
+        Ok(())
     }
 
     /// Moves the video to `bounds` and leaves its top `rows` pixels unshown, for a video that has

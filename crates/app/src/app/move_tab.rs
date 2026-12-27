@@ -7,6 +7,10 @@ use super::*;
 struct TabBundle {
     entry: TabEntry,
     web: Option<Rc<WebTab>>,
+    video: Option<Rc<MpvPlayer>>,
+    video_url: Option<String>,
+    /// The search typed on a history, bookmarks or downloads page.
+    page_query: Option<String>,
     favicon: Option<Image>,
     hidden_since: Option<Instant>,
     suspend_pending: bool,
@@ -142,14 +146,20 @@ impl AppController {
         self.tabs
             .borrow()
             .get(tab_id)
-            .is_some_and(|t| t.kind == TabKind::Web)
+            .is_some_and(|t| !t.kind.is_twitch())
     }
 
     fn take_tab_state(&self, tab_id: i32) -> Option<TabBundle> {
         let entry = self.tabs.borrow_mut().take_tab(tab_id)?;
+        let page_query = self
+            .page_query(entry.kind)
+            .map(|query| query.borrow().clone());
         Some(TabBundle {
             entry,
             web: self.web_tabs.borrow_mut().remove(&tab_id),
+            video: self.video_tabs.borrow_mut().remove(&tab_id),
+            video_url: self.video_urls.borrow_mut().remove(&tab_id),
+            page_query,
             favicon: self.favicons.borrow_mut().remove(&tab_id),
             hidden_since: self.hidden_since.borrow_mut().remove(&tab_id),
             suspend_pending: self.suspend_pending.borrow_mut().remove(&tab_id),
@@ -165,6 +175,9 @@ impl AppController {
         let tab_id = bundle.entry.id;
         let previous = self.tabs.borrow().active_id();
         let next_twitch = bundle.entry.kind.is_twitch();
+        if let (Some(typed), Some(query)) = (bundle.page_query, self.page_query(bundle.entry.kind)) {
+            *query.borrow_mut() = typed;
+        }
         self.tabs.borrow_mut().insert_tab_at(index, bundle.entry);
         self.hide_tab_view(previous, next_twitch);
 
@@ -195,6 +208,24 @@ impl AppController {
                 memory::log_ram_line(&format!("[web] {e}"));
             }
             view.notify_parent_position_changed();
+        }
+        if let Some(url) = bundle.video_url {
+            self.video_urls.borrow_mut().insert(tab_id, url);
+        }
+        if let Some(player) = bundle.video {
+            self.video_tabs.borrow_mut().insert(tab_id, Rc::clone(&player));
+            if let Err(e) = player.reparent(hwnd) {
+                memory::log_ram_line(&format!("[mpv] {e}"));
+            }
+        }
+    }
+
+    fn page_query(&self, kind: TabKind) -> Option<&RefCell<String>> {
+        match kind {
+            TabKind::History => Some(&self.history_query),
+            TabKind::Bookmarks => Some(&self.bookmarks_query),
+            TabKind::Downloads => Some(&self.downloads_query),
+            _ => None,
         }
     }
 }
