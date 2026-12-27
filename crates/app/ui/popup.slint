@@ -383,6 +383,7 @@ export component PopupWindow inherits Window {
     clipboard-input := TextInput { visible: false; }
 
     callback menu-new-tab();
+    callback menu-new-window();
     callback menu-history();
     callback menu-bookmarks();
     callback menu-toggle-bookmark-bar();
@@ -444,6 +445,13 @@ export component PopupWindow inherits Window {
                 shortcut: "Ctrl+T";
                 icon: @image-url("icons/plus.svg");
                 clicked => { root.menu-new-tab(); }
+            }
+
+            MenuItemRow {
+                label: "Nytt fönster";
+                shortcut: "Ctrl+N";
+                icon: @image-url("icons/external-link.svg");
+                clicked => { root.menu-new-window(); }
             }
 
             MenuDivider {}

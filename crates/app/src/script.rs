@@ -10,6 +10,8 @@ use crate::tabs::TabStore;
 pub enum ScriptCommand {
     Open(String),
     NewTab,
+    NewWindow,
+    FocusWindow(u64),
     Navigate(String),
     Activate(usize),
     ActivateId(i32),
@@ -125,6 +127,13 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptCommand>, String> {
                 ScriptCommand::Open(arg.to_string())
             }
             "newtab" => ScriptCommand::NewTab,
+            "newwindow" | "new-window" | "new_window" => ScriptCommand::NewWindow,
+            "focuswindow" | "focus-window" | "focus_window" => {
+                let id = arg
+                    .parse::<u64>()
+                    .map_err(|_| format!("script: invalid focuswindow id '{arg}'"))?;
+                ScriptCommand::FocusWindow(id)
+            }
             "navigate" => {
                 if arg.is_empty() {
                     return Err("script: 'navigate' requires an argument".into());
@@ -510,9 +519,16 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptCommand>, String> {
     Ok(commands)
 }
 
+pub struct WindowDumpInfo {
+    pub id: u64,
+    pub active: bool,
+    pub tab_ids: Vec<i32>,
+}
+
 pub struct DumpContext<'a> {
     pub label: Option<&'a str>,
     pub tabs: &'a TabStore,
+    pub windows: &'a [WindowDumpInfo],
     pub browser_pids: &'a HashMap<i32, u32>,
     pub ram: &'a RamSnapshot,
     pub fullscreen: bool,
@@ -528,6 +544,7 @@ pub fn format_dump_json_line(ctx: &DumpContext<'_>) -> String {
     let DumpContext {
         label,
         tabs,
+        windows,
         browser_pids,
         ram,
         fullscreen,
@@ -547,6 +564,25 @@ pub fn format_dump_json_line(ctx: &DumpContext<'_>) -> String {
     }
     out.push_str(&format!("\"active_tab_id\":{},", tabs.active_id()));
     out.push_str(&format!("\"fullscreen\":{fullscreen},"));
+
+    out.push_str("\"windows\":[");
+    for (idx, win) in windows.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"id\":{},\"active\":{},\"tab_ids\":[",
+            win.id, win.active
+        ));
+        for (tidx, tab_id) in win.tab_ids.iter().enumerate() {
+            if tidx > 0 {
+                out.push(',');
+            }
+            out.push_str(&tab_id.to_string());
+        }
+        out.push_str("]}");
+    }
+    out.push_str("],");
 
     out.push_str("\"tabs\":[");
     for (idx, tab) in tabs.tabs().iter().enumerate() {
@@ -704,9 +740,22 @@ mod tests {
             total_working_set: 64 * 1_048_576,
             ..Default::default()
         };
+        let windows = vec![
+            WindowDumpInfo {
+                id: 1,
+                active: true,
+                tab_ids: vec![1],
+            },
+            WindowDumpInfo {
+                id: 2,
+                active: false,
+                tab_ids: vec![2, 3],
+            },
+        ];
         let line = format_dump_json_line(&DumpContext {
             label: Some("init"),
             tabs: &store,
+            windows: &windows,
             browser_pids: &pids,
             ram: &ram,
             fullscreen: false,
@@ -719,6 +768,7 @@ mod tests {
         });
         assert!(!line.contains('\n'));
         assert!(line.contains("\"label\":\"init\""));
+        assert!(line.contains("\"windows\":[{\"id\":1,\"active\":true,\"tab_ids\":[1]},{\"id\":2,\"active\":false,\"tab_ids\":[2,3]}]"));
         assert!(line.contains("\"title\":\"Hello \\\"World\\\"\\nLine2\""));
         assert!(line.contains("\"webview2_procs\":0"));
         assert!(line.contains("\"total_pws_mb\":64"));
@@ -780,5 +830,14 @@ mod tests {
                 ScriptCommand::Screenshot("out.png".into()),
             ]
         );
+        assert_eq!(
+            parse_script("newwindow;focuswindow 2;dump w").unwrap(),
+            vec![
+                ScriptCommand::NewWindow,
+                ScriptCommand::FocusWindow(2),
+                ScriptCommand::Dump(Some("w".into())),
+            ]
+        );
+        assert!(parse_script("focuswindow abc").is_err());
     }
 }

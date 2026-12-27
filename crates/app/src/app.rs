@@ -45,7 +45,9 @@ use crate::popup::{
     MenuAction, PopupAlign, PopupAnchor, PopupController, make_suggestion_item_with_engine,
 };
 use crate::router::{RouteTarget, TwitchRoute};
-use crate::script::{DumpContext, ScriptCommand, append_dump_line, format_dump_json_line};
+use crate::script::{
+    DumpContext, ScriptCommand, WindowDumpInfo, append_dump_line, format_dump_json_line,
+};
 use crate::settings::{
     NewTabMode, SearchEngineId, Settings, SettingsWriter, StartupMode, load_settings,
     normalize_suspend_minutes, validate_custom_search_url, validate_http_url,
@@ -265,6 +267,8 @@ pub fn is_exiting_on_ui() -> bool {
 }
 
 pub struct AppConfig {
+    pub window_pos: Option<(i32, i32)>,
+    pub window_size: Option<(u32, u32)>,
     pub muted: bool,
     pub no_activate: bool,
     pub no_restore: bool,
@@ -754,6 +758,8 @@ impl FullscreenState {
 pub struct AppController {
     window_id: WindowId,
     shared: Rc<SharedApp>,
+    /// Owns the Slint `MainWindow` handle for this browser window; callbacks hold only `Weak`.
+    window: RefCell<Option<MainWindow>>,
     ui: Weak<MainWindow>,
     parent_hwnd: Cell<Option<isize>>,
 
@@ -945,7 +951,24 @@ impl SharedApp {
         shared
     }
 
-    pub fn create_window(self: &Rc<Self>, ui: Weak<MainWindow>) -> Rc<AppController> {
+    pub fn is_read_only(&self) -> bool {
+        self.cfg.read_only
+    }
+
+    pub fn window_dump_list(&self) -> Vec<WindowDumpInfo> {
+        let reg = self.windows.borrow();
+        let active_id = reg.last_active_id();
+        reg.iter()
+            .map(|(id, win)| WindowDumpInfo {
+                id,
+                active: Some(id) == active_id,
+                tab_ids: win.tabs.borrow().tabs().iter().map(|t| t.id).collect(),
+            })
+            .collect()
+    }
+
+    pub fn create_window(self: &Rc<Self>, window: MainWindow) -> Rc<AppController> {
+        let ui = window.as_weak();
         let window_id = self.windows.borrow_mut().alloc_id();
         let (bookmark_bar_visible, auto_claim, block_ads, auto_update) = {
             let s = self.settings.borrow();
@@ -982,6 +1005,7 @@ impl SharedApp {
         let controller = Rc::new(AppController {
             window_id,
             shared: Rc::clone(self),
+            window: RefCell::new(Some(window)),
             ui: ui.clone(),
             parent_hwnd: Cell::new(None),
             tabs: RefCell::new(TabStore::with_id_counter(Rc::clone(&self.next_tab_id))),
@@ -1687,6 +1711,10 @@ impl SharedApp {
                 .collect();
             drop(web_views);
             self.account.unregister_window(win.window_id);
+            let ui_handle = win.window.borrow_mut().take();
+            if let Some(ui) = ui_handle {
+                let _ = ui.hide();
+            }
         }
 
         let parked_views = std::mem::take(&mut *self.parked_download_webviews.borrow_mut());
@@ -1842,7 +1870,7 @@ impl AppController {
         self.shared.load_adblock_engine(ready);
     }
 
-    pub fn set_parent_hwnd(self: &Rc<Self>, hwnd: isize) {
+    pub fn set_parent_hwnd(self: &Rc<Self>, hwnd: isize, is_initial: bool) {
         self.parent_hwnd.set(Some(hwnd));
         self.popup.set_owner_hwnd(hwnd);
         self.twitch.set_owner_hwnd(hwnd);
@@ -1855,66 +1883,68 @@ impl AppController {
             self.sync_bookmark_bar_items();
         }
 
-        // Apply startup mode (Continue / NewTab / CustomUrl) unless SIMPLEBROWSER_NO_RESTORE=1.
-        let (startup_mode, startup_url, new_tab_mode, new_tab_url) = {
-            let s = self.shared.settings.borrow();
-            (
-                s.startup_mode,
-                s.startup_url.clone(),
-                s.new_tab_mode,
-                s.new_tab_url.clone(),
-            )
-        };
-        // After an update the tabs come back whatever the startup mode is.
-        let after_update = std::env::args_os().any(|a| a == sb_setup::RESTORE_ARG);
-        let restored = if after_update && self.try_restore_session() {
-            true
-        } else if !self.shared.cfg.no_restore {
-            match startup_mode {
-                StartupMode::Continue => self.try_restore_session(),
-                StartupMode::CustomUrl => {
-                    if self.shared.cfg.initial_urls.is_empty()
-                        && validate_http_url(&startup_url).is_ok()
-                    {
-                        let active_id = self.tabs.borrow().active_id();
-                        self.navigate_stored_url(active_id, TabKind::Web, startup_url);
-                        true
-                    } else {
-                        false
+        if is_initial {
+            // Apply startup mode (Continue / NewTab / CustomUrl) unless SIMPLEBROWSER_NO_RESTORE=1.
+            let (startup_mode, startup_url, new_tab_mode, new_tab_url) = {
+                let s = self.shared.settings.borrow();
+                (
+                    s.startup_mode,
+                    s.startup_url.clone(),
+                    s.new_tab_mode,
+                    s.new_tab_url.clone(),
+                )
+            };
+            // After an update the tabs come back whatever the startup mode is.
+            let after_update = std::env::args_os().any(|a| a == sb_setup::RESTORE_ARG);
+            let restored = if after_update && self.try_restore_session() {
+                true
+            } else if !self.shared.cfg.no_restore {
+                match startup_mode {
+                    StartupMode::Continue => self.try_restore_session(),
+                    StartupMode::CustomUrl => {
+                        if self.shared.cfg.initial_urls.is_empty()
+                            && validate_http_url(&startup_url).is_ok()
+                        {
+                            let active_id = self.tabs.borrow().active_id();
+                            self.navigate_stored_url(active_id, TabKind::Web, startup_url);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    StartupMode::NewTab => {
+                        if self.shared.cfg.initial_urls.is_empty()
+                            && new_tab_mode == NewTabMode::CustomUrl
+                            && validate_http_url(&new_tab_url).is_ok()
+                        {
+                            let active_id = self.tabs.borrow().active_id();
+                            self.navigate_stored_url(active_id, TabKind::Web, new_tab_url);
+                            true
+                        } else {
+                            false
+                        }
                     }
                 }
-                StartupMode::NewTab => {
-                    if self.shared.cfg.initial_urls.is_empty()
-                        && new_tab_mode == NewTabMode::CustomUrl
-                        && validate_http_url(&new_tab_url).is_ok()
-                    {
-                        let active_id = self.tabs.borrow().active_id();
-                        self.navigate_stored_url(active_id, TabKind::Web, new_tab_url);
-                        true
-                    } else {
-                        false
-                    }
-                }
-            }
-        } else {
-            false
-        };
+            } else {
+                false
+            };
 
-        // Open any URL(s) passed on the command line in addition to restored session tabs.
-        if !self.shared.cfg.initial_urls.is_empty() {
-            let urls = self.shared.cfg.initial_urls.clone();
-            for (idx, raw) in urls.into_iter().enumerate() {
-                if idx == 0 && !restored {
-                    let active_id = self.tabs.borrow().active_id();
-                    self.navigate_tab_raw(active_id, &raw);
-                } else {
-                    let prev_active = self.tabs.borrow().active_id();
-                    let new_id = self
-                        .tabs
-                        .borrow_mut()
-                        .open_tab_for_page(OpenPosition::End, true);
-                    self.hide_tab_view(prev_active, false);
-                    self.navigate_tab_raw(new_id, &raw);
+            // Open any URL(s) passed on the command line in addition to restored session tabs.
+            if !self.shared.cfg.initial_urls.is_empty() {
+                let urls = self.shared.cfg.initial_urls.clone();
+                for (idx, raw) in urls.into_iter().enumerate() {
+                    if idx == 0 && !restored {
+                        let active_id = self.tabs.borrow().active_id();
+                        self.navigate_tab_raw(active_id, &raw);
+                    } else {
+                        let prev_active = self.tabs.borrow().active_id();
+                        let new_id = self
+                            .tabs
+                            .borrow_mut()
+                            .open_tab_for_page(OpenPosition::End, true);
+                        self.hide_tab_view(prev_active, false);
+                        self.navigate_tab_raw(new_id, &raw);
+                    }
                 }
             }
         }
@@ -1936,15 +1966,17 @@ impl AppController {
             self.focus_address_bar();
         }
 
-        if !self.shared.script_queue.borrow().is_empty() {
-            self.shared.schedule_script_step(Duration::from_millis(100));
-        }
+        if is_initial {
+            if !self.shared.script_queue.borrow().is_empty() {
+                self.shared.schedule_script_step(Duration::from_millis(100));
+            }
 
-        // Replay any IPC launches that arrived before `parent_hwnd` was ready.
-        let early_forwards: Vec<ForwardedLaunch> =
-            self.shared.pending_forwarded.borrow_mut().drain(..).collect();
-        for launch in early_forwards {
-            self.handle_forwarded_launch(launch);
+            // Replay any IPC launches that arrived before `parent_hwnd` was ready.
+            let early_forwards: Vec<ForwardedLaunch> =
+                self.shared.pending_forwarded.borrow_mut().drain(..).collect();
+            for launch in early_forwards {
+                self.handle_forwarded_launch(launch);
+            }
         }
     }
 
@@ -2613,6 +2645,7 @@ impl AppController {
         self.sync_popup_ui_flags();
         match action {
             MenuAction::NewTab => self.cmd_new_tab(),
+            MenuAction::NewWindow => self.cmd_new_window(),
             MenuAction::History => self.cmd_open_history(),
             MenuAction::Bookmarks => self.cmd_open_bookmarks(),
             MenuAction::ToggleBookmarkBar => self.cmd_toggle_bookmark_bar(),
@@ -2648,6 +2681,7 @@ impl AppController {
     fn handle_shortcut(self: &Rc<Self>, action: ShortcutAction) {
         match action {
             ShortcutAction::NewTab => self.cmd_new_tab(),
+            ShortcutAction::NewWindow => self.cmd_new_window(),
             ShortcutAction::CloseActiveTab => {
                 let id = self.tabs.borrow().active_id();
                 self.cmd_close_tab(id);
@@ -3539,6 +3573,38 @@ impl AppController {
             }
         }
         self.enqueue_shortcut(action);
+    }
+
+    pub fn cmd_new_window(self: &Rc<Self>) {
+        if self.shared.exiting.get() {
+            return;
+        }
+        self.hide_popup();
+        let (pos, size) = match self
+            .parent_hwnd
+            .get()
+            .and_then(window_ops::cascaded_placement_from_hwnd)
+        {
+            Some((pos, size)) => (Some(pos), Some(size)),
+            None => (
+                self.shared.cfg.window_pos.map(|(x, y)| {
+                    (
+                        x + window_ops::NEW_WINDOW_CASCADE_PX,
+                        y + window_ops::NEW_WINDOW_CASCADE_PX,
+                    )
+                }),
+                self.shared.cfg.window_size,
+            ),
+        };
+        crate::open_browser_window(
+            &self.shared,
+            crate::MainWindowPlacement {
+                pos,
+                size,
+                no_activate: self.shared.cfg.no_activate,
+            },
+            false,
+        );
     }
 
     pub fn cmd_new_tab(self: &Rc<Self>) {
@@ -5753,6 +5819,14 @@ impl AppController {
                 self.cmd_new_tab();
                 self.schedule_script_step(Duration::ZERO);
             }
+            ScriptCommand::NewWindow => {
+                self.cmd_new_window();
+                self.schedule_script_step(Duration::ZERO);
+            }
+            ScriptCommand::FocusWindow(id) => {
+                self.shared.mark_window_active(id);
+                self.schedule_script_step(Duration::ZERO);
+            }
             ScriptCommand::Navigate(raw) => {
                 self.cmd_navigate(&raw);
                 self.schedule_script_step(Duration::ZERO);
@@ -6340,11 +6414,13 @@ impl AppController {
         );
         let settings_json = Some(self.format_settings_dump_json());
         let downloads_json = Some(self.format_downloads_dump_json());
+        let windows = self.shared.window_dump_list();
         let line = {
             let tabs = self.tabs.borrow();
             format_dump_json_line(&DumpContext {
                 label,
                 tabs: &tabs,
+                windows: &windows,
                 browser_pids: &browser_pids,
                 ram: &ram,
                 fullscreen,
@@ -7497,6 +7573,7 @@ fn plan_session_restore(
 fn parse_menu_action_name(name: &str) -> Option<MenuAction> {
     match name {
         "new-tab" | "new_tab" | "newtab" => Some(MenuAction::NewTab),
+        "new-window" | "new_window" | "newwindow" => Some(MenuAction::NewWindow),
         "history" | "historik" => Some(MenuAction::History),
         "bookmarks" | "bokmarken" => Some(MenuAction::Bookmarks),
         "toggle-bookmark-bar" | "toggle_bookmark_bar" | "bookmark-bar" => {

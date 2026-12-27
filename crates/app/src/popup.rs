@@ -64,8 +64,8 @@ const SUGGESTIONS_MIN_WIDTH_LOGICAL: f32 = 280.0;
 const SUGGESTIONS_MAX_WIDTH_LOGICAL: f32 = 760.0;
 
 const MENU_WIDTH_LOGICAL: f32 = 276.0;
-/// 12px padding + 9*32px items + 34px zoom row + 3*9px dividers = 361px.
-const MENU_HEIGHT_LOGICAL: f32 = 361.0;
+/// 12px padding + 10*32px items + 34px zoom row + 3*9px dividers = 393px.
+const MENU_HEIGHT_LOGICAL: f32 = 393.0;
 
 const POPUP_GAP_LOGICAL: f32 = 4.0;
 const MONITOR_EDGE_MARGIN_LOGICAL: f32 = 4.0;
@@ -101,6 +101,7 @@ pub struct PopupAnchor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuAction {
     NewTab,
+    NewWindow,
     History,
     Bookmarks,
     ToggleBookmarkBar,
@@ -1370,6 +1371,7 @@ impl PopupController {
         };
 
         popup.on_menu_new_tab(wire_menu(MenuAction::NewTab, true));
+        popup.on_menu_new_window(wire_menu(MenuAction::NewWindow, true));
         popup.on_menu_history(wire_menu(MenuAction::History, true));
         popup.on_menu_bookmarks(wire_menu(MenuAction::Bookmarks, true));
         popup.on_menu_toggle_bookmark_bar(wire_menu(MenuAction::ToggleBookmarkBar, true));

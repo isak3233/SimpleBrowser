@@ -94,6 +94,86 @@ pub mod window_ops {
     };
     use windows_core::PCWSTR;
 
+    pub const NEW_WINDOW_CASCADE_PX: i32 = 32;
+    pub const MIN_WINDOW_WIDTH_LOGICAL: f64 = 500.0;
+    pub const MIN_WINDOW_HEIGHT_LOGICAL: f64 = 360.0;
+
+    /// Pure calculation for placing a new window opened from a source window:
+    /// same client size, shifted `offset` px right and down, kept strictly inside `work_area`
+    /// (`left, top, right, bottom`).
+    pub fn compute_cascaded_window_rect(
+        source_outer: (i32, i32, i32, i32),
+        source_client: (i32, i32),
+        work_area: (i32, i32, i32, i32),
+        offset: i32,
+    ) -> ((i32, i32), (u32, u32)) {
+        let (src_l, src_t, src_r, src_b) = source_outer;
+        let (work_l, work_t, work_r, work_b) = work_area;
+        let work_w = (work_r - work_l).max(1);
+        let work_h = (work_b - work_t).max(1);
+
+        let src_outer_w = (src_r - src_l).max(1);
+        let src_outer_h = (src_b - src_t).max(1);
+        let src_client_w = source_client.0.max(1);
+        let src_client_h = source_client.1.max(1);
+        let extra_w = (src_outer_w - src_client_w).max(0);
+        let extra_h = (src_outer_h - src_client_h).max(0);
+
+        let target_client_w = src_client_w.min((work_w - extra_w).max(1));
+        let target_client_h = src_client_h.min((work_h - extra_h).max(1));
+        let target_outer_w = target_client_w + extra_w;
+        let target_outer_h = target_client_h + extra_h;
+
+        let max_x = (work_r - target_outer_w).max(work_l);
+        let max_y = (work_b - target_outer_h).max(work_t);
+        let x = (src_l + offset).clamp(work_l, max_x);
+        let y = (src_t + offset).clamp(work_t, max_y);
+
+        ((x, y), (target_client_w as u32, target_client_h as u32))
+    }
+
+    /// Queries the source window's rect, client size, and monitor work area to compute the
+    /// cascaded `(outer_pos, inner_size)` for a new window on the same monitor.
+    pub fn cascaded_placement_from_hwnd(hwnd: isize) -> Option<((i32, i32), (u32, u32))> {
+        if hwnd == 0 {
+            return None;
+        }
+        let h = HWND(hwnd as *mut c_void);
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(h, &mut rect) }.is_err() {
+            return None;
+        }
+        let client = client_size(hwnd);
+        if client.0 <= 0 || client.1 <= 0 {
+            return None;
+        }
+        let monitor = unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) };
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !unsafe { GetMonitorInfoW(monitor, &mut mi) }.as_bool() {
+            return None;
+        }
+        let work = (
+            mi.rcWork.left,
+            mi.rcWork.top,
+            mi.rcWork.right,
+            mi.rcWork.bottom,
+        );
+        let source_outer = if is_maximized(hwnd) {
+            work
+        } else {
+            (rect.left, rect.top, rect.right, rect.bottom)
+        };
+        Some(compute_cascaded_window_rect(
+            source_outer,
+            client,
+            work,
+            NEW_WINDOW_CASCADE_PX,
+        ))
+    }
+
     #[derive(Debug, Clone, Copy)]
     pub struct SavedWindowPlacement {
         style: isize,
@@ -747,100 +827,77 @@ impl Drop for IpcClosingGuard {
     }
 }
 
-fn main() {
-    let cfg = LaunchConfig::from_env();
-    NO_ACTIVATE_MODE.store(cfg.no_activate, Ordering::Release);
-    let data_dir = memory::app_data_dir();
+#[derive(Debug, Clone, Copy)]
+pub struct MainWindowPlacement {
+    pub pos: Option<(i32, i32)>,
+    pub size: Option<(u32, u32)>,
+    pub no_activate: bool,
+}
 
-    // Enforce single instance per canonical data folder BEFORE initializing Slint/WebView2.
-    let (mut instance_guard, read_only) = match single_instance::acquire_or_forward(
-        &data_dir,
-        &cfg.initial_urls,
-        dispatch_forwarded_launch_from_ipc,
-    ) {
-        AcquireOutcome::Primary(guard) => (Some(guard), false),
-        AcquireOutcome::Forwarded => return,
-        AcquireOutcome::TimedOut { message } => {
-            eprintln!("{message}");
-            memory::log_ram_line(&format!("[single_instance] {message}"));
-            (None, true)
-        }
-    };
-    let _ipc_closing_guard = IpcClosingGuard;
+thread_local! {
+    static PENDING_MAIN_WINDOW: Cell<Option<MainWindowPlacement>> = const { Cell::new(None) };
+}
 
-    if read_only {
-        store::set_process_read_only(true);
-    } else {
-        memory::reset_ram_log();
+struct PendingMainWindowGuard;
+
+impl PendingMainWindowGuard {
+    fn enter(params: MainWindowPlacement) -> Self {
+        PENDING_MAIN_WINDOW.with(|c| c.set(Some(params)));
+        Self
     }
+}
 
-    let init_pos = cfg.window_pos;
-    let init_size = cfg.window_size;
-    let no_activate = cfg.no_activate;
+impl Drop for PendingMainWindowGuard {
+    fn drop(&mut self) {
+        let _ = PENDING_MAIN_WINDOW.try_with(|c| c.set(None));
+    }
+}
 
-    let mut selector = BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name(cfg.renderer.clone());
-
-    selector = selector.with_winit_window_attributes_hook(move |mut attrs| {
-        if crate::popup::is_popup_window(&attrs) {
-            return crate::popup::apply_popup_window_attributes(attrs);
-        }
-        if crate::twitch_hover::is_hover_window(&attrs) {
-            return crate::twitch_hover::apply_hover_window_attributes(attrs);
-        }
-        // Slint asks for a transparent window, where everything painted with GDI (the area of a
-        // starting video) is see-through down to the windows behind the browser.
-        attrs = attrs.with_transparent(false);
-        if let Some((x, y)) = init_pos {
-            attrs = attrs.with_position(PhysicalPosition::new(x, y));
-        }
-        if let Some((w, h)) = init_size {
-            attrs = attrs.with_inner_size(PhysicalSize::new(w, h));
-        } else {
-            attrs = attrs.with_inner_size(LogicalSize::new(1440.0_f64, 900.0_f64));
-        }
-        if no_activate {
-            attrs = attrs.with_active(false);
-        }
-        attrs
+fn finish_window_hwnd_setup(
+    ui: &MainWindow,
+    controller: &Rc<crate::app::AppController>,
+    hwnd: isize,
+    is_initial: bool,
+) {
+    window_ops::install_chrome(hwnd);
+    let ui_for_max = ui.as_weak();
+    window_ops::set_max_button_state_callback(hwnd, move |hovered, pressed| {
+        let ui_weak = ui_for_max.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_max_button_hovered(hovered);
+                ui.set_max_button_pressed(pressed);
+            }
+        });
     });
-
-    if let Err(err) = selector.select() {
-        eprintln!(
-            "Failed to initialize Slint winit+{} backend: {err}",
-            cfg.renderer
-        );
-        return;
+    controller.set_parent_hwnd(hwnd, is_initial);
+    if PENDING_RAISE.swap(false, Ordering::AcqRel) {
+        window_ops::bring_to_front(hwnd, NO_ACTIVATE_MODE.load(Ordering::Acquire));
     }
+}
 
+/// Creates, wires, shows, and configures a browser `MainWindow` (initial or secondary).
+pub fn open_browser_window(
+    shared: &Rc<SharedApp>,
+    placement: MainWindowPlacement,
+    is_initial: bool,
+) {
+    let _guard = PendingMainWindowGuard::enter(placement);
     let ui = MainWindow::new().expect("Failed to create MainWindow");
-    if read_only {
+    if shared.is_read_only() {
         ui.set_storage_error(slint::SharedString::from(READ_ONLY_NOTICE));
     }
 
-    let shared = SharedApp::new(AppConfig {
-        muted: cfg.muted,
-        no_activate: cfg.no_activate,
-        no_restore: cfg.no_restore,
-        read_only,
-        adblock_env_override: cfg.adblock_env_override,
-        suspend_env_override: cfg.suspend_env_override,
-        mpv_opts: cfg.mpv_opts,
-        initial_urls: cfg.initial_urls,
-        script: cfg.script,
-        script_log: cfg.script_log,
-    });
-    shared.start_adblock_background_updater();
-
-    let controller = shared.create_window(ui.as_weak());
+    let controller = shared.create_window(ui.clone_strong());
     let ctrl_weak = Rc::downgrade(&controller);
 
     // Sync initial NewTab + RAM state immediately (0 WebView2 processes at startup).
     controller.sync_ui(true);
     let initial_snapshot = memory::sample();
     shared.apply_ram_snapshot(&initial_snapshot);
-    memory::log_ram_line(&initial_snapshot.format_log_line(0));
+    if is_initial {
+        memory::log_ram_line(&initial_snapshot.format_log_line(0));
+    }
 
     // Gate window closing with an in-page confirmation bar if downloads are actively running.
     {
@@ -858,7 +915,7 @@ fn main() {
         });
     }
 
-    // Winit window events: resize, DPI, move, and Slint-side keyboard shortcuts.
+    // Winit window events: resize, DPI, move, focus, and Slint-side keyboard shortcuts.
     {
         let ctrl_weak = ctrl_weak.clone();
         let ui_weak = ui.as_weak();
@@ -1104,12 +1161,41 @@ fn main() {
         });
     }
 
-    // Obtain Win32 HWND once winit creates the window inside ui.run().
-    {
+    if let Err(err) = ui.show() {
+        eprintln!("Failed to show MainWindow: {err}");
+        return;
+    }
+
+    // Extract Win32 HWND synchronously if winit already created the window (true for windows
+    // opened while the event loop is running); otherwise await creation asynchronously.
+    let sync_hwnd = ui
+        .window()
+        .with_winit_window(|winit_win| {
+            if let Some((x, y)) = placement.pos {
+                winit_win.set_outer_position(PhysicalPosition::new(x, y));
+            }
+            if let Some((w, h)) = placement.size {
+                let _ = winit_win.request_inner_size(PhysicalSize::new(w, h));
+            }
+            match winit_win.window_handle() {
+                Ok(handle) => match handle.as_raw() {
+                    RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
+                    _ => None,
+                },
+                Err(_) => None,
+            }
+        })
+        .flatten();
+
+    drop(_guard);
+
+    if let Some(hwnd) = sync_hwnd {
+        finish_window_hwnd_setup(&ui, &controller, hwnd, is_initial);
+    } else {
         let ui_weak = ui.as_weak();
         let ctrl_weak = ctrl_weak.clone();
-        let window_pos = cfg.window_pos;
-        let window_size = cfg.window_size;
+        let window_pos = placement.pos;
+        let window_size = placement.size;
 
         slint::spawn_local(async move {
             let Some(ui) = ui_weak.upgrade() else {
@@ -1146,29 +1232,110 @@ fn main() {
 
             drop(winit_win);
 
-            window_ops::install_chrome(hwnd);
-            let ui_for_max = ui.as_weak();
-            window_ops::set_max_button_state_callback(hwnd, move |hovered, pressed| {
-                let ui_weak = ui_for_max.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(ui) = ui_weak.upgrade() {
-                        ui.set_max_button_hovered(hovered);
-                        ui.set_max_button_pressed(pressed);
-                    }
-                });
-            });
             if let Some(controller) = ctrl_weak.upgrade() {
-                controller.set_parent_hwnd(hwnd);
-            }
-            if PENDING_RAISE.swap(false, Ordering::AcqRel) {
-                window_ops::bring_to_front(hwnd, NO_ACTIVATE_MODE.load(Ordering::Acquire));
+                finish_window_hwnd_setup(&ui, &controller, hwnd, is_initial);
             }
         })
-        .expect("Failed to spawn Slint startup task");
+        .expect("Failed to spawn Slint window setup task");
     }
 
     // Registry in SharedApp is the sole strong owner of AppController from now on.
     drop(controller);
+}
+
+fn main() {
+    let cfg = LaunchConfig::from_env();
+    NO_ACTIVATE_MODE.store(cfg.no_activate, Ordering::Release);
+    let data_dir = memory::app_data_dir();
+
+    // Enforce single instance per canonical data folder BEFORE initializing Slint/WebView2.
+    let (mut instance_guard, read_only) = match single_instance::acquire_or_forward(
+        &data_dir,
+        &cfg.initial_urls,
+        dispatch_forwarded_launch_from_ipc,
+    ) {
+        AcquireOutcome::Primary(guard) => (Some(guard), false),
+        AcquireOutcome::Forwarded => return,
+        AcquireOutcome::TimedOut { message } => {
+            eprintln!("{message}");
+            memory::log_ram_line(&format!("[single_instance] {message}"));
+            (None, true)
+        }
+    };
+    let _ipc_closing_guard = IpcClosingGuard;
+
+    if read_only {
+        store::set_process_read_only(true);
+    } else {
+        memory::reset_ram_log();
+    }
+
+    let initial_placement = MainWindowPlacement {
+        pos: cfg.window_pos,
+        size: cfg.window_size,
+        no_activate: cfg.no_activate,
+    };
+
+    let mut selector = BackendSelector::new()
+        .backend_name("winit".into())
+        .renderer_name(cfg.renderer.clone());
+
+    selector = selector.with_winit_window_attributes_hook(move |mut attrs| {
+        if crate::popup::is_popup_window(&attrs) {
+            return crate::popup::apply_popup_window_attributes(attrs);
+        }
+        if crate::twitch_hover::is_hover_window(&attrs) {
+            return crate::twitch_hover::apply_hover_window_attributes(attrs);
+        }
+        // Slint asks for a transparent window, where everything painted with GDI (the area of a
+        // starting video) is see-through down to the windows behind the browser.
+        attrs = attrs
+            .with_transparent(false)
+            .with_min_inner_size(LogicalSize::new(
+                window_ops::MIN_WINDOW_WIDTH_LOGICAL,
+                window_ops::MIN_WINDOW_HEIGHT_LOGICAL,
+            ));
+        if let Some(params) = PENDING_MAIN_WINDOW.with(|c| c.get()) {
+            if let Some((x, y)) = params.pos {
+                attrs = attrs.with_position(PhysicalPosition::new(x, y));
+            }
+            if let Some((w, h)) = params.size {
+                attrs = attrs.with_inner_size(PhysicalSize::new(w, h));
+            } else {
+                attrs = attrs.with_inner_size(LogicalSize::new(1440.0_f64, 900.0_f64));
+            }
+            if params.no_activate {
+                attrs = attrs.with_active(false);
+            }
+        }
+        attrs
+    });
+
+    if let Err(err) = selector.select() {
+        eprintln!(
+            "Failed to initialize Slint winit+{} backend: {err}",
+            cfg.renderer
+        );
+        return;
+    }
+
+    let shared = SharedApp::new(AppConfig {
+        window_pos: cfg.window_pos,
+        window_size: cfg.window_size,
+        muted: cfg.muted,
+        no_activate: cfg.no_activate,
+        no_restore: cfg.no_restore,
+        read_only,
+        adblock_env_override: cfg.adblock_env_override,
+        suspend_env_override: cfg.suspend_env_override,
+        mpv_opts: cfg.mpv_opts,
+        initial_urls: cfg.initial_urls,
+        script: cfg.script,
+        script_log: cfg.script_log,
+    });
+    shared.start_adblock_background_updater();
+
+    open_browser_window(&shared, initial_placement, true);
 
     // 1-second periodic timer: RAM sampling, hidden-tab suspend check, mpv diagnostics.
     let periodic_timer = Timer::default();
@@ -1205,7 +1372,7 @@ fn main() {
     // Atomically mark the UI event loop live for incoming IPC forwards and dispatch early arrivals.
     IPC_GATE.mark_running(post_ipc_ticket_to_ui);
 
-    let _ = ui.run();
+    let _ = slint::run_event_loop();
 
     IPC_GATE.mark_closing();
     periodic_timer.stop();
@@ -1222,5 +1389,50 @@ fn main() {
         unsafe {
             let _ = TerminateProcess(GetCurrentProcess(), 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::window_ops::{NEW_WINDOW_CASCADE_PX, compute_cascaded_window_rect};
+
+    #[test]
+    fn cascaded_window_shifts_32_px_and_keeps_same_client_size() {
+        let work = (2560, 139, 4480, 1171);
+        let src_outer = (2660, 239, 4276, 1147); // client 1600x900 + frame 16x8
+        let (pos, size) =
+            compute_cascaded_window_rect(src_outer, (1600, 900), work, NEW_WINDOW_CASCADE_PX);
+        assert_eq!(size, (1600, 900));
+        assert_eq!(pos.0, 2692);
+        // 239 + 32 = 271; 271 + 908 = 1179 > 1171, so y clamps to 1171 - 908 = 263
+        assert_eq!(pos.1, 263);
+        assert!(pos.0 >= work.0 && pos.0 + size.0 as i32 + 16 <= work.2);
+        assert!(pos.1 >= work.1 && pos.1 + size.1 as i32 + 8 <= work.3);
+    }
+
+    #[test]
+    fn cascaded_window_stays_strictly_inside_secondary_monitor_work_area() {
+        let work = (2560, 139, 4480, 1219);
+        // Near right/bottom corner of DISPLAY1
+        let src_outer = (3460, 500, 4476, 1208); // client 1000x700 + frame 16x8
+        let (pos, size) =
+            compute_cascaded_window_rect(src_outer, (1000, 700), work, NEW_WINDOW_CASCADE_PX);
+        assert_eq!(size, (1000, 700));
+        assert_eq!(pos, (3464, 511));
+        assert!(pos.0 >= work.0);
+        assert!(pos.1 >= work.1);
+        assert!(pos.0 + 1016 <= work.2);
+        assert!(pos.1 + 708 <= work.3);
+    }
+
+    #[test]
+    fn cascaded_window_clamps_oversized_source_to_work_area() {
+        let work = (-1920, 0, 0, 1040);
+        let src_outer = (-1920, 0, 100, 1100);
+        let (pos, size) =
+            compute_cascaded_window_rect(src_outer, (2000, 1090), work, NEW_WINDOW_CASCADE_PX);
+        assert_eq!(pos, (-1920, 0));
+        assert!(size.0 as i32 <= 1920);
+        assert!(size.1 as i32 <= 1040);
     }
 }

@@ -3,6 +3,7 @@ use slint::winit_030::winit::keyboard::{Key, ModifiersState, NamedKey};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShortcutAction {
     NewTab,
+    NewWindow,
     CloseActiveTab,
     ReopenClosedTab,
     NextTab,
@@ -56,6 +57,7 @@ pub fn match_winit_shortcut(key: &Key, mods: ModifiersState) -> Option<ShortcutA
             let lower = ch.to_ascii_lowercase();
             match lower.as_str() {
                 "t" if ctrl && !alt && !shift => Some(ShortcutAction::NewTab),
+                "n" if ctrl && !alt && !shift => Some(ShortcutAction::NewWindow),
                 "t" if ctrl && !alt && shift => Some(ShortcutAction::ReopenClosedTab),
                 "w" if ctrl && !alt && !shift => Some(ShortcutAction::CloseActiveTab),
                 "l" if ctrl && !alt && !shift => Some(ShortcutAction::FocusAddress),
@@ -119,6 +121,7 @@ pub fn match_win32_shortcut(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Opti
         VK_NUMPAD0 if ctrl && !alt && !shift => Some(ShortcutAction::ZoomReset),
         b if b == u32::from(b'0') && ctrl && !alt && !shift => Some(ShortcutAction::ZoomReset),
         b if b == u32::from(b'T') && ctrl && !alt && !shift => Some(ShortcutAction::NewTab),
+        b if b == u32::from(b'N') && ctrl && !alt && !shift => Some(ShortcutAction::NewWindow),
         b if b == u32::from(b'T') && ctrl && !alt && shift => Some(ShortcutAction::ReopenClosedTab),
         b if b == u32::from(b'W') && ctrl && !alt && !shift => Some(ShortcutAction::CloseActiveTab),
         b if b == u32::from(b'L') && ctrl && !alt && !shift => Some(ShortcutAction::FocusAddress),
@@ -153,6 +156,30 @@ mod tests {
         assert_eq!(
             match_win32_shortcut(u32::from(b'T'), true, false, false),
             Some(ShortcutAction::NewTab)
+        );
+        assert_eq!(
+            match_win32_shortcut(u32::from(b'N'), true, false, false),
+            Some(ShortcutAction::NewWindow)
+        );
+        assert_eq!(
+            match_win32_shortcut(u32::from(b'N'), true, true, false),
+            None
+        );
+        assert_eq!(
+            match_win32_shortcut(u32::from(b'N'), false, false, false),
+            None
+        );
+        assert_eq!(
+            match_winit_shortcut(&Key::Character("n".into()), ModifiersState::CONTROL),
+            Some(ShortcutAction::NewWindow)
+        );
+        assert_eq!(
+            match_winit_shortcut(&Key::Character("N".into()), ModifiersState::CONTROL),
+            Some(ShortcutAction::NewWindow)
+        );
+        assert_eq!(
+            match_winit_shortcut(&Key::Character("n".into()), ModifiersState::empty()),
+            None
         );
         assert_eq!(
             match_win32_shortcut(u32::from(b'T'), true, true, false),
