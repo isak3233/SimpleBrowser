@@ -33,7 +33,7 @@ export component HoverCardWindow inherits Window {
             font-size: 14px;
             font-weight: 600;
             wrap: word-wrap;
-            max-height: 40px;
+            height: min(self.preferred-height, 40px);
             overflow: elide;
         }
 
@@ -45,7 +45,7 @@ export component HoverCardWindow inherits Window {
             font-weight: 400;
             line-height-factor: 1.18;
             wrap: word-wrap;
-            max-height: 40px;
+            height: min(self.preferred-height, 40px);
             overflow: elide;
         }
 
