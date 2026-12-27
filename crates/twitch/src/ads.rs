@@ -50,6 +50,11 @@ pub enum Event {
     Active(bool),
     /// A new channel or quality. Caller supplies its existing main line.
     Reset,
+    /// The player could not show the line of the last SwitchTo; it still shows
+    /// `shown`, which may be a line that has been closed since.
+    SwitchFailed {
+        shown: Line,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -168,6 +173,10 @@ impl AdSwitch {
     pub fn clean_window(&self) -> Duration {
         self.clean_window
     }
+    /// An ad break of the main line is going on.
+    pub fn in_break(&self) -> bool {
+        self.in_break
+    }
 
     /// Recently closed lines (oldest first), then open lines. Durations accrue even in standby.
     pub fn backup_clean_times(&self) -> impl Iterator<Item = (Line, Duration)> + '_ {
@@ -202,6 +211,7 @@ impl AdSwitch {
                     }
                 }
             }
+            Event::SwitchFailed { shown } => self.switch_failed(shown, &mut out),
             Event::Observed { line, at, poll }
                 if self.state != State::Ended
                     && self.active_since.is_some_and(|start| at >= start)
@@ -427,6 +437,23 @@ impl AdSwitch {
         self.state = State::OnBackup(id);
         self.counters.switches += 1;
         self.failures = 0;
+    }
+
+    fn switch_failed(&mut self, shown: Line, out: &mut Vec<Command>) {
+        if self.playing == shown || self.state == State::Ended {
+            return;
+        }
+        if let Some(i) = self.backups.iter().position(|b| b.id == self.playing) {
+            self.close(i, out);
+        }
+        self.playing = shown;
+        self.counters.switches = self.counters.switches.saturating_sub(1);
+        self.state = if self.in_break {
+            State::Finding
+        } else {
+            State::Main
+        };
+        self.back_off(PollError::Network);
     }
 
     fn back_off(&mut self, error: PollError) {

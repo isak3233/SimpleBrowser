@@ -273,3 +273,67 @@ fn two_fresh_main_polls_required_after_error_and_old_ads() {
     assert_eq!(p.playing, main);
     assert!(p.machine.backup_clean_times().all(|(_, d)| d <= sec(8)));
 }
+
+#[test]
+fn a_line_that_gives_no_picture_is_dropped_and_another_one_is_tried() {
+    let mut m = AdSwitch::new(SwitchConfig::default());
+    let main = m.main_line();
+    let observe = |m: &mut AdSwitch, t: u64, line: Line, content: Content| {
+        m.handle(
+            sec(t),
+            Event::Observed {
+                line,
+                at: sec(t),
+                poll: edge(content),
+            },
+        )
+    };
+    let first = Line::Backup(1);
+    assert_eq!(
+        observe(&mut m, 0, main, Content::Ad),
+        [Command::OpenLine(first)]
+    );
+    assert_eq!(
+        observe(&mut m, 1, first, Content::Live),
+        [Command::SwitchTo(first)]
+    );
+    assert_eq!(
+        m.handle(sec(7), Event::SwitchFailed { shown: main }),
+        [Command::CloseLine(first), Command::GiveUp(main)]
+    );
+    assert_eq!(m.playing(), main);
+    assert_eq!(m.diagnostics().switches, 0);
+    // Not at once: a failed line backs off like any other error.
+    assert_eq!(observe(&mut m, 8, main, Content::Ad), []);
+    assert_eq!(
+        observe(&mut m, 11, main, Content::Ad),
+        [Command::OpenLine(Line::Backup(2))]
+    );
+    assert!(m.in_break());
+
+    // The player may show a line that was closed at the switch: the next clean
+    // one replaces it, and the break's end still brings main back.
+    observe(&mut m, 12, Line::Backup(2), Content::Live);
+    observe(&mut m, 13, Line::Backup(2), Content::Ad);
+    observe(&mut m, 14, main, Content::Ad);
+    observe(&mut m, 17, main, Content::Ad);
+    let third = Line::Backup(3);
+    assert_eq!(
+        observe(&mut m, 18, third, Content::Live),
+        [
+            Command::SwitchTo(third),
+            Command::CloseLine(Line::Backup(2))
+        ]
+    );
+    m.handle(
+        sec(20),
+        Event::SwitchFailed {
+            shown: Line::Backup(2),
+        },
+    );
+    observe(&mut m, 21, main, Content::Live);
+    let out = observe(&mut m, 22, main, Content::Live);
+    assert!(out.contains(&Command::ReturnToMain));
+    assert!(!m.in_break());
+    assert_eq!(m.playing(), main);
+}
