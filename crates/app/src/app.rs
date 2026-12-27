@@ -127,7 +127,7 @@ pub fn post_twitch_event_from_bg(event: TwitchEvent) {
 pub fn dispatch_forwarded_launch_on_ui(launch: ForwardedLaunch) -> bool {
     let ctrl = UI_CONTROLLER.with(|slot| slot.borrow().as_ref().and_then(RcWeak::upgrade));
     match ctrl {
-        Some(ctrl) if !ctrl.exiting.get() => {
+        Some(ctrl) if !ctrl.shared.exiting.get() => {
             ctrl.enqueue(AppEvent::ForwardedLaunch(launch));
             true
         }
@@ -139,7 +139,7 @@ pub fn dispatch_forwarded_launch_on_ui(launch: ForwardedLaunch) -> bool {
 pub fn is_exiting_on_ui() -> bool {
     UI_CONTROLLER
         .with(|slot| slot.borrow().as_ref().and_then(RcWeak::upgrade))
-        .is_none_or(|ctrl| ctrl.exiting.get())
+        .is_none_or(|ctrl| ctrl.shared.exiting.get())
 }
 
 pub struct AppConfig {
@@ -624,10 +624,8 @@ impl FullscreenState {
 }
 
 pub struct AppController {
-    updater: crate::update::Updater,
-    restart_for_update: Cell<bool>,
+    shared: Rc<SharedApp>,
     ui: Weak<MainWindow>,
-    cfg: AppConfig,
     parent_hwnd: Cell<Option<isize>>,
 
     // Pure state (never borrowed across WebView2 / mpv / Win32 calls!)
@@ -649,20 +647,11 @@ pub struct AppController {
     tab_model: Rc<VecModel<TabInfo>>,
     tab_model_attached: Cell<bool>,
 
-    // Phase 5 + Phase 4 BROWSER: local store, owned popup, settings, downloads & native page models
-    store: Rc<Store>,
+    // Owned popup and native page models
     popup: PopupController,
-    settings: RefCell<Settings>,
-    settings_writer: SettingsWriter,
     settings_feedback: RefCell<SettingsUiFeedback>,
     adblock_paused_model: Rc<VecModel<SharedString>>,
     adblock_paused_attached: Cell<bool>,
-    download_store: RefCell<DownloadStore>,
-    active_downloads: RefCell<HashMap<u64, ActiveDownloadEntry>>,
-    pending_save_dialogs: RefCell<HashMap<u64, PendingSaveDownload>>,
-    next_pending_save_id: Cell<u64>,
-    /// Views of closed tabs that still have a download; a tab id can occur more than once.
-    parked_download_webviews: RefCell<Vec<(i32, Rc<WebTab>)>>,
     downloads_model: Rc<VecModel<DownloadRow>>,
     downloads_model_attached: Cell<bool>,
     downloads_query: RefCell<String>,
@@ -672,17 +661,6 @@ pub struct AppController {
     downloads_ui_last_push: Cell<Option<Instant>>,
     close_confirm_visible: Cell<bool>,
     force_close_confirmed: Cell<bool>,
-    temp_clear_webview: RefCell<Option<Rc<WebTab>>>,
-    /// Like `temp_clear_webview`, for reading and deleting the twitch.tv cookies: one view per
-    /// job, so that jobs running at once cannot close each other's.
-    temp_cookie_webviews: RefCell<Vec<(u64, Rc<WebTab>)>>,
-    /// One at a time: the page costs a few hundred MB.
-    integrity_job: RefCell<Option<IntegrityJob>>,
-    integrity_gate: RefCell<twitch_integrity::Gate>,
-    next_integrity_job: Cell<u64>,
-    next_cookie_job: Cell<u64>,
-    /// "Logga ut även på twitch.tv" could not run yet: do it with the next web engine.
-    pending_cookie_logout: Cell<bool>,
     bookmark_bar_visible: Cell<bool>,
     bookmark_bar_model: Rc<VecModel<BookmarkItem>>,
     bookmark_bar_attached: Cell<bool>,
@@ -700,34 +678,55 @@ pub struct AppController {
     title_flush_timer: RefCell<Timer>,
     spa_visits: RefCell<SpaVisitCoalescer>,
     spa_visit_timer: RefCell<Timer>,
-    restore_guard_active: Cell<bool>,
-    restore_guard_timer: RefCell<Timer>,
     page_search_focus_seq: Cell<i32>,
-    pending_forwarded: RefCell<Vec<ForwardedLaunch>>,
-    exiting: Cell<bool>,
 
     // Native child-view instances (Rc cloned out or removed BEFORE calling into COM/mpv!)
+    blocked_ui_timer: RefCell<Timer>,
+    blocked_ui_timer_armed: Cell<bool>,
+    web_tabs: RefCell<HashMap<i32, Rc<WebTab>>>,
+    video_tabs: RefCell<HashMap<i32, Rc<MpvPlayer>>>,
+    twitch: Rc<TwitchController>,
+}
+
+struct SharedApp {
+    updater: crate::update::Updater,
+    restart_for_update: Cell<bool>,
+    cfg: AppConfig,
+    store: Rc<Store>,
+    settings: RefCell<Settings>,
+    settings_writer: SettingsWriter,
+    download_store: RefCell<DownloadStore>,
+    active_downloads: RefCell<HashMap<u64, ActiveDownloadEntry>>,
+    pending_save_dialogs: RefCell<HashMap<u64, PendingSaveDownload>>,
+    next_pending_save_id: Cell<u64>,
+    /// Views of closed tabs that still have a download; a tab id can occur more than once.
+    parked_download_webviews: RefCell<Vec<(i32, Rc<WebTab>)>>,
+    temp_clear_webview: RefCell<Option<Rc<WebTab>>>,
+    /// Like `temp_clear_webview`, for reading and deleting the twitch.tv cookies: one view per
+    /// job, so that jobs running at once cannot close each other's.
+    temp_cookie_webviews: RefCell<Vec<(u64, Rc<WebTab>)>>,
+    /// One at a time: the page costs a few hundred MB.
+    integrity_job: RefCell<Option<IntegrityJob>>,
+    integrity_gate: RefCell<twitch_integrity::Gate>,
+    next_integrity_job: Cell<u64>,
+    next_cookie_job: Cell<u64>,
+    /// "Logga ut även på twitch.tv" could not run yet: do it with the next web engine.
+    pending_cookie_logout: Cell<bool>,
+    restore_guard_active: Cell<bool>,
+    restore_guard_timer: RefCell<Timer>,
+    pending_forwarded: RefCell<Vec<ForwardedLaunch>>,
+    exiting: Cell<bool>,
     web_env: RefCell<Option<ICoreWebView2Environment>>,
     adblock_runtime: Rc<AdblockRuntime>,
     adblock_ready_cache: RefCell<Option<ReadyCacheInfo>>,
     /// Key of a cache that could not be loaded, so it is rebuilt only once.
     adblock_failed_key: Cell<Option<[u8; 32]>>,
     adblock_list_manager: RefCell<Option<AdblockListManager>>,
-    blocked_ui_timer: RefCell<Timer>,
-    blocked_ui_timer_armed: Cell<bool>,
-    web_tabs: RefCell<HashMap<i32, Rc<WebTab>>>,
-    video_tabs: RefCell<HashMap<i32, Rc<MpvPlayer>>>,
-    twitch: Rc<TwitchController>,
     account: Rc<TwitchAccount>,
-
-    // Reentrancy-safe event queue
     event_queue: RefCell<VecDeque<AppEvent>>,
     drain_scheduled: Cell<bool>,
     draining: Cell<bool>,
-
     shutdown_deadline: Cell<Option<Instant>>,
-
-    // Script runner state
     script_queue: RefCell<VecDeque<ScriptCommand>>,
     script_timer: RefCell<Timer>,
 }
@@ -789,11 +788,45 @@ impl AppController {
         }
 
         let updater = crate::update::Updater::new(&data_dir, cfg.read_only || cfg.no_activate || cfg.script.is_some(), settings.auto_update);
-        let controller = Rc::new(Self {
+        let shared = Rc::new(SharedApp {
             updater,
             restart_for_update: Cell::new(false),
-            ui,
             cfg,
+            store,
+            settings: RefCell::new(settings),
+            settings_writer,
+            download_store: RefCell::new(download_store),
+            active_downloads: RefCell::new(HashMap::new()),
+            pending_save_dialogs: RefCell::new(HashMap::new()),
+            next_pending_save_id: Cell::new(1),
+            parked_download_webviews: RefCell::new(Vec::new()),
+            temp_clear_webview: RefCell::new(None),
+            temp_cookie_webviews: RefCell::new(Vec::new()),
+            integrity_job: RefCell::new(None),
+            integrity_gate: RefCell::default(),
+            next_integrity_job: Cell::new(1),
+            next_cookie_job: Cell::new(1),
+            pending_cookie_logout: Cell::new(false),
+            restore_guard_active: Cell::new(false),
+            restore_guard_timer: RefCell::new(Timer::default()),
+            pending_forwarded: RefCell::new(Vec::new()),
+            exiting: Cell::new(false),
+            web_env: RefCell::new(None),
+            adblock_runtime,
+            adblock_ready_cache: RefCell::new(None),
+            adblock_failed_key: Cell::new(None),
+            adblock_list_manager: RefCell::new(None),
+            account,
+            event_queue: RefCell::new(VecDeque::new()),
+            drain_scheduled: Cell::new(false),
+            draining: Cell::new(false),
+            shutdown_deadline: Cell::new(None),
+            script_queue: RefCell::new(script_queue),
+            script_timer: RefCell::new(Timer::default()),
+        });
+        let controller = Rc::new(Self {
+            shared,
+            ui,
             parent_hwnd: Cell::new(None),
             tabs: RefCell::new(TabStore::new()),
             favicons: RefCell::new(HashMap::new()),
@@ -810,18 +843,10 @@ impl AppController {
             pending_chrome_scale: Cell::new(None),
             tab_model: Rc::new(VecModel::default()),
             tab_model_attached: Cell::new(false),
-            store,
             popup,
-            settings: RefCell::new(settings),
-            settings_writer,
             settings_feedback: RefCell::new(SettingsUiFeedback::default()),
             adblock_paused_model: Rc::new(VecModel::default()),
             adblock_paused_attached: Cell::new(false),
-            download_store: RefCell::new(download_store),
-            active_downloads: RefCell::new(HashMap::new()),
-            pending_save_dialogs: RefCell::new(HashMap::new()),
-            next_pending_save_id: Cell::new(1),
-            parked_download_webviews: RefCell::new(Vec::new()),
             downloads_model: Rc::new(VecModel::default()),
             downloads_model_attached: Cell::new(false),
             downloads_query: RefCell::new(String::new()),
@@ -831,13 +856,6 @@ impl AppController {
             downloads_ui_last_push: Cell::new(None),
             close_confirm_visible: Cell::new(false),
             force_close_confirmed: Cell::new(false),
-            temp_clear_webview: RefCell::new(None),
-            temp_cookie_webviews: RefCell::new(Vec::new()),
-            integrity_job: RefCell::new(None),
-            integrity_gate: RefCell::default(),
-            next_integrity_job: Cell::new(1),
-            next_cookie_job: Cell::new(1),
-            pending_cookie_logout: Cell::new(false),
             bookmark_bar_visible: Cell::new(bookmark_bar_visible),
             bookmark_bar_model: Rc::new(VecModel::default()),
             bookmark_bar_attached: Cell::new(false),
@@ -855,28 +873,12 @@ impl AppController {
             title_flush_timer: RefCell::new(Timer::default()),
             spa_visits: RefCell::new(SpaVisitCoalescer::default()),
             spa_visit_timer: RefCell::new(Timer::default()),
-            restore_guard_active: Cell::new(false),
-            restore_guard_timer: RefCell::new(Timer::default()),
             page_search_focus_seq: Cell::new(0),
-            pending_forwarded: RefCell::new(Vec::new()),
-            exiting: Cell::new(false),
-            web_env: RefCell::new(None),
-            adblock_runtime,
-            adblock_ready_cache: RefCell::new(None),
-            adblock_failed_key: Cell::new(None),
-            adblock_list_manager: RefCell::new(None),
             blocked_ui_timer: RefCell::new(Timer::default()),
             blocked_ui_timer_armed: Cell::new(false),
             web_tabs: RefCell::new(HashMap::new()),
             video_tabs: RefCell::new(HashMap::new()),
             twitch,
-            account,
-            event_queue: RefCell::new(VecDeque::new()),
-            drain_scheduled: Cell::new(false),
-            draining: Cell::new(false),
-            shutdown_deadline: Cell::new(None),
-            script_queue: RefCell::new(script_queue),
-            script_timer: RefCell::new(Timer::default()),
         });
 
         UI_CONTROLLER.with(|slot| {
@@ -895,19 +897,19 @@ impl AppController {
             ui.global::<crate::UpdateView>().on_action(move |action| {
                 if let Some(app) = weak.upgrade() {
                     match action.as_str() {
-                        "check" => app.updater.check(),
-                        "download" => app.updater.download(),
+                        "check" => app.shared.updater.check(),
+                        "download" => app.shared.updater.download(),
                         "restart" => app.handle_menu_action(MenuAction::Restart),
                         "dismiss" => app.show_update_notice(""),
                         "toggle" => {
-                            let on = !app.settings.borrow().auto_update;
+                            let on = !app.shared.settings.borrow().auto_update;
                             app.set_auto_update(on);
                         }
                         _ => {}
                     }
                 }
             });
-            ui.global::<crate::UpdateView>().set_automatic(controller.settings.borrow().auto_update);
+            ui.global::<crate::UpdateView>().set_automatic(controller.shared.settings.borrow().auto_update);
         }
 
         controller
@@ -999,10 +1001,10 @@ impl AppController {
     }
 
     pub fn start_adblock_background_updater(self: &Rc<Self>) {
-        if !self.adblock_runtime.is_enabled() {
+        if !self.shared.adblock_runtime.is_enabled() {
             return;
         }
-        if self.adblock_list_manager.borrow().is_some() {
+        if self.shared.adblock_list_manager.borrow().is_some() {
             return;
         }
         let manager = AdblockListManager::start(adblock_data_dir(), |ready| {
@@ -1013,11 +1015,11 @@ impl AppController {
                 }
             });
         });
-        *self.adblock_list_manager.borrow_mut() = Some(manager);
+        *self.shared.adblock_list_manager.borrow_mut() = Some(manager);
     }
 
     fn on_adblock_cache_ready(&self, ready: ReadyCacheInfo) {
-        *self.adblock_ready_cache.borrow_mut() = Some(ready.clone());
+        *self.shared.adblock_ready_cache.borrow_mut() = Some(ready.clone());
 
         // Only load the engine into UI memory if at least one loaded web tab currently exists.
         // When only native or unloaded restored tabs exist, keep RAM at baseline (~7 MB).
@@ -1027,7 +1029,7 @@ impl AppController {
         }
 
         let already_same = self
-            .adblock_runtime
+            .shared.adblock_runtime
             .engine()
             .is_some_and(|e| e.cache_key() == ready.cache_key);
         if already_same {
@@ -1040,14 +1042,14 @@ impl AppController {
     fn load_adblock_engine(&self, ready: &ReadyCacheInfo) {
         match AdblockEngine::load_from_cache(&ready.cache_path, ready.cache_key) {
             Ok(engine) => {
-                self.adblock_runtime.set_engine(Some(Rc::new(engine)));
+                self.shared.adblock_runtime.set_engine(Some(Rc::new(engine)));
             }
             Err(err) => {
                 memory::log_ram_line(&format!("[adblock] cache load failed: {err}"));
                 let _ = fs::remove_file(&ready.cache_path);
-                *self.adblock_ready_cache.borrow_mut() = None;
-                if self.adblock_failed_key.replace(Some(ready.cache_key)) != Some(ready.cache_key)
-                    && let Some(mgr) = self.adblock_list_manager.borrow().as_ref()
+                *self.shared.adblock_ready_cache.borrow_mut() = None;
+                if self.shared.adblock_failed_key.replace(Some(ready.cache_key)) != Some(ready.cache_key)
+                    && let Some(mgr) = self.shared.adblock_list_manager.borrow().as_ref()
                 {
                     mgr.request_rebuild();
                 }
@@ -1070,7 +1072,7 @@ impl AppController {
 
         // Apply startup mode (Continue / NewTab / CustomUrl) unless SIMPLEBROWSER_NO_RESTORE=1.
         let (startup_mode, startup_url, new_tab_mode, new_tab_url) = {
-            let s = self.settings.borrow();
+            let s = self.shared.settings.borrow();
             (
                 s.startup_mode,
                 s.startup_url.clone(),
@@ -1082,11 +1084,11 @@ impl AppController {
         let after_update = std::env::args_os().any(|a| a == sb_setup::RESTORE_ARG);
         let restored = if after_update && self.try_restore_session() {
             true
-        } else if !self.cfg.no_restore {
+        } else if !self.shared.cfg.no_restore {
             match startup_mode {
                 StartupMode::Continue => self.try_restore_session(),
                 StartupMode::CustomUrl => {
-                    if self.cfg.initial_urls.is_empty()
+                    if self.shared.cfg.initial_urls.is_empty()
                         && validate_http_url(&startup_url).is_ok()
                     {
                         let active_id = self.tabs.borrow().active_id();
@@ -1097,7 +1099,7 @@ impl AppController {
                     }
                 }
                 StartupMode::NewTab => {
-                    if self.cfg.initial_urls.is_empty()
+                    if self.shared.cfg.initial_urls.is_empty()
                         && new_tab_mode == NewTabMode::CustomUrl
                         && validate_http_url(&new_tab_url).is_ok()
                     {
@@ -1114,8 +1116,8 @@ impl AppController {
         };
 
         // Open any URL(s) passed on the command line in addition to restored session tabs.
-        if !self.cfg.initial_urls.is_empty() {
-            let urls = self.cfg.initial_urls.clone();
+        if !self.shared.cfg.initial_urls.is_empty() {
+            let urls = self.shared.cfg.initial_urls.clone();
             for (idx, raw) in urls.into_iter().enumerate() {
                 if idx == 0 && !restored {
                     let active_id = self.tabs.borrow().active_id();
@@ -1149,13 +1151,13 @@ impl AppController {
             self.focus_address_bar();
         }
 
-        if !self.script_queue.borrow().is_empty() {
+        if !self.shared.script_queue.borrow().is_empty() {
             self.schedule_script_step(Duration::from_millis(100));
         }
 
         // Replay any IPC launches that arrived before `parent_hwnd` was ready.
         let early_forwards: Vec<ForwardedLaunch> =
-            self.pending_forwarded.borrow_mut().drain(..).collect();
+            self.shared.pending_forwarded.borrow_mut().drain(..).collect();
         for launch in early_forwards {
             self.handle_forwarded_launch(launch);
         }
@@ -1170,11 +1172,11 @@ impl AppController {
     /// scripted quit, and `shutdown`). Hides and destroys the popup synchronously so Slint
     /// exits `ui.run()` immediately, and prevents any timer or callback from recreating it.
     pub fn begin_exit(&self) {
-        self.exiting.set(true);
+        self.shared.exiting.set(true);
         *self.pending_suggest_query.borrow_mut() = None;
-        *self.script_timer.borrow_mut() = Timer::default();
+        *self.shared.script_timer.borrow_mut() = Timer::default();
         *self.blocked_ui_timer.borrow_mut() = Timer::default();
-        *self.restore_guard_timer.borrow_mut() = Timer::default();
+        *self.shared.restore_guard_timer.borrow_mut() = Timer::default();
         *self.title_flush_timer.borrow_mut() = Timer::default();
         *self.spa_visit_timer.borrow_mut() = Timer::default();
         *self.downloads_ui_timer.borrow_mut() = Timer::default();
@@ -1235,7 +1237,7 @@ impl AppController {
 
     pub fn focus_host(&self) {
         if let Some(hwnd) = self.parent_hwnd.get() {
-            window_ops::focus_host(hwnd, self.cfg.no_activate);
+            window_ops::focus_host(hwnd, self.shared.cfg.no_activate);
         }
     }
 
@@ -1255,11 +1257,11 @@ impl AppController {
     }
 
     pub fn enqueue(self: &Rc<Self>, event: AppEvent) {
-        if self.exiting.get() {
+        if self.shared.exiting.get() {
             return;
         }
-        self.event_queue.borrow_mut().push_back(event);
-        if !self.drain_scheduled.replace(true) {
+        self.shared.event_queue.borrow_mut().push_back(event);
+        if !self.shared.drain_scheduled.replace(true) {
             // Weak: a timer still pending at exit must not be what keeps the controller alive.
             let weak = Rc::downgrade(self);
             Timer::single_shot(Duration::ZERO, move || {
@@ -1271,35 +1273,35 @@ impl AppController {
     }
 
     pub fn drain_events(self: &Rc<Self>) {
-        self.drain_scheduled.set(false);
-        if self.exiting.get() {
-            self.event_queue.borrow_mut().clear();
+        self.shared.drain_scheduled.set(false);
+        if self.shared.exiting.get() {
+            self.shared.event_queue.borrow_mut().clear();
             return;
         }
-        if self.draining.replace(true) {
+        if self.shared.draining.replace(true) {
             return;
         }
 
         loop {
-            if self.exiting.get() {
-                self.event_queue.borrow_mut().clear();
+            if self.shared.exiting.get() {
+                self.shared.event_queue.borrow_mut().clear();
                 break;
             }
-            let next = self.event_queue.borrow_mut().pop_front();
+            let next = self.shared.event_queue.borrow_mut().pop_front();
             let Some(ev) = next else {
                 break;
             };
             self.handle_event(ev);
         }
 
-        self.draining.set(false);
-        if !self.exiting.get() {
-            self.account.sync();
+        self.shared.draining.set(false);
+        if !self.shared.exiting.get() {
+            self.shared.account.sync();
             self.check_integrity_job();
         }
-        if !self.exiting.get()
-            && !self.event_queue.borrow().is_empty()
-            && !self.drain_scheduled.replace(true)
+        if !self.shared.exiting.get()
+            && !self.shared.event_queue.borrow().is_empty()
+            && !self.shared.drain_scheduled.replace(true)
         {
             // Weak: a timer still pending at exit must not be what keeps the controller alive.
             let weak = Rc::downgrade(self);
@@ -1312,7 +1314,7 @@ impl AppController {
     }
 
     fn handle_event(self: &Rc<Self>, event: AppEvent) {
-        if self.exiting.get() {
+        if self.shared.exiting.get() {
             return;
         }
         match event {
@@ -1324,7 +1326,7 @@ impl AppController {
             }
             AppEvent::Account(ev) => {
                 let active = self.tabs.borrow().active_id();
-                let actions = self.account.handle(ev, active);
+                let actions = self.shared.account.handle(ev, active);
                 self.apply_account_actions(actions);
             }
             AppEvent::Shortcut(action) => self.handle_shortcut(action),
@@ -1398,7 +1400,7 @@ impl AppController {
 
     fn handle_forwarded_launch(self: &Rc<Self>, launch: ForwardedLaunch) {
         let Some(hwnd) = self.parent_hwnd.get() else {
-            self.pending_forwarded.borrow_mut().push(launch);
+            self.shared.pending_forwarded.borrow_mut().push(launch);
             return;
         };
 
@@ -1420,7 +1422,7 @@ impl AppController {
             self.relayout(true, None);
             self.schedule_session_save();
         }
-        window_ops::bring_to_front(hwnd, self.cfg.no_activate);
+        window_ops::bring_to_front(hwnd, self.shared.cfg.no_activate);
     }
 
     fn apply_account_actions(self: &Rc<Self>, actions: Vec<AccountAction>) {
@@ -1457,7 +1459,7 @@ impl AppController {
             .tabs
             .borrow_mut()
             .open_tab_for_page(OpenPosition::End, true);
-        self.account.login_tab_opened(new_id);
+        self.shared.account.login_tab_opened(new_id);
         self.hide_tab_view(prev_active, false);
         self.navigate_tab_to_web(new_id, url, true, true);
     }
@@ -1471,14 +1473,14 @@ impl AppController {
             .values()
             .next()
             .cloned()
-            .or_else(|| self.parked_download_webviews.borrow().first().map(|(_, wv)| Rc::clone(wv)));
+            .or_else(|| self.shared.parked_download_webviews.borrow().first().map(|(_, wv)| Rc::clone(wv)));
         if let Some(wv) = existing {
             return Some((wv, None));
         }
         let temp = self.create_hidden_webview().ok()?;
-        let job = self.next_cookie_job.get();
-        self.next_cookie_job.set(job + 1);
-        self.temp_cookie_webviews
+        let job = self.shared.next_cookie_job.get();
+        self.shared.next_cookie_job.set(job + 1);
+        self.shared.temp_cookie_webviews
             .borrow_mut()
             .push((job, Rc::clone(&temp)));
         Some((temp, Some(job)))
@@ -1489,7 +1491,7 @@ impl AppController {
             return;
         };
         let view = {
-            let mut views = self.temp_cookie_webviews.borrow_mut();
+            let mut views = self.shared.temp_cookie_webviews.borrow_mut();
             let index = views.iter().position(|(id, _)| *id == job);
             index.map(|i| views.swap_remove(i))
         };
@@ -1500,8 +1502,8 @@ impl AppController {
     /// Deletes the twitch.tv cookies of the web profile.
     fn clear_twitch_cookies(self: &Rc<Self>) {
         let Some((wv, temp)) = self.cookie_view() else {
-            self.pending_cookie_logout.set(true);
-            self.account.web_cookies_cleared(Err(()));
+            self.shared.pending_cookie_logout.set(true);
+            self.shared.account.web_cookies_cleared(Err(()));
             return;
         };
         let weak = Rc::downgrade(self);
@@ -1553,20 +1555,20 @@ impl AppController {
     /// Something the user's web session does needs a token. `clicked`: the user asked for it.
     fn need_integrity(self: &Rc<Self>, login: String, clicked: bool) {
         // The one under way answers everyone.
-        if self.integrity_job.borrow().is_some() {
+        if self.shared.integrity_job.borrow().is_some() {
             return;
         }
         let ready = self.twitch.has_integrity();
         let may_start = self.twitch.has_web_session()
             && self.twitch.has_any_tabs()
-            && self.integrity_gate.borrow().may_start(Instant::now(), clicked);
+            && self.shared.integrity_gate.borrow().may_start(Instant::now(), clicked);
         if ready || !may_start {
             self.enqueue(AppEvent::IntegrityDone { ok: ready });
             return;
         }
-        let id = self.next_integrity_job.get();
-        self.next_integrity_job.set(id + 1);
-        *self.integrity_job.borrow_mut() = Some(IntegrityJob {
+        let id = self.shared.next_integrity_job.get();
+        self.shared.next_integrity_job.set(id + 1);
+        *self.shared.integrity_job.borrow_mut() = Some(IntegrityJob {
             id,
             view: None,
             deadline: Instant::now() + twitch_integrity::PAGE_TIMEOUT,
@@ -1577,7 +1579,7 @@ impl AppController {
     }
 
     fn is_integrity_job(&self, job: u64) -> bool {
-        self.integrity_job.borrow().as_ref().is_some_and(|j| j.id == job)
+        self.shared.integrity_job.borrow().as_ref().is_some_and(|j| j.id == job)
     }
 
     fn open_integrity_page(self: &Rc<Self>, job: u64, login: &str) {
@@ -1591,7 +1593,7 @@ impl AppController {
             if !self.is_integrity_job(job) {
                 return Some(());
             }
-            if let Some(j) = self.integrity_job.borrow_mut().as_mut() {
+            if let Some(j) = self.shared.integrity_job.borrow_mut().as_mut() {
                 j.view = Some(Rc::clone(&view));
             }
             twitch_integrity::listen(&view.core_webview(), move |integrity| {
@@ -1615,7 +1617,7 @@ impl AppController {
             .parent_hwnd
             .get()
             .ok_or_else(|| "fönstret är inte redo".to_string())?;
-        let shared_env = self.web_env.borrow().clone();
+        let shared_env = self.shared.web_env.borrow().clone();
         let view = WebTab::create(WebTabCreateParams {
             tab_id: -998,
             parent_hwnd: hwnd,
@@ -1629,8 +1631,8 @@ impl AppController {
             visible: false,
             focused: false,
             // The same browser arguments as the web tabs, which may join this environment.
-            muted: self.cfg.muted,
-            adblock: Rc::clone(&self.adblock_runtime),
+            muted: self.shared.cfg.muted,
+            adblock: Rc::clone(&self.shared.adblock_runtime),
             adblock_env_disabled: true,
             is_fullscreen: Rc::clone(&self.is_fullscreen_flag),
             // The address is a Twitch one and must not open a native page.
@@ -1645,7 +1647,7 @@ impl AppController {
             on_blocked_activity: Rc::new(|| {}),
         })?;
         view.set_muted(true)?;
-        let mut env = self.web_env.borrow_mut();
+        let mut env = self.shared.web_env.borrow_mut();
         if env.is_none() {
             *env = Some(view.environment());
         }
@@ -1663,7 +1665,7 @@ impl AppController {
             return;
         }
         self.twitch.set_integrity(integrity);
-        self.integrity_gate.borrow_mut().succeeded();
+        self.shared.integrity_gate.borrow_mut().succeeded();
         self.close_integrity_job();
         post_app_event_from_bg(|| AppEvent::IntegrityDone { ok: true });
     }
@@ -1671,7 +1673,7 @@ impl AppController {
     /// Closes the hidden page when its time is up or nothing can use its token any more.
     fn check_integrity_job(&self) {
         let Some((deadline, web_epoch)) = self
-            .integrity_job
+            .shared.integrity_job
             .borrow()
             .as_ref()
             .map(|j| (j.deadline, j.web_epoch))
@@ -1687,7 +1689,7 @@ impl AppController {
 
     fn end_integrity_job(&self, failed: bool) {
         if failed {
-            self.integrity_gate.borrow_mut().failed(Instant::now());
+            self.shared.integrity_gate.borrow_mut().failed(Instant::now());
         }
         self.close_integrity_job();
         post_app_event_from_bg(|| AppEvent::IntegrityDone { ok: false });
@@ -1695,7 +1697,7 @@ impl AppController {
 
     fn close_integrity_job(&self) {
         // Out of the slot before it drops: closing a view can pump messages.
-        let job = self.integrity_job.borrow_mut().take();
+        let job = self.shared.integrity_job.borrow_mut().take();
         drop(job);
         self.release_env_if_no_web_tabs();
     }
@@ -1706,7 +1708,7 @@ impl AppController {
             .parent_hwnd
             .get()
             .ok_or_else(|| "fönstret är inte redo".to_string())?;
-        let shared_env = self.web_env.borrow().clone();
+        let shared_env = self.shared.web_env.borrow().clone();
         let created = WebTab::create(WebTabCreateParams {
             tab_id: -999,
             parent_hwnd: hwnd,
@@ -1720,7 +1722,7 @@ impl AppController {
             visible: false,
             focused: false,
             muted: true,
-            adblock: Rc::clone(&self.adblock_runtime),
+            adblock: Rc::clone(&self.shared.adblock_runtime),
             adblock_env_disabled: true,
             is_fullscreen: Rc::clone(&self.is_fullscreen_flag),
             twitch_force_web: false,
@@ -1734,9 +1736,9 @@ impl AppController {
     fn handle_twitch_cookies_cleared(&self, result: Result<u32, ()>, temp: Option<u64>) {
         self.release_cookie_view(temp);
         if result.is_err() {
-            self.pending_cookie_logout.set(true);
+            self.shared.pending_cookie_logout.set(true);
         }
-        self.account.web_cookies_cleared(result);
+        self.shared.account.web_cookies_cleared(result);
     }
 
     fn apply_twitch_actions(self: &Rc<Self>, actions: Vec<TwitchAction>) {
@@ -1778,7 +1780,7 @@ impl AppController {
                         }
                         need_sync = true;
                     }
-                    if !self.cfg.read_only
+                    if !self.shared.cfg.read_only
                         && let Some((url, title)) = title_update
                     {
                         self.queue_title_update(tab_id, &url, title);
@@ -1958,12 +1960,12 @@ impl AppController {
             MenuAction::Settings => self.cmd_open_settings(),
             MenuAction::Restart | MenuAction::Exit => {
                 if action == MenuAction::Restart
-                    && let Some(why) = self.updater.blocker()
+                    && let Some(why) = self.shared.updater.blocker()
                 {
                     self.show_update_notice(why);
                     return;
                 }
-                self.restart_for_update.set(action == MenuAction::Restart);
+                self.shared.restart_for_update.set(action == MenuAction::Restart);
                 if !self.handle_window_close_request() {
                     return;
                 }
@@ -2115,7 +2117,7 @@ impl AppController {
                             // do not overwrite the previous URL's title in history.jsonl.
                         }
                         SpaTitleOutcome::NotPending => {
-                            if !self.cfg.read_only
+                            if !self.shared.cfg.read_only
                                 && let Some(recorded) = recorded_url
                                 && sanitize_http_url(&committed).as_deref()
                                     == Some(recorded.as_str())
@@ -2407,8 +2409,8 @@ impl AppController {
                         clean,
                         visit_title.clone(),
                     );
-                    if !self.cfg.read_only {
-                        self.store.record_visit(&visit_url, &visit_title);
+                    if !self.shared.cfg.read_only {
+                        self.shared.store.record_visit(&visit_url, &visit_title);
                     }
                 }
                 if clear_force_web
@@ -2686,9 +2688,9 @@ impl AppController {
                 .drain()
                 .map(|(_, v)| v)
                 .collect();
-            let parked = std::mem::take(&mut *self.parked_download_webviews.borrow_mut());
-            let temp_clear = self.temp_clear_webview.borrow_mut().take();
-            let temp_cookies = std::mem::take(&mut *self.temp_cookie_webviews.borrow_mut());
+            let parked = std::mem::take(&mut *self.shared.parked_download_webviews.borrow_mut());
+            let temp_clear = self.shared.temp_clear_webview.borrow_mut().take();
+            let temp_cookies = std::mem::take(&mut *self.shared.temp_cookie_webviews.borrow_mut());
             self.fail_all_active_downloads("WebView2-processen avslutades oväntat");
             self.hidden_since.borrow_mut().clear();
             self.suspend_pending.borrow_mut().clear();
@@ -2698,13 +2700,13 @@ impl AppController {
             drop(temp_clear);
             drop(temp_cookies);
             // Its page died with the process.
-            let integrity = self.integrity_job.borrow_mut().take();
+            let integrity = self.shared.integrity_job.borrow_mut().take();
             if integrity.is_some() {
                 drop(integrity);
-                self.integrity_gate.borrow_mut().failed(Instant::now());
+                self.shared.integrity_gate.borrow_mut().failed(Instant::now());
                 post_app_event_from_bg(|| AppEvent::IntegrityDone { ok: false });
             }
-            let env = self.web_env.borrow_mut().take();
+            let env = self.shared.web_env.borrow_mut().take();
             drop(env);
             self.drop_adblock_engine();
         } else {
@@ -2888,7 +2890,7 @@ impl AppController {
         self.hide_tab_view(prev_active, false);
 
         let custom_new_tab = {
-            let s = self.settings.borrow();
+            let s = self.shared.settings.borrow();
             if s.new_tab_mode == NewTabMode::CustomUrl
                 && validate_http_url(&s.new_tab_url).is_ok()
             {
@@ -2990,7 +2992,7 @@ impl AppController {
         match kind {
             TabKind::Web => {
                 if let Some(wv) = self.web_tabs.borrow().get(&id).cloned() {
-                    let _ = wv.set_muted(self.cfg.muted || muted);
+                    let _ = wv.set_muted(self.shared.cfg.muted || muted);
                 }
                 self.sync_ui(false);
             }
@@ -3003,7 +3005,7 @@ impl AppController {
                 }
             }
             TabKind::Video => {
-                let eff_muted = self.cfg.muted || muted;
+                let eff_muted = self.shared.cfg.muted || muted;
                 let player = self.video_tabs.borrow().get(&id).cloned();
                 let is_active = self.tabs.borrow().active_id() == id;
                 if let Some(player) = player {
@@ -3068,7 +3070,7 @@ impl AppController {
         self.clear_address_focus();
         self.sync_ui(true);
         self.maybe_unload_history();
-        if !self.cfg.no_activate {
+        if !self.shared.cfg.no_activate {
             let active_web = self
                 .tabs
                 .borrow()
@@ -3144,7 +3146,7 @@ impl AppController {
                     let bounds = self.current_content_bounds();
                     let _ = wv.set_bounds(bounds);
                     let _ = wv.set_visible(true);
-                    if !self.cfg.no_activate {
+                    if !self.shared.cfg.no_activate {
                         wv.focus();
                     }
 
@@ -3318,7 +3320,7 @@ impl AppController {
                 let player = self.video_tabs.borrow().get(&id).cloned();
                 if let Some(player) = player {
                     let tab_muted = self.tabs.borrow().get(id).is_some_and(|t| t.muted);
-                    let eff_muted = self.cfg.muted || tab_muted;
+                    let eff_muted = self.shared.cfg.muted || tab_muted;
                     let _ = player.set_mute(eff_muted);
                     if player.reload(&stream).is_ok() {
                         if let Some(t) = self.tabs.borrow_mut().get_mut(id) {
@@ -3363,7 +3365,7 @@ impl AppController {
     }
 
     pub fn cmd_toggle_adblock_site(self: &Rc<Self>) {
-        if !self.adblock_runtime.is_enabled() {
+        if !self.shared.adblock_runtime.is_enabled() {
             return;
         }
         let domain = {
@@ -3380,7 +3382,7 @@ impl AppController {
         let Some(domain) = domain else {
             return;
         };
-        let _ = self.adblock_runtime.toggle_domain(&domain);
+        let _ = self.shared.adblock_runtime.toggle_domain(&domain);
         self.sync_shield_ui();
         if self
             .tabs
@@ -3464,7 +3466,7 @@ impl AppController {
 
     /// Address-bar navigation. Every arm that navigates also ends "Öppna som webbsida".
     fn navigate_tab_raw(self: &Rc<Self>, tab_id: i32, raw: &str) {
-        let search_template = self.settings.borrow().effective_search_template().to_string();
+        let search_template = self.shared.settings.borrow().effective_search_template().to_string();
         match resolve_address_with_search(raw, &search_template) {
             AddressAction::Empty | AddressAction::Blocked => {
                 // Never execute javascript: or invalid simple: from address bar; restore URL.
@@ -3594,8 +3596,8 @@ impl AppController {
             self.title_writes
                 .borrow_mut()
                 .on_visit_recorded(tab_id, clean, title.clone());
-            if !self.cfg.read_only {
-                self.store.record_visit(&url, &title);
+            if !self.shared.cfg.read_only {
+                self.shared.store.record_visit(&url, &title);
             }
         }
         self.favicons.borrow_mut().remove(&tab_id);
@@ -3856,7 +3858,7 @@ impl AppController {
         let existing_player = self.video_tabs.borrow().get(&tab_id).cloned();
         if let Some(player) = existing_player {
             let tab_muted = self.tabs.borrow().get(tab_id).is_some_and(|t| t.muted);
-            let eff_muted = self.cfg.muted || tab_muted;
+            let eff_muted = self.shared.cfg.muted || tab_muted;
             let _ = player.set_mute(eff_muted);
             let bounds = self.current_content_bounds();
             if is_active {
@@ -3905,8 +3907,8 @@ impl AppController {
         };
         let bounds = self.current_content_bounds();
         let tab_muted = self.tabs.borrow().get(tab_id).is_some_and(|t| t.muted);
-        let muted = self.cfg.muted || tab_muted;
-        let mpv_opts = self.cfg.mpv_opts.clone();
+        let muted = self.shared.cfg.muted || tab_muted;
+        let mpv_opts = self.shared.cfg.mpv_opts.clone();
 
         // Create mpv with ZERO RefCell borrows held.
         match MpvPlayer::new(hwnd, bounds, muted, &mpv_opts) {
@@ -4011,7 +4013,7 @@ impl AppController {
         if let Some(wv) = existing {
             wv.set_twitch_force_web(force_twitch_web);
             let tab_muted = self.tabs.borrow().get(tab_id).is_some_and(|t| t.muted);
-            let _ = wv.set_muted(self.cfg.muted || tab_muted);
+            let _ = wv.set_muted(self.shared.cfg.muted || tab_muted);
             self.hidden_since.borrow_mut().remove(&tab_id);
             self.suspend_pending.borrow_mut().remove(&tab_id);
             self.suspend_retry_after.borrow_mut().remove(&tab_id);
@@ -4024,7 +4026,7 @@ impl AppController {
             } else if self.tabs.borrow().active_id() == tab_id {
                 let _ = wv.set_bounds(self.current_content_bounds());
                 let _ = wv.set_visible(true);
-                if !self.cfg.no_activate {
+                if !self.shared.cfg.no_activate {
                     wv.focus();
                 }
             }
@@ -4037,7 +4039,7 @@ impl AppController {
             return;
         };
 
-        let shared_env = self.web_env.borrow().clone();
+        let shared_env = self.shared.web_env.borrow().clone();
         self.ensure_adblock_engine();
         let bounds = self.current_content_bounds();
         let on_event = self.make_web_event_cb();
@@ -4056,9 +4058,9 @@ impl AppController {
             bounds,
             visible: false,
             focused: false,
-            muted: self.cfg.muted || tab_muted,
-            adblock: Rc::clone(&self.adblock_runtime),
-            adblock_env_disabled: self.cfg.adblock_env_override == Some(false),
+            muted: self.shared.cfg.muted || tab_muted,
+            adblock: Rc::clone(&self.shared.adblock_runtime),
+            adblock_env_disabled: self.shared.cfg.adblock_env_override == Some(false),
             is_fullscreen: Rc::clone(&self.is_fullscreen_flag),
             twitch_force_web: force_twitch_web,
             popup: false,
@@ -4083,14 +4085,14 @@ impl AppController {
 
                 // Store shared environment if this was the first web tab.
                 {
-                    let mut env_slot = self.web_env.borrow_mut();
+                    let mut env_slot = self.shared.web_env.borrow_mut();
                     if env_slot.is_none() {
                         *env_slot = Some(wv.environment());
                     }
                 }
 
                 // Apply configured default zoom level on new WebTab.
-                let default_zoom = self.settings.borrow().default_zoom_factor();
+                let default_zoom = self.shared.settings.borrow().default_zoom_factor();
                 let applied_zoom = if (default_zoom - 1.0).abs() > 0.005 {
                     wv.set_zoom_factor(default_zoom)
                 } else {
@@ -4115,7 +4117,7 @@ impl AppController {
                     let _ = wv.set_bounds(self.current_content_bounds());
                     let _ = wv.set_visible(true);
                     wv.set_memory_usage_low(false);
-                    if !self.cfg.no_activate {
+                    if !self.shared.cfg.no_activate {
                         wv.focus();
                     }
                 } else {
@@ -4277,10 +4279,10 @@ impl AppController {
             shared_env: Some(env),
             bounds,
             visible: activate,
-            focused: activate && !self.cfg.no_activate,
-            muted: self.cfg.muted || tab_muted,
-            adblock: Rc::clone(&self.adblock_runtime),
-            adblock_env_disabled: self.cfg.adblock_env_override == Some(false),
+            focused: activate && !self.shared.cfg.no_activate,
+            muted: self.shared.cfg.muted || tab_muted,
+            adblock: Rc::clone(&self.shared.adblock_runtime),
+            adblock_env_disabled: self.shared.cfg.adblock_env_override == Some(false),
             is_fullscreen: Rc::clone(&self.is_fullscreen_flag),
             twitch_force_web: false,
             popup: true,
@@ -4303,13 +4305,13 @@ impl AppController {
                 }
 
                 {
-                    let mut env_slot = self.web_env.borrow_mut();
+                    let mut env_slot = self.shared.web_env.borrow_mut();
                     if env_slot.is_none() {
                         *env_slot = Some(wv.environment());
                     }
                 }
 
-                let default_zoom = self.settings.borrow().default_zoom_factor();
+                let default_zoom = self.shared.settings.borrow().default_zoom_factor();
                 if (default_zoom - 1.0).abs() > 0.005 {
                     let applied = wv.set_zoom_factor(default_zoom);
                     if let Some(t) = self.tabs.borrow_mut().get_mut(new_id) {
@@ -4474,7 +4476,7 @@ impl AppController {
                 wv.set_memory_usage_low(false);
                 let _ = wv.set_bounds(bounds);
                 let _ = wv.set_visible(true);
-                if !self.cfg.no_activate {
+                if !self.shared.cfg.no_activate {
                     wv.focus();
                 }
             } else {
@@ -4493,7 +4495,7 @@ impl AppController {
             && tab_kind == Some(TabKind::Video)
         {
             let tab_muted = self.tabs.borrow().get(tab_id).is_some_and(|t| t.muted);
-            let eff_muted = self.cfg.muted || tab_muted;
+            let eff_muted = self.shared.cfg.muted || tab_muted;
             let _ = player.set_mute(eff_muted);
             player.show_and_resume(bounds);
             if let Some(t) = self.tabs.borrow_mut().get_mut(tab_id) {
@@ -4551,7 +4553,7 @@ impl AppController {
                 // closing/navigating the tab never kills an in-progress download.
                 // A blob: download reads from the page, so that page has to stay loaded.
                 wv.park(!self.has_blob_download_for_tab(tab_id));
-                self.parked_download_webviews.borrow_mut().push((tab_id, wv));
+                self.shared.parked_download_webviews.borrow_mut().push((tab_id, wv));
                 return;
             }
             drop(wv);
@@ -4560,17 +4562,17 @@ impl AppController {
     }
 
     fn ensure_adblock_engine(&self) {
-        if !self.adblock_runtime.is_enabled() || self.adblock_runtime.engine().is_some() {
+        if !self.shared.adblock_runtime.is_enabled() || self.shared.adblock_runtime.engine().is_some() {
             return;
         }
-        let Some(ready) = self.adblock_ready_cache.borrow().clone() else {
+        let Some(ready) = self.shared.adblock_ready_cache.borrow().clone() else {
             return;
         };
         self.load_adblock_engine(&ready);
     }
 
     fn drop_adblock_engine(&self) {
-        let had_engine = self.adblock_runtime.engine.borrow_mut().take().is_some();
+        let had_engine = self.shared.adblock_runtime.engine.borrow_mut().take().is_some();
         if had_engine {
             trim_process_memory();
         }
@@ -4578,15 +4580,15 @@ impl AppController {
 
     fn release_env_if_no_web_tabs(&self) {
         let should_release = self.web_tabs.borrow().is_empty()
-            && self.parked_download_webviews.borrow().is_empty()
-            && self.active_downloads.borrow().is_empty()
-            && self.pending_save_dialogs.borrow().is_empty()
-            && self.temp_clear_webview.borrow().is_none()
-            && self.temp_cookie_webviews.borrow().is_empty()
-            && self.integrity_job.borrow().is_none()
+            && self.shared.parked_download_webviews.borrow().is_empty()
+            && self.shared.active_downloads.borrow().is_empty()
+            && self.shared.pending_save_dialogs.borrow().is_empty()
+            && self.shared.temp_clear_webview.borrow().is_none()
+            && self.shared.temp_cookie_webviews.borrow().is_empty()
+            && self.shared.integrity_job.borrow().is_none()
             && !self.tabs.borrow().has_loaded_web_tabs();
         if should_release {
-            let env = self.web_env.borrow_mut().take();
+            let env = self.shared.web_env.borrow_mut().take();
             if env.is_some() {
                 drop(env);
                 memory::log_ram_line("[web] released last WebView2 tab and shared environment");
@@ -4601,8 +4603,8 @@ impl AppController {
     }
 
     pub fn install_ready_update(&self) {
-        let auto = self.settings.borrow().auto_update;
-        if let Err(e) = self.updater.install(self.restart_for_update.get(), auto) {
+        let auto = self.shared.settings.borrow().auto_update;
+        if let Err(e) = self.shared.updater.install(self.shared.restart_for_update.get(), auto) {
             memory::log_ram_line(&format!("[update] {e}"));
         }
     }
@@ -4623,8 +4625,8 @@ impl AppController {
     }
 
     fn set_auto_update(&self, on: bool) {
-        self.settings.borrow_mut().auto_update = on;
-        self.updater.auto(on);
+        self.shared.settings.borrow_mut().auto_update = on;
+        self.shared.updater.auto(on);
         if let Some(ui) = self.ui.upgrade() {
             ui.global::<crate::UpdateView>().set_automatic(on);
         }
@@ -4632,7 +4634,7 @@ impl AppController {
     }
 
     pub fn on_periodic_tick(self: &Rc<Self>, tick: u64) {
-        for status in self.updater.events.try_iter() {
+        for status in self.shared.updater.events.try_iter() {
             if let Some(ui) = self.ui.upgrade() {
                 if let Some(notice) = crate::update::show_status(&ui, status) {
                     self.show_update_notice(&notice);
@@ -4640,7 +4642,7 @@ impl AppController {
                 self.popup.update_menu_state(self.current_menu_state());
             }
         }
-        if self.exiting.get() {
+        if self.shared.exiting.get() {
             return;
         }
         let minimized = self
@@ -4660,13 +4662,13 @@ impl AppController {
         reap_teardowns();
 
         // Only runs when at least one download is active (zero work when idle).
-        if !self.active_downloads.borrow().is_empty() {
+        if !self.shared.active_downloads.borrow().is_empty() {
             self.reconcile_active_downloads();
         }
 
         let twitch_actions = self.twitch.on_periodic_tick(tick, self.parent_hwnd.get());
         self.apply_twitch_actions(twitch_actions);
-        self.account.sync();
+        self.shared.account.sync();
         self.check_integrity_job();
 
         // Sample RAM every 5 s, and never while minimized, to avoid scanning all processes at 1 Hz.
@@ -4693,9 +4695,9 @@ impl AppController {
     }
 
     fn effective_suspend_after(&self) -> Option<Duration> {
-        self.cfg
+        self.shared.cfg
             .suspend_env_override
-            .or_else(|| self.settings.borrow().suspend_duration())
+            .or_else(|| self.shared.settings.borrow().suspend_duration())
     }
 
     fn check_suspend_candidates(self: &Rc<Self>) {
@@ -4897,7 +4899,7 @@ impl AppController {
             ui.set_fullscreen(want_fs);
         }
         let mut saved = self.fullscreen.borrow_mut().saved_placement.take();
-        window_ops::set_fullscreen(hwnd, want_fs, &mut saved, self.cfg.no_activate);
+        window_ops::set_fullscreen(hwnd, want_fs, &mut saved, self.shared.cfg.no_activate);
         self.fullscreen.borrow_mut().saved_placement = saved;
         self.twitch.set_fullscreen_state(want_fs, Some(hwnd));
         self.relayout(true, None);
@@ -5044,7 +5046,7 @@ impl AppController {
             // Update star button ONLY on bookmarkable pages so startup NewTab never loads bookmarks.json.
             if let Some((bm_url, _)) = is_bookmarkable_tab(&active) {
                 ui.set_bookmarkable(true);
-                ui.set_bookmarked(self.store.is_bookmarked(&bm_url));
+                ui.set_bookmarked(self.shared.store.is_bookmarked(&bm_url));
             } else {
                 ui.set_bookmarkable(false);
                 ui.set_bookmarked(false);
@@ -5082,9 +5084,9 @@ impl AppController {
         };
 
         if let Some((tab_id, domain)) = active_web
-            && self.adblock_runtime.is_enabled()
+            && self.shared.adblock_runtime.is_enabled()
         {
-            let active = self.adblock_runtime.is_domain_active(&domain);
+            let active = self.shared.adblock_runtime.is_domain_active(&domain);
             let blocked = self
                 .web_tabs
                 .borrow()
@@ -5097,7 +5099,7 @@ impl AppController {
             ui.set_adblock_site(SharedString::from(domain.as_str()));
         } else {
             ui.set_adblock_visible(false);
-            ui.set_adblock_active(self.adblock_runtime.is_enabled());
+            ui.set_adblock_active(self.shared.adblock_runtime.is_enabled());
             ui.set_adblock_blocked_count(0);
             ui.set_adblock_site(SharedString::default());
         }
@@ -5124,22 +5126,22 @@ impl AppController {
     /// call again; the wait is shared.
     pub fn shutdown(&self) -> bool {
         let deadline = self
-            .shutdown_deadline
+            .shared.shutdown_deadline
             .get()
             .unwrap_or_else(|| Instant::now() + MPV_SHUTDOWN_WAIT);
-        self.shutdown_deadline.set(Some(deadline));
+        self.shared.shutdown_deadline.set(Some(deadline));
         self.begin_exit();
         // Cancel any active downloads and release all download COM pointers before tearing down WebView2.
         self.cancel_all_active_downloads_for_shutdown();
         // Flush pending SPA visits, coalesced title updates, settings, downloads, and latest session.
-        if !self.cfg.read_only {
+        if !self.shared.cfg.read_only {
             self.flush_pending_history_writes();
             self.save_session_now();
         }
-        self.settings_writer.shutdown();
-        self.download_store.borrow().shutdown();
-        self.store.shutdown();
-        if self.restore_guard_active.replace(false) && !self.cfg.read_only {
+        self.shared.settings_writer.shutdown();
+        self.shared.download_store.borrow().shutdown();
+        self.shared.store.shutdown();
+        if self.shared.restore_guard_active.replace(false) && !self.shared.cfg.read_only {
             let mut stable = RestoreGuardState::default();
             mark_restore_stable(&mut stable);
             save_restore_guard(&memory::app_data_dir(), &stable);
@@ -5164,20 +5166,20 @@ impl AppController {
             .drain()
             .map(|(_, v)| v)
             .collect();
-        let parked_views = std::mem::take(&mut *self.parked_download_webviews.borrow_mut());
-        let temp_clear = self.temp_clear_webview.borrow_mut().take();
-        let temp_cookies = std::mem::take(&mut *self.temp_cookie_webviews.borrow_mut());
+        let parked_views = std::mem::take(&mut *self.shared.parked_download_webviews.borrow_mut());
+        let temp_clear = self.shared.temp_clear_webview.borrow_mut().take();
+        let temp_cookies = std::mem::take(&mut *self.shared.temp_cookie_webviews.borrow_mut());
         drop(web_views);
         drop(parked_views);
         drop(temp_clear);
         drop(temp_cookies);
-        let integrity = self.integrity_job.borrow_mut().take();
+        let integrity = self.shared.integrity_job.borrow_mut().take();
         drop(integrity);
-        let env = self.web_env.borrow_mut().take();
+        let env = self.shared.web_env.borrow_mut().take();
         drop(env);
         self.drop_adblock_engine();
 
-        if let Some(mut mgr) = self.adblock_list_manager.borrow_mut().take() {
+        if let Some(mut mgr) = self.shared.adblock_list_manager.borrow_mut().take() {
             mgr.stop();
         }
         UI_CONTROLLER.with(|slot| {
@@ -5199,7 +5201,7 @@ impl AppController {
 
     fn schedule_script_step(self: &Rc<Self>, delay: Duration) {
         let this = Rc::clone(self);
-        self.script_timer
+        self.shared.script_timer
             .borrow()
             .start(TimerMode::SingleShot, delay, move || {
                 this.run_next_script_step();
@@ -5207,7 +5209,7 @@ impl AppController {
     }
 
     fn run_next_script_step(self: &Rc<Self>) {
-        let cmd = self.script_queue.borrow_mut().pop_front();
+        let cmd = self.shared.script_queue.borrow_mut().pop_front();
         let Some(cmd) = cmd else {
             return;
         };
@@ -5305,7 +5307,7 @@ impl AppController {
             }
             ScriptCommand::Resize(w, h) => {
                 if let Some(hwnd) = self.parent_hwnd.get() {
-                    window_ops::resize_window(hwnd, w as i32, h as i32, self.cfg.no_activate);
+                    window_ops::resize_window(hwnd, w as i32, h as i32, self.shared.cfg.no_activate);
                     self.relayout(true, None);
                 }
                 self.schedule_script_step(Duration::ZERO);
@@ -5452,7 +5454,7 @@ impl AppController {
                 if let Some(ui) = self.ui.upgrade() {
                     ui.invoke_set_address_typed(SharedString::from(text.as_str()));
                 }
-                self.store.ensure_history_loaded();
+                self.shared.store.ensure_history_loaded();
                 self.cmd_address_edited(&text);
                 self.schedule_script_step(Duration::ZERO);
             }
@@ -5581,7 +5583,7 @@ impl AppController {
             ScriptCommand::DownloadOpen(idx, confirm) => {
                 if let Some(id) = self.download_id_at(idx) {
                     let is_dangerous = self
-                        .download_store
+                        .shared.download_store
                         .borrow_mut()
                         .get(id as u64)
                         .is_some_and(DownloadItem::is_dangerous);
@@ -5632,21 +5634,21 @@ impl AppController {
                 self.schedule_script_step(Duration::ZERO);
             }
             ScriptCommand::BookmarkRename(idx, title) => {
-                let id = self.store.bookmarks().get(idx).map(|b| b.id as i32);
+                let id = self.shared.store.bookmarks().get(idx).map(|b| b.id as i32);
                 if let Some(id) = id {
                     self.cmd_bookmark_rename(id, &title);
                 }
                 self.schedule_script_step(Duration::ZERO);
             }
             ScriptCommand::BookmarkDelete(idx) => {
-                let id = self.store.bookmarks().get(idx).map(|b| b.id as i32);
+                let id = self.shared.store.bookmarks().get(idx).map(|b| b.id as i32);
                 if let Some(id) = id {
                     self.cmd_bookmark_delete(id);
                 }
                 self.schedule_script_step(Duration::ZERO);
             }
             ScriptCommand::BookmarkMove(idx, dir) => {
-                let id = self.store.bookmarks().get(idx).map(|b| b.id as i32);
+                let id = self.shared.store.bookmarks().get(idx).map(|b| b.id as i32);
                 if let Some(id) = id {
                     let delta = if dir == "up" { -1 } else { 1 };
                     self.cmd_bookmark_move(id, delta);
@@ -5670,13 +5672,13 @@ impl AppController {
                 self.schedule_script_step(Duration::ZERO);
             }
             ScriptCommand::FlushStore => {
-                if !self.cfg.read_only {
+                if !self.shared.cfg.read_only {
                     self.flush_pending_history_writes();
                 }
                 self.save_session_now();
-                self.settings_writer.flush();
-                self.download_store.borrow().flush();
-                self.store.flush();
+                self.shared.settings_writer.flush();
+                self.shared.download_store.borrow().flush();
+                self.shared.store.flush();
                 self.schedule_script_step(Duration::ZERO);
             }
             ScriptCommand::TwitchAccount(command) => {
@@ -5738,11 +5740,11 @@ impl AppController {
             .unwrap_or(0);
         let site_active = active_domain
             .as_deref()
-            .map(|d| self.adblock_runtime.is_domain_active(d))
-            .unwrap_or_else(|| self.adblock_runtime.is_enabled());
-        let engine_loaded = self.adblock_runtime.engine().is_some();
+            .map(|d| self.shared.adblock_runtime.is_domain_active(d))
+            .unwrap_or_else(|| self.shared.adblock_runtime.is_enabled());
+        let engine_loaded = self.shared.adblock_runtime.engine().is_some();
         let (cache_ready, list_count) = self
-            .adblock_ready_cache
+            .shared.adblock_ready_cache
             .borrow()
             .as_ref()
             .map(|c| (true, c.list_count))
@@ -5750,14 +5752,14 @@ impl AppController {
 
         let adblock_json = Some(
             serde_json::json!({
-                "enabled": self.adblock_runtime.is_enabled(),
+                "enabled": self.shared.adblock_runtime.is_enabled(),
                 "engine_loaded": engine_loaded,
                 "cache_ready": cache_ready,
                 "list_count": list_count,
                 "site": active_domain,
                 "site_active": site_active,
                 "blocked_count": active_blocked,
-                "paused_sites": self.adblock_runtime.disabled_sites_list(),
+                "paused_sites": self.shared.adblock_runtime.disabled_sites_list(),
             })
             .to_string(),
         );
@@ -5796,12 +5798,12 @@ impl AppController {
                 "popup_mode": popup_mode_str,
                 "popup_selected_index": self.popup.selected_index(),
                 "popup_suggestions_count": self.popup.suggestions_count(),
-                "history_loaded": self.store.is_history_loaded(),
-                "loaded_history_count": self.store.loaded_history_count(),
+                "history_loaded": self.shared.store.is_history_loaded(),
+                "loaded_history_count": self.shared.store.loaded_history_count(),
                 "history_rows_count": history_rows_count,
                 "bookmark_bar_visible": self.bookmark_bar_visible.get(),
                 "bookmarked": bookmarked,
-                "loaded_bookmark_count": self.store.loaded_bookmark_count(),
+                "loaded_bookmark_count": self.shared.store.loaded_bookmark_count(),
                 "chrome_height": chrome_height,
                 "zoom_percent": zoom_percent,
             })
@@ -5826,7 +5828,7 @@ impl AppController {
             })
         };
 
-        if let Some(path) = &self.cfg.script_log {
+        if let Some(path) = &self.shared.cfg.script_log {
             if let Err(err) = append_dump_line(path, &line) {
                 eprintln!("{err}");
             }
@@ -5955,13 +5957,13 @@ impl AppController {
             self.adblock_paused_model.set_vec(Vec::new());
         }
         if !address_focused && !on_history_page && !suggestions_open {
-            self.store.unload_history();
+            self.shared.store.unload_history();
             self.history_load_in_flight.set(None);
         }
     }
 
     fn request_history_load_with_refresh(&self) {
-        if self.exiting.get() || self.store.is_history_loaded() {
+        if self.shared.exiting.get() || self.shared.store.is_history_loaded() {
             return;
         }
         if self.history_load_in_flight.get().is_some() {
@@ -5970,7 +5972,7 @@ impl AppController {
         let load_gen = self.history_load_gen.get().wrapping_add(1).max(1);
         self.history_load_gen.set(load_gen);
         self.history_load_in_flight.set(Some(load_gen));
-        self.store.load_history_async(move |ok| {
+        self.shared.store.load_history_async(move |ok| {
             post_app_event_from_bg(move || AppEvent::HistoryLoadFinished { load_gen, ok });
         });
     }
@@ -5987,9 +5989,9 @@ impl AppController {
         let current_text = ui.get_address_text().to_string();
         if should_refresh_suggestions_after_load(
             ok,
-            self.exiting.get(),
+            self.shared.exiting.get(),
             self.is_fullscreen(),
-            self.store.is_history_loaded(),
+            self.shared.store.is_history_loaded(),
             address_focused,
             pending_query.as_deref(),
             &current_text,
@@ -6001,7 +6003,7 @@ impl AppController {
     }
 
     fn queue_title_update(self: &Rc<Self>, tab_id: i32, clean_url: &str, title: String) {
-        if self.cfg.read_only || self.exiting.get() {
+        if self.shared.cfg.read_only || self.shared.exiting.get() {
             return;
         }
         let _ = self
@@ -6012,7 +6014,7 @@ impl AppController {
     }
 
     fn arm_title_flush_timer(self: &Rc<Self>) {
-        if self.exiting.get() {
+        if self.shared.exiting.get() {
             self.title_flush_timer.borrow().stop();
             return;
         }
@@ -6030,13 +6032,13 @@ impl AppController {
     }
 
     fn flush_due_titles(self: &Rc<Self>) {
-        if self.exiting.get() {
+        if self.shared.exiting.get() {
             return;
         }
         let due = self.title_writes.borrow_mut().take_due(Instant::now());
-        if !self.cfg.read_only {
+        if !self.shared.cfg.read_only {
             for (url, title) in due {
-                self.store.update_title(&url, &title);
+                self.shared.store.update_title(&url, &title);
             }
         }
         self.arm_title_flush_timer();
@@ -6044,10 +6046,10 @@ impl AppController {
 
     fn flush_and_remove_tab_title(&self, tab_id: i32) {
         let flushed = self.title_writes.borrow_mut().flush_and_remove_tab(tab_id);
-        if !self.cfg.read_only
+        if !self.shared.cfg.read_only
             && let Some((url, title)) = flushed
         {
-            self.store.update_title(&url, &title);
+            self.shared.store.update_title(&url, &title);
         }
         if self.title_writes.borrow().next_deadline().is_none() {
             self.title_flush_timer.borrow().stop();
@@ -6055,7 +6057,7 @@ impl AppController {
     }
 
     fn arm_spa_visit_timer(self: &Rc<Self>) {
-        if self.exiting.get() {
+        if self.shared.exiting.get() {
             self.spa_visit_timer.borrow().stop();
             return;
         }
@@ -6073,7 +6075,7 @@ impl AppController {
     }
 
     fn flush_due_spa_visits(self: &Rc<Self>) {
-        if self.exiting.get() {
+        if self.shared.exiting.get() {
             return;
         }
         let due = self.spa_visits.borrow_mut().take_due(Instant::now());
@@ -6110,8 +6112,8 @@ impl AppController {
                 visit.clean_url,
                 visit.title.clone(),
             );
-            if !self.cfg.read_only {
-                self.store.record_visit(&visit.raw_url, &visit.title);
+            if !self.shared.cfg.read_only {
+                self.shared.store.record_visit(&visit.raw_url, &visit.title);
             }
         }
     }
@@ -6122,9 +6124,9 @@ impl AppController {
             self.commit_spa_visit(visit);
         }
         let pending_titles = self.title_writes.borrow_mut().flush_all();
-        if !self.cfg.read_only {
+        if !self.shared.cfg.read_only {
             for (url, title) in pending_titles {
-                self.store.update_title(&url, &title);
+                self.shared.store.update_title(&url, &title);
             }
         }
     }
@@ -6147,7 +6149,7 @@ impl AppController {
     }
 
     fn cmd_address_edited(&self, text: &str) {
-        if self.exiting.get() || self.is_fullscreen() {
+        if self.shared.exiting.get() || self.is_fullscreen() {
             *self.pending_suggest_query.borrow_mut() = None;
             self.hide_popup();
             return;
@@ -6163,10 +6165,10 @@ impl AppController {
     }
 
     fn show_suggestions_for_query(&self, query: &str, selected_index: i32) {
-        if self.exiting.get() {
+        if self.shared.exiting.get() {
             return;
         }
-        if !self.store.is_history_loaded() {
+        if !self.shared.store.is_history_loaded() {
             *self.pending_suggest_query.borrow_mut() = Some(query.to_string());
             self.request_history_load_with_refresh();
         } else {
@@ -6176,14 +6178,14 @@ impl AppController {
             return;
         };
         let (search_template, search_name) = {
-            let s = self.settings.borrow();
+            let s = self.shared.settings.borrow();
             (
                 s.effective_search_template().to_string(),
                 s.effective_search_engine_name(),
             )
         };
         let suggestions =
-            self.store
+            self.shared.store
                 .suggest_with_search(query, crate::popup::MAX_SUGGESTIONS, &search_template);
         if suggestions.is_empty() {
             self.hide_popup();
@@ -6245,8 +6247,8 @@ impl AppController {
             && item.deletable
         {
             let url = item.url.to_string();
-            if !self.cfg.read_only {
-                self.store.delete_url(&url);
+            if !self.shared.cfg.read_only {
+                self.shared.store.delete_url(&url);
             }
             self.popup.remove_suggestion_at(idx as usize);
             self.sync_popup_ui_flags();
@@ -6270,8 +6272,8 @@ impl AppController {
     }
 
     fn cmd_delete_history_suggestion(&self, url: &str) {
-        if !self.cfg.read_only {
-            self.store.delete_url(url);
+        if !self.shared.cfg.read_only {
+            self.shared.store.delete_url(url);
         }
         self.sync_popup_ui_flags();
         if self
@@ -6299,7 +6301,7 @@ impl AppController {
     }
 
     fn cmd_toggle_menu(self: &Rc<Self>) {
-        if self.exiting.get() || self.is_fullscreen() {
+        if self.shared.exiting.get() || self.is_fullscreen() {
             return;
         }
         *self.pending_suggest_query.borrow_mut() = None;
@@ -6325,7 +6327,7 @@ impl AppController {
     }
 
     fn cmd_toggle_bookmark(self: &Rc<Self>) {
-        if self.cfg.read_only {
+        if self.shared.cfg.read_only {
             return;
         }
         let target = self
@@ -6337,14 +6339,14 @@ impl AppController {
             return;
         };
 
-        if self.store.is_bookmarked(&url) {
-            self.store.remove_bookmark_by_url(&url);
+        if self.shared.store.is_bookmarked(&url) {
+            self.shared.store.remove_bookmark_by_url(&url);
         } else {
-            if self.store.add_bookmark(&title, &url).is_some()
-                && self.settings.borrow().bookmark_bar.is_none()
+            if self.shared.store.add_bookmark(&title, &url).is_some()
+                && self.shared.settings.borrow().bookmark_bar.is_none()
             {
                 // Bookmark bar is off by default until the first bookmark is added.
-                self.settings.borrow_mut().bookmark_bar = Some(true);
+                self.shared.settings.borrow_mut().bookmark_bar = Some(true);
                 self.save_settings_now();
                 self.set_bookmark_bar_visible(true);
             }
@@ -6366,7 +6368,7 @@ impl AppController {
 
     fn cmd_toggle_bookmark_bar(self: &Rc<Self>) {
         let next = !self.bookmark_bar_visible.get();
-        self.settings.borrow_mut().bookmark_bar = Some(next);
+        self.shared.settings.borrow_mut().bookmark_bar = Some(next);
         self.save_settings_now();
         self.set_bookmark_bar_visible(next);
         if self
@@ -6410,7 +6412,7 @@ impl AppController {
         if !self.bookmark_bar_attached.replace(true) {
             ui.set_bookmark_bar_items(ModelRc::from(Rc::clone(&self.bookmark_bar_model)));
         }
-        let items = build_bookmark_items(&self.store.bookmarks(), "");
+        let items = build_bookmark_items(&self.shared.store.bookmarks(), "");
         self.bookmark_bar_model.set_vec(items);
     }
 
@@ -6500,7 +6502,7 @@ impl AppController {
         } else {
             Some(query.as_str())
         };
-        let entries = self.store.history_entries(q_opt);
+        let entries = self.shared.store.history_entries(q_opt);
         let total_count = entries.len().min(i32::MAX as usize) as i32;
         let now = now_unix_secs();
         let offset = local_utc_offset_secs();
@@ -6515,15 +6517,15 @@ impl AppController {
     }
 
     fn cmd_history_delete_url(&self, url: &str) {
-        if self.cfg.read_only {
+        if self.shared.cfg.read_only {
             return;
         }
-        self.store.delete_url(url);
+        self.shared.store.delete_url(url);
         self.refresh_history_page();
     }
 
     fn cmd_history_clear(&self, range: HistoryClearRange) {
-        if self.cfg.read_only {
+        if self.shared.cfg.read_only {
             return;
         }
         let now = now_unix_secs();
@@ -6532,7 +6534,7 @@ impl AppController {
         if let Some(ui) = self.ui.upgrade() {
             ui.set_storage_error(SharedString::default());
         }
-        self.store.clear_since(since);
+        self.shared.store.clear_since(since);
         self.refresh_history_page();
     }
 
@@ -6544,7 +6546,7 @@ impl AppController {
             ui.set_bookmarks_page_items(ModelRc::from(Rc::clone(&self.bookmarks_page_model)));
         }
         let query = self.bookmarks_query.borrow().clone();
-        let items = build_bookmark_items(&self.store.bookmarks(), &query);
+        let items = build_bookmark_items(&self.shared.store.bookmarks(), &query);
         self.bookmarks_page_model.set_vec(items);
     }
 
@@ -6554,10 +6556,10 @@ impl AppController {
     }
 
     fn cmd_bookmark_rename(&self, id: i32, new_title: &str) {
-        if self.cfg.read_only || id <= 0 {
+        if self.shared.cfg.read_only || id <= 0 {
             return;
         }
-        if self.store.rename_bookmark(id as u64, new_title) {
+        if self.shared.store.rename_bookmark(id as u64, new_title) {
             self.refresh_bookmarks_page();
             if self.bookmark_bar_visible.get() {
                 self.sync_bookmark_bar_items();
@@ -6566,10 +6568,10 @@ impl AppController {
     }
 
     fn cmd_bookmark_delete(self: &Rc<Self>, id: i32) {
-        if self.cfg.read_only || id <= 0 {
+        if self.shared.cfg.read_only || id <= 0 {
             return;
         }
-        if self.store.remove_bookmark(id as u64) {
+        if self.shared.store.remove_bookmark(id as u64) {
             self.refresh_bookmarks_page();
             if self.bookmark_bar_visible.get() {
                 self.sync_bookmark_bar_items();
@@ -6579,15 +6581,15 @@ impl AppController {
     }
 
     fn cmd_bookmark_move(&self, id: i32, delta: isize) {
-        if self.cfg.read_only || id <= 0 {
+        if self.shared.cfg.read_only || id <= 0 {
             return;
         }
-        let list = self.store.bookmarks();
+        let list = self.shared.store.bookmarks();
         let Some(pos) = list.iter().position(|b| b.id == id as u64) else {
             return;
         };
         let target = (pos as isize + delta).clamp(0, list.len().saturating_sub(1) as isize) as usize;
-        if target != pos && self.store.move_bookmark(id as u64, target) {
+        if target != pos && self.shared.store.move_bookmark(id as u64, target) {
             self.refresh_bookmarks_page();
             if self.bookmark_bar_visible.get() {
                 self.sync_bookmark_bar_items();
@@ -6622,7 +6624,7 @@ impl AppController {
             }
             Some(TabKind::Web) => {
                 if let Some((_, wv)) = self.active_web_tab() {
-                    if !self.cfg.no_activate {
+                    if !self.shared.cfg.no_activate {
                         wv.focus();
                     }
                     if let Err(err) = wv.open_find_bar() {
@@ -6658,7 +6660,7 @@ impl AppController {
         let Some((tab_id, wv)) = self.active_web_tab() else {
             return;
         };
-        let target = self.settings.borrow().default_zoom_factor();
+        let target = self.shared.settings.borrow().default_zoom_factor();
         let applied = wv.set_zoom_factor(target);
         self.update_tab_zoom(tab_id, applied);
     }
@@ -6738,23 +6740,23 @@ impl AppController {
     // --- Session save & restore ---
 
     fn schedule_session_save(&self) {
-        if self.cfg.read_only {
+        if self.shared.cfg.read_only {
             return;
         }
         let snapshot = build_session_snapshot(&self.tabs.borrow());
-        self.store.save_session(snapshot);
+        self.shared.store.save_session(snapshot);
     }
 
     fn save_session_now(&self) {
-        if self.cfg.read_only {
+        if self.shared.cfg.read_only {
             return;
         }
         let snapshot = build_session_snapshot(&self.tabs.borrow());
-        self.store.save_session(snapshot);
+        self.shared.store.save_session(snapshot);
     }
 
     fn try_restore_session(self: &Rc<Self>) -> bool {
-        let Some(session) = self.store.load_session() else {
+        let Some(session) = self.shared.store.load_session() else {
             return false;
         };
         // Nothing is restored if the last session was only new-tab page(s).
@@ -6767,7 +6769,7 @@ impl AppController {
         }
 
         let mut allow_active_load = true;
-        if !self.cfg.read_only {
+        if !self.shared.cfg.read_only {
             let data_dir = memory::app_data_dir();
             let prev_guard = load_restore_guard(&data_dir);
             let (allow_restore, next_guard) = evaluate_restore_guard(prev_guard, now_unix_secs());
@@ -6796,14 +6798,14 @@ impl AppController {
 
         if allow_active_load {
             // Mark restore stable after 10 s alive so a later crash does not look like a restore crash.
-            if !self.cfg.read_only {
-                self.restore_guard_active.set(true);
+            if !self.shared.cfg.read_only {
+                self.shared.restore_guard_active.set(true);
                 let this = Rc::clone(self);
-                self.restore_guard_timer.borrow().start(
+                self.shared.restore_guard_timer.borrow().start(
                     TimerMode::SingleShot,
                     Duration::from_secs(RESTORE_STABLE_SECS),
                     move || {
-                        if this.restore_guard_active.replace(false) {
+                        if this.shared.restore_guard_active.replace(false) {
                             let mut stable = RestoreGuardState::default();
                             mark_restore_stable(&mut stable);
                             save_restore_guard(&memory::app_data_dir(), &stable);
@@ -7444,15 +7446,15 @@ fn build_bookmark_items(bookmarks: &[Bookmark], query: &str) -> Vec<BookmarkItem
 
 impl AppController {
     fn save_settings_now(&self) {
-        if self.cfg.read_only {
+        if self.shared.cfg.read_only {
             return;
         }
-        let snapshot = self.settings.borrow().clone();
-        self.settings_writer.save(&snapshot);
+        let snapshot = self.shared.settings.borrow().clone();
+        self.shared.settings_writer.save(&snapshot);
     }
 
     fn effective_download_dir(&self) -> PathBuf {
-        self.settings
+        self.shared.settings
             .borrow()
             .download_dir
             .as_deref()
@@ -7464,7 +7466,7 @@ impl AppController {
     }
 
     pub fn has_active_downloads(&self) -> bool {
-        !self.active_downloads.borrow().is_empty() || !self.pending_save_dialogs.borrow().is_empty()
+        !self.shared.active_downloads.borrow().is_empty() || !self.shared.pending_save_dialogs.borrow().is_empty()
     }
 
     pub fn should_block_close_for_downloads(&self) -> bool {
@@ -7484,9 +7486,9 @@ impl AppController {
     fn show_close_confirm_bar(self: &Rc<Self>, visible: bool) {
         // Hidden without "Stäng ändå": a "Starta om och uppdatera" that led here is off.
         if !visible && !self.force_close_confirmed.get() {
-            self.restart_for_update.set(false);
+            self.shared.restart_for_update.set(false);
         }
-        let count = self.active_downloads.borrow().len() + self.pending_save_dialogs.borrow().len();
+        let count = self.shared.active_downloads.borrow().len() + self.shared.pending_save_dialogs.borrow().len();
         let changed = self.close_confirm_visible.replace(visible) != visible;
         if let Some(ui) = self.ui.upgrade() {
             ui.set_close_confirm_count(count.min(i32::MAX as usize) as i32);
@@ -7522,20 +7524,20 @@ impl AppController {
     }
 
     fn has_active_download_for_tab(&self, tab_id: i32) -> bool {
-        self.active_downloads
+        self.shared.active_downloads
             .borrow()
             .values()
             .any(|d| d.source_tab_id == tab_id)
             || self
-                .pending_save_dialogs
+                .shared.pending_save_dialogs
                 .borrow()
                 .values()
                 .any(|p| p.tab_id == tab_id)
     }
 
     fn has_blob_download_for_tab(&self, tab_id: i32) -> bool {
-        let active = self.active_downloads.borrow();
-        let store = self.download_store.borrow();
+        let active = self.shared.active_downloads.borrow();
+        let store = self.shared.download_store.borrow();
         store.items_if_loaded().iter().any(|item| {
             item.url.starts_with("blob:")
                 && active
@@ -7546,7 +7548,7 @@ impl AppController {
 
     fn cleanup_parked_download_webviews(&self) {
         let finished: Vec<(i32, Rc<WebTab>)> = {
-            let mut parked = self.parked_download_webviews.borrow_mut();
+            let mut parked = self.shared.parked_download_webviews.borrow_mut();
             let (keep, finished): (Vec<_>, Vec<_>) = std::mem::take(&mut *parked)
                 .into_iter()
                 .partition(|(tab_id, _)| self.has_active_download_for_tab(*tab_id));
@@ -7561,7 +7563,7 @@ impl AppController {
     fn cancel_all_active_downloads_for_shutdown(&self) {
         // Complete any pending save-dialog deferrals as canceled.
         let pending: Vec<PendingSaveDownload> = self
-            .pending_save_dialogs
+            .shared.pending_save_dialogs
             .borrow_mut()
             .drain()
             .map(|(_, v)| v)
@@ -7572,14 +7574,14 @@ impl AppController {
         }
         // Cancel and detach all active COM download operations so every COM pointer is released.
         let active: Vec<(u64, ActiveDownloadEntry)> = self
-            .active_downloads
+            .shared.active_downloads
             .borrow_mut()
             .drain()
             .collect();
         for (id, mut entry) in active {
             entry.op.cancel();
             entry.op.detach();
-            self.download_store.borrow_mut().set_state(
+            self.shared.download_store.borrow_mut().set_state(
                 id,
                 DownloadState::Canceled,
                 "Avbruten när webbläsaren stängdes".to_string(),
@@ -7591,7 +7593,7 @@ impl AppController {
 
     fn fail_all_active_downloads(&self, reason: &str) {
         let pending: Vec<PendingSaveDownload> = self
-            .pending_save_dialogs
+            .shared.pending_save_dialogs
             .borrow_mut()
             .drain()
             .map(|(_, v)| v)
@@ -7600,13 +7602,13 @@ impl AppController {
             p.deferral.complete();
         }
         let active: Vec<(u64, ActiveDownloadEntry)> = self
-            .active_downloads
+            .shared.active_downloads
             .borrow_mut()
             .drain()
             .collect();
         for (id, mut entry) in active {
             entry.op.detach();
-            self.download_store.borrow_mut().set_state(
+            self.shared.download_store.borrow_mut().set_state(
                 id,
                 DownloadState::Failed,
                 reason.to_string(),
@@ -7756,14 +7758,14 @@ impl AppController {
         default_result_path: String,
         total_bytes: Option<u64>,
     ) {
-        if self.exiting.get() {
+        if self.shared.exiting.get() {
             let _ = unsafe { args.SetCancel(true) };
             deferral.complete();
             return;
         }
 
         // Reconcile any active downloads whose WebView2 state already transitioned before this event.
-        if !self.active_downloads.borrow().is_empty() {
+        if !self.shared.active_downloads.borrow().is_empty() {
             self.reconcile_active_downloads();
         }
 
@@ -7773,8 +7775,8 @@ impl AppController {
         // every retry becomes another "file (1)", "file (2)", ...
         let op_raw = operation.as_raw() as usize;
         let retry_match_id = {
-            let active = self.active_downloads.borrow();
-            let store = self.download_store.borrow();
+            let active = self.shared.active_downloads.borrow();
+            let store = self.shared.download_store.borrow();
             active
                 .iter()
                 .find(|(id, entry)| {
@@ -7799,14 +7801,14 @@ impl AppController {
 
         if let Some(existing_id) = retry_match_id {
             let existing_path = self
-                .download_store
+                .shared.download_store
                 .borrow_mut()
                 .get(existing_id)
                 .map(|i| i.file_path.clone());
             if let Some(path_str) = existing_path {
                 let path_h = HSTRING::from(path_str.as_str());
                 let _ = unsafe { args.SetResultFilePath(&path_h) };
-                if let Some(mut old) = self.active_downloads.borrow_mut().remove(&existing_id) {
+                if let Some(mut old) = self.shared.active_downloads.borrow_mut().remove(&existing_id) {
                     old.op.detach();
                 }
                 let on_progress = {
@@ -7841,7 +7843,7 @@ impl AppController {
                     }
                 };
                 if let Ok(new_op) = ActiveDownloadOp::attach(operation, on_progress, on_state) {
-                    self.active_downloads.borrow_mut().insert(
+                    self.shared.active_downloads.borrow_mut().insert(
                         existing_id,
                         ActiveDownloadEntry {
                             op: new_op,
@@ -7864,13 +7866,13 @@ impl AppController {
 
         let suggested_name =
             choose_download_filename(&content_disposition, &default_result_path, &uri);
-        let ask_where = self.settings.borrow().ask_where_to_save;
+        let ask_where = self.shared.settings.borrow().ask_where_to_save;
         let initial_dir = self.effective_download_dir();
 
         if ask_where {
-            let pending_id = self.next_pending_save_id.get();
-            self.next_pending_save_id.set(pending_id.wrapping_add(1).max(1));
-            self.pending_save_dialogs.borrow_mut().insert(
+            let pending_id = self.shared.next_pending_save_id.get();
+            self.shared.next_pending_save_id.set(pending_id.wrapping_add(1).max(1));
+            self.shared.pending_save_dialogs.borrow_mut().insert(
                 pending_id,
                 PendingSaveDownload {
                     tab_id,
@@ -7897,7 +7899,7 @@ impl AppController {
                 });
             if spawned.is_err() {
                 // Fallback if thread creation failed: save directly to configured download dir.
-                if let Some(p) = self.pending_save_dialogs.borrow_mut().remove(&pending_id) {
+                if let Some(p) = self.shared.pending_save_dialogs.borrow_mut().remove(&pending_id) {
                     self.finalize_download_start(
                         p.tab_id,
                         p.operation,
@@ -7934,10 +7936,10 @@ impl AppController {
         pending_id: u64,
         chosen_path: Result<Option<PathBuf>, String>,
     ) {
-        let Some(p) = self.pending_save_dialogs.borrow_mut().remove(&pending_id) else {
+        let Some(p) = self.shared.pending_save_dialogs.borrow_mut().remove(&pending_id) else {
             return;
         };
-        if self.exiting.get() {
+        if self.shared.exiting.get() {
             let _ = unsafe { p.args.SetCancel(true) };
             p.deferral.complete();
             return;
@@ -7997,7 +7999,7 @@ impl AppController {
         } else {
             let _ = fs::create_dir_all(&dest_dir);
             let reserved: HashSet<String> = self
-                .active_downloads
+                .shared.active_downloads
                 .borrow()
                 .values()
                 .map(|e| e.file_path_lower.clone())
@@ -8019,7 +8021,7 @@ impl AppController {
             return;
         }
 
-        let download_id = self.download_store.borrow_mut().add_download(
+        let download_id = self.shared.download_store.borrow_mut().add_download(
             uri,
             final_name,
             final_path_str.clone(),
@@ -8061,7 +8063,7 @@ impl AppController {
 
         match ActiveDownloadOp::attach(operation, on_progress, on_state) {
             Ok(op) => {
-                self.active_downloads.borrow_mut().insert(
+                self.shared.active_downloads.borrow_mut().insert(
                     download_id,
                     ActiveDownloadEntry {
                         op,
@@ -8081,7 +8083,7 @@ impl AppController {
             Err(err) => {
                 let _ = unsafe { args.SetCancel(true) };
                 deferral.complete();
-                self.download_store.borrow_mut().set_state(
+                self.shared.download_store.borrow_mut().set_state(
                     download_id,
                     DownloadState::Failed,
                     err,
@@ -8100,12 +8102,12 @@ impl AppController {
         received: u64,
         total: Option<u64>,
     ) {
-        self.download_store
+        self.shared.download_store
             .borrow_mut()
             .update_progress(download_id, received, total);
 
         let now = Instant::now();
-        if let Some(entry) = self.active_downloads.borrow_mut().get_mut(&download_id) {
+        if let Some(entry) = self.shared.active_downloads.borrow_mut().get_mut(&download_id) {
             let dt = now.duration_since(entry.last_sample_time).as_secs_f64();
             if dt >= 0.15 {
                 let delta = received.saturating_sub(entry.last_sample_bytes) as f64;
@@ -8139,13 +8141,13 @@ impl AppController {
         received: u64,
         total: Option<u64>,
     ) {
-        if !self.active_downloads.borrow().contains_key(&download_id) {
+        if !self.shared.active_downloads.borrow().contains_key(&download_id) {
             return;
         }
         let mut finished = false;
         let (new_state, error_text) = match state {
             COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS => {
-                if let Some(entry) = self.active_downloads.borrow_mut().get_mut(&download_id) {
+                if let Some(entry) = self.shared.active_downloads.borrow_mut().get_mut(&download_id) {
                     entry.can_resume = false;
                     entry.last_sample_time = Instant::now();
                     entry.last_sample_bytes = received;
@@ -8158,7 +8160,7 @@ impl AppController {
             }
             COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED => {
                 if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED && can_resume {
-                    if let Some(entry) = self.active_downloads.borrow_mut().get_mut(&download_id) {
+                    if let Some(entry) = self.shared.active_downloads.borrow_mut().get_mut(&download_id) {
                         entry.can_resume = true;
                         entry.speed_bps = 0.0;
                         entry.eta_secs = None;
@@ -8178,7 +8180,7 @@ impl AppController {
             }
         };
 
-        self.download_store.borrow_mut().set_state(
+        self.shared.download_store.borrow_mut().set_state(
             download_id,
             new_state,
             error_text,
@@ -8188,7 +8190,7 @@ impl AppController {
 
         if finished {
             // Explicitly remove and drop COM download operation (detaches all event handlers).
-            let removed = self.active_downloads.borrow_mut().remove(&download_id);
+            let removed = self.shared.active_downloads.borrow_mut().remove(&download_id);
             if let Some(mut entry) = removed
                 && new_state != DownloadState::Completed
             {
@@ -8217,8 +8219,8 @@ impl AppController {
             u64,
             Option<u64>,
         )> = {
-            let active = self.active_downloads.borrow();
-            let store = self.download_store.borrow();
+            let active = self.shared.active_downloads.borrow();
+            let store = self.shared.download_store.borrow();
             active
                 .iter()
                 .filter_map(|(&id, entry)| {
@@ -8270,7 +8272,7 @@ impl AppController {
 
     /// Throttles download progress UI refreshes to at most ~4/s, with zero timers when idle.
     fn schedule_downloads_ui_refresh(self: &Rc<Self>, immediate: bool) {
-        if self.exiting.get() {
+        if self.shared.exiting.get() {
             return;
         }
         let now = Instant::now();
@@ -8300,7 +8302,7 @@ impl AppController {
                 .borrow()
                 .start(TimerMode::SingleShot, wait, move || {
                     this.downloads_ui_timer_armed.set(false);
-                    if !this.exiting.get() {
+                    if !this.shared.exiting.get() {
                         this.downloads_ui_last_push.set(Some(Instant::now()));
                         this.push_downloads_ui();
                     }
@@ -8324,7 +8326,7 @@ impl AppController {
         let Some(ui) = self.ui.upgrade() else {
             return;
         };
-        let active_ids: Vec<u64> = self.active_downloads.borrow().keys().copied().collect();
+        let active_ids: Vec<u64> = self.shared.active_downloads.borrow().keys().copied().collect();
         if active_ids.is_empty() {
             ui.set_downloads_active(false);
             ui.set_downloads_progress(0.0);
@@ -8333,7 +8335,7 @@ impl AppController {
         let mut known_total = 0u64;
         let mut known_received = 0u64;
         let mut has_known = false;
-        let store = self.download_store.borrow();
+        let store = self.shared.download_store.borrow();
         for id in &active_ids {
             if let Some(item) = store.items_if_loaded().iter().find(|i| i.id == *id)
                 && let Some(tot) = item.total_bytes
@@ -8353,7 +8355,7 @@ impl AppController {
         ui.set_downloads_progress(progress);
         if self.close_confirm_visible.get() {
             ui.set_close_confirm_count(
-                (active_ids.len() + self.pending_save_dialogs.borrow().len()) as i32,
+                (active_ids.len() + self.shared.pending_save_dialogs.borrow().len()) as i32,
             );
         }
     }
@@ -8374,8 +8376,8 @@ impl AppController {
             .collect();
 
         let (rows, total_count, active_count) = {
-            let mut store = self.download_store.borrow_mut();
-            let active_map = self.active_downloads.borrow();
+            let mut store = self.shared.download_store.borrow_mut();
+            let active_map = self.shared.active_downloads.borrow();
             let all_items = store.items();
             let total = all_items.len();
             let active = all_items.iter().filter(|i| i.state.is_active()).count();
@@ -8502,7 +8504,7 @@ impl AppController {
     }
 
     fn download_id_at(&self, index: usize) -> Option<i32> {
-        self.download_store
+        self.shared.download_store
             .borrow_mut()
             .items()
             .get(index)
@@ -8518,7 +8520,7 @@ impl AppController {
         if id <= 0 {
             return;
         }
-        if let Some(entry) = self.active_downloads.borrow().get(&(id as u64)) {
+        if let Some(entry) = self.shared.active_downloads.borrow().get(&(id as u64)) {
             entry.op.pause();
         }
     }
@@ -8527,7 +8529,7 @@ impl AppController {
         if id <= 0 {
             return;
         }
-        if let Some(entry) = self.active_downloads.borrow().get(&(id as u64)) {
+        if let Some(entry) = self.shared.active_downloads.borrow().get(&(id as u64)) {
             entry.op.resume();
         }
     }
@@ -8537,7 +8539,7 @@ impl AppController {
             return;
         }
         let snapshot = self
-            .active_downloads
+            .shared.active_downloads
             .borrow()
             .get(&(id as u64))
             .map(|entry| {
@@ -8561,7 +8563,7 @@ impl AppController {
         }
         // Security: open ONLY a completed file tracked in our download list that still exists.
         let path_opt = {
-            let mut store = self.download_store.borrow_mut();
+            let mut store = self.shared.download_store.borrow_mut();
             store
                 .get(id as u64)
                 .filter(|item| item.state == DownloadState::Completed)
@@ -8585,7 +8587,7 @@ impl AppController {
             return;
         }
         let path_opt = {
-            let mut store = self.download_store.borrow_mut();
+            let mut store = self.shared.download_store.borrow_mut();
             store.get(id as u64).map(|item| PathBuf::from(&item.file_path))
         };
         if let Some(path) = path_opt {
@@ -8601,16 +8603,16 @@ impl AppController {
         if id <= 0 {
             return;
         }
-        if self.active_downloads.borrow().contains_key(&(id as u64)) {
+        if self.shared.active_downloads.borrow().contains_key(&(id as u64)) {
             return;
         }
-        self.download_store.borrow_mut().remove(id as u64);
+        self.shared.download_store.borrow_mut().remove(id as u64);
         self.downloads_status.borrow_mut().clear();
         self.refresh_downloads_page();
     }
 
     fn cmd_downloads_clear_finished(&self) {
-        self.download_store.borrow_mut().clear_finished();
+        self.shared.download_store.borrow_mut().clear_finished();
         self.downloads_status.borrow_mut().clear();
         self.refresh_downloads_page();
     }
@@ -8635,7 +8637,7 @@ impl AppController {
             ui.set_adblock_paused_sites(ModelRc::from(Rc::clone(&self.adblock_paused_model)));
         }
 
-        let s = self.settings.borrow().clone();
+        let s = self.shared.settings.borrow().clone();
         let fb = self.settings_feedback.borrow().clone();
         let effective_dl = self.effective_download_dir().to_string_lossy().into_owned();
         let data_dir = memory::app_data_dir().to_string_lossy().into_owned();
@@ -8650,8 +8652,8 @@ impl AppController {
             new_tab_mode: s.new_tab_mode.as_str().into(),
             new_tab_url: s.new_tab_url.as_str().into(),
             new_tab_url_error: fb.new_tab_url_error.as_str().into(),
-            adblock_enabled: self.adblock_runtime.is_enabled(),
-            adblock_env_locked: self.cfg.adblock_env_override.is_some(),
+            adblock_enabled: self.shared.adblock_runtime.is_enabled(),
+            adblock_env_locked: self.shared.cfg.adblock_env_override.is_some(),
             bookmark_bar_visible: self.bookmark_bar_visible.get(),
             download_dir: effective_dl.into(),
             download_dir_is_custom: s.download_dir.is_some(),
@@ -8659,7 +8661,7 @@ impl AppController {
             twitch_auto_claim: s.twitch_auto_claim,
             twitch_block_ads: s.twitch_block_ads,
             suspend_after_minutes: s.suspend_after_minutes as i32,
-            suspend_env_locked: self.cfg.suspend_env_override.is_some(),
+            suspend_env_locked: self.shared.cfg.suspend_env_override.is_some(),
             default_zoom_percent: s.default_zoom_percent,
             clear_data_status: fb.clear_data_status.as_str().into(),
             clear_data_busy: fb.clear_data_busy,
@@ -8667,11 +8669,11 @@ impl AppController {
             data_dir: data_dir.into(),
         };
         ui.set_settings_data(data);
-        ui.set_settings_read_only(self.cfg.read_only);
-        self.account.show_settings();
+        ui.set_settings_read_only(self.shared.cfg.read_only);
+        self.shared.account.show_settings();
 
         let paused: Vec<SharedString> = self
-            .adblock_runtime
+            .shared.adblock_runtime
             .disabled_sites_list()
             .into_iter()
             .map(SharedString::from)
@@ -8681,9 +8683,9 @@ impl AppController {
 
     fn cmd_settings_set_search_engine(&self, engine: &str) {
         if let Some(id) = SearchEngineId::from_str_opt(engine) {
-            self.settings.borrow_mut().search_engine = id;
+            self.shared.settings.borrow_mut().search_engine = id;
             let missing = id == SearchEngineId::Custom
-                && validate_custom_search_url(&self.settings.borrow().custom_search_url).is_err();
+                && validate_custom_search_url(&self.shared.settings.borrow().custom_search_url).is_err();
             self.settings_feedback.borrow_mut().custom_search_error = if missing {
                 "Ange en adress och tryck på Spara. Tills dess används Google.".to_string()
             } else {
@@ -8698,7 +8700,7 @@ impl AppController {
         match validate_custom_search_url(raw) {
             Ok(valid) => {
                 {
-                    let mut s = self.settings.borrow_mut();
+                    let mut s = self.shared.settings.borrow_mut();
                     s.custom_search_url = valid;
                     s.search_engine = SearchEngineId::Custom;
                 }
@@ -8714,9 +8716,9 @@ impl AppController {
 
     fn cmd_settings_set_startup_mode(&self, mode: &str) {
         if let Some(m) = StartupMode::from_str_opt(mode) {
-            self.settings.borrow_mut().startup_mode = m;
+            self.shared.settings.borrow_mut().startup_mode = m;
             let missing =
-                m == StartupMode::CustomUrl && self.settings.borrow().startup_url.is_empty();
+                m == StartupMode::CustomUrl && self.shared.settings.borrow().startup_url.is_empty();
             self.settings_feedback.borrow_mut().startup_url_error = if missing {
                 "Ange en adress och tryck på Spara.".to_string()
             } else {
@@ -8731,7 +8733,7 @@ impl AppController {
         match validate_http_url(raw) {
             Ok(valid) => {
                 {
-                    let mut s = self.settings.borrow_mut();
+                    let mut s = self.shared.settings.borrow_mut();
                     s.startup_url = valid;
                     s.startup_mode = StartupMode::CustomUrl;
                 }
@@ -8747,9 +8749,9 @@ impl AppController {
 
     fn cmd_settings_set_new_tab_mode(&self, mode: &str) {
         if let Some(m) = NewTabMode::from_str_opt(mode) {
-            self.settings.borrow_mut().new_tab_mode = m;
+            self.shared.settings.borrow_mut().new_tab_mode = m;
             let missing =
-                m == NewTabMode::CustomUrl && self.settings.borrow().new_tab_url.is_empty();
+                m == NewTabMode::CustomUrl && self.shared.settings.borrow().new_tab_url.is_empty();
             self.settings_feedback.borrow_mut().new_tab_url_error = if missing {
                 "Ange en adress och tryck på Spara.".to_string()
             } else {
@@ -8764,7 +8766,7 @@ impl AppController {
         match validate_http_url(raw) {
             Ok(valid) => {
                 {
-                    let mut s = self.settings.borrow_mut();
+                    let mut s = self.shared.settings.borrow_mut();
                     s.new_tab_url = valid;
                     s.new_tab_mode = NewTabMode::CustomUrl;
                 }
@@ -8779,12 +8781,12 @@ impl AppController {
     }
 
     fn cmd_settings_set_adblock_enabled(self: &Rc<Self>, enabled: bool) {
-        if self.cfg.adblock_env_override.is_some() {
+        if self.shared.cfg.adblock_env_override.is_some() {
             return;
         }
-        self.settings.borrow_mut().adblock_enabled = enabled;
+        self.shared.settings.borrow_mut().adblock_enabled = enabled;
         self.save_settings_now();
-        self.adblock_runtime.set_enabled(enabled);
+        self.shared.adblock_runtime.set_enabled(enabled);
         if enabled {
             self.start_adblock_background_updater();
             let has_web =
@@ -8800,14 +8802,14 @@ impl AppController {
     }
 
     fn cmd_settings_remove_adblock_site(&self, site: &str) {
-        if self.adblock_runtime.remove_disabled_site(site) {
+        if self.shared.adblock_runtime.remove_disabled_site(site) {
             self.sync_shield_ui();
             self.refresh_settings_page();
         }
     }
 
     fn cmd_settings_set_bookmark_bar_visible(self: &Rc<Self>, visible: bool) {
-        self.settings.borrow_mut().bookmark_bar = Some(visible);
+        self.shared.settings.borrow_mut().bookmark_bar = Some(visible);
         self.save_settings_now();
         self.set_bookmark_bar_visible(visible);
         self.refresh_settings_page();
@@ -8826,7 +8828,7 @@ impl AppController {
 
     fn handle_download_dir_picked(&self, res: Result<Option<PathBuf>, String>) {
         if let Ok(Some(dir)) = res {
-            self.settings.borrow_mut().download_dir = Some(dir.to_string_lossy().into_owned());
+            self.shared.settings.borrow_mut().download_dir = Some(dir.to_string_lossy().into_owned());
             self.save_settings_now();
             self.refresh_settings_page();
             if self
@@ -8841,26 +8843,26 @@ impl AppController {
     }
 
     fn cmd_settings_reset_download_dir(&self) {
-        self.settings.borrow_mut().download_dir = None;
+        self.shared.settings.borrow_mut().download_dir = None;
         self.save_settings_now();
         self.refresh_settings_page();
     }
 
     fn cmd_settings_set_ask_where_to_save(&self, ask: bool) {
-        self.settings.borrow_mut().ask_where_to_save = ask;
+        self.shared.settings.borrow_mut().ask_where_to_save = ask;
         self.save_settings_now();
         self.refresh_settings_page();
     }
 
     fn cmd_settings_set_twitch_block_ads(self: &Rc<Self>, on: bool) {
-        self.settings.borrow_mut().twitch_block_ads = on;
+        self.shared.settings.borrow_mut().twitch_block_ads = on;
         self.twitch.set_block_ads(on);
         self.save_settings_now();
         self.refresh_settings_page();
     }
 
     fn cmd_settings_set_twitch_auto_claim(self: &Rc<Self>, on: bool) {
-        self.settings.borrow_mut().twitch_auto_claim = on;
+        self.shared.settings.borrow_mut().twitch_auto_claim = on;
         let actions = self.twitch.set_auto_claim(on);
         self.apply_twitch_actions(actions);
         self.save_settings_now();
@@ -8868,13 +8870,13 @@ impl AppController {
     }
 
     fn cmd_settings_set_suspend_minutes(&self, minutes: i32) {
-        if self.cfg.suspend_env_override.is_some() {
+        if self.shared.cfg.suspend_env_override.is_some() {
             return;
         }
         if let Ok(m) = u32::try_from(minutes)
             && let Some(valid) = normalize_suspend_minutes(m)
         {
-            self.settings.borrow_mut().suspend_after_minutes = valid;
+            self.shared.settings.borrow_mut().suspend_after_minutes = valid;
             self.save_settings_now();
             self.refresh_settings_page();
         }
@@ -8882,7 +8884,7 @@ impl AppController {
 
     fn cmd_settings_set_default_zoom(&self, percent: i32) {
         let clamped = percent.clamp(25, 500);
-        self.settings.borrow_mut().default_zoom_percent = clamped;
+        self.shared.settings.borrow_mut().default_zoom_percent = clamped;
         self.save_settings_now();
         self.refresh_settings_page();
     }
@@ -8906,7 +8908,7 @@ impl AppController {
         if self.settings_feedback.borrow().clear_data_busy {
             return;
         }
-        if self.cfg.read_only {
+        if self.shared.cfg.read_only {
             self.settings_feedback.borrow_mut().clear_data_status =
                 "Inget rensades: fönstret är skrivskyddat. Rensa i det andra fönstret.".to_string();
             self.refresh_settings_page();
@@ -8916,7 +8918,7 @@ impl AppController {
 
         let mut parts: Vec<&'static str> = Vec::new();
         if history {
-            self.store.clear_since(cutoff);
+            self.shared.store.clear_since(cutoff);
             parts.push("historik");
         }
         if cookies {
@@ -8948,7 +8950,7 @@ impl AppController {
                 return;
             }
         };
-        *self.temp_clear_webview.borrow_mut() = Some(Rc::clone(&temp));
+        *self.shared.temp_clear_webview.borrow_mut() = Some(Rc::clone(&temp));
 
         let weak = Rc::downgrade(self);
         let res = temp.clear_browsing_data(history, cookies, cache, cutoff, move |outcome| {
@@ -8967,7 +8969,7 @@ impl AppController {
     }
 
     fn handle_web_clear_data_finished(&self, message: String) {
-        let temp = self.temp_clear_webview.borrow_mut().take();
+        let temp = self.shared.temp_clear_webview.borrow_mut().take();
         drop(temp);
         self.release_env_if_no_web_tabs();
         {
@@ -8979,7 +8981,7 @@ impl AppController {
     }
 
     fn run_pending_cookie_logout(self: &Rc<Self>, wv: &Rc<WebTab>) {
-        if !self.pending_cookie_logout.take() {
+        if !self.shared.pending_cookie_logout.take() {
             return;
         }
         let weak = Rc::downgrade(self);
@@ -9015,7 +9017,7 @@ impl AppController {
                 if value.is_empty() || value.eq_ignore_ascii_case("default") {
                     self.cmd_settings_reset_download_dir();
                 } else {
-                    self.settings.borrow_mut().download_dir = Some(value.to_string());
+                    self.shared.settings.borrow_mut().download_dir = Some(value.to_string());
                     self.save_settings_now();
                     self.refresh_settings_page();
                 }
@@ -9050,7 +9052,7 @@ impl AppController {
     }
 
     fn format_settings_dump_json(&self) -> String {
-        let s = self.settings.borrow();
+        let s = self.shared.settings.borrow();
         let fb = self.settings_feedback.borrow();
         serde_json::json!({
             "search_engine": s.search_engine.as_str(),
@@ -9060,7 +9062,7 @@ impl AppController {
             "startup_url": s.startup_url,
             "new_tab_mode": s.new_tab_mode.as_str(),
             "new_tab_url": s.new_tab_url,
-            "adblock_enabled": self.adblock_runtime.is_enabled(),
+            "adblock_enabled": self.shared.adblock_runtime.is_enabled(),
             "adblock_setting": s.adblock_enabled,
             "bookmark_bar": s.bookmark_bar,
             "download_dir": s.download_dir,
@@ -9073,15 +9075,15 @@ impl AppController {
             "default_zoom_percent": s.default_zoom_percent,
             "clear_data_status": fb.clear_data_status,
             "clear_data_busy": fb.clear_data_busy,
-            "read_only": self.cfg.read_only,
-            "twitch_account": self.account.dump_json(),
+            "read_only": self.shared.cfg.read_only,
+            "twitch_account": self.shared.account.dump_json(),
         })
         .to_string()
     }
 
     fn format_downloads_dump_json(&self) -> String {
-        let active_map = self.active_downloads.borrow();
-        let store = self.download_store.borrow();
+        let active_map = self.shared.active_downloads.borrow();
+        let store = self.shared.download_store.borrow();
         let items: Vec<serde_json::Value> = store
             .items_if_loaded()
             .iter()
@@ -9105,8 +9107,8 @@ impl AppController {
         serde_json::json!({
             "loaded": store.is_loaded(),
             "active_count": active_map.len(),
-            "pending_save_dialogs": self.pending_save_dialogs.borrow().len(),
-            "parked_webviews": self.parked_download_webviews.borrow().len(),
+            "pending_save_dialogs": self.shared.pending_save_dialogs.borrow().len(),
+            "parked_webviews": self.shared.parked_download_webviews.borrow().len(),
             "close_confirm_visible": self.close_confirm_visible.get(),
             "total_count": items.len(),
             "items": items,
