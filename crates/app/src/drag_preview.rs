@@ -250,7 +250,9 @@ impl Preview {
                         width as usize * height as usize * 4,
                     );
                     let rgba = bgra
-                        .chunks_exact(4)
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
                         .flat_map(|p| [p[2], p[1], p[0], 255])
                         .collect();
                     picture = Some((width as u32, height as u32, rgba));
