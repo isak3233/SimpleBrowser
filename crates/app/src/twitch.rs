@@ -270,6 +270,8 @@ struct ChannelTabState {
     partner: bool,
     /// Video and chat only, without navigation, sidebar and info row.
     theater: bool,
+    /// Where the page was scrolled to when the tab was left.
+    page_scroll: f32,
     qualities: Vec<Quality>,
     selected_quality_id: String,
     paused: bool,
@@ -300,6 +302,20 @@ struct ChannelTabState {
     rewards: ChannelRewards,
 }
 
+/// Where the video window goes. `video` may start above the line `top`, where the page it lies
+/// on begins: it keeps its size, and the second value is how many of its rows are scrolled out.
+/// The size never depends on how far the page is scrolled.
+fn place_video(client: (i32, i32), video: PhysicalBounds, top: i32) -> (PhysicalBounds, i32) {
+    let x = video.x.clamp(0, client.0);
+    let bounds = PhysicalBounds {
+        x,
+        y: video.y,
+        width: video.width.min(client.0 - x).max(0),
+        height: video.height.min(client.1 - top).max(0),
+    };
+    (bounds, top.saturating_sub(video.y).clamp(0, bounds.height))
+}
+
 /// How long a muted or paused background tab keeps decoding video.
 const HIDDEN_VIDEO_GRACE: Duration = Duration::from_secs(60);
 
@@ -328,6 +344,7 @@ impl ChannelTabState {
             tags: Vec::new(),
             partner: false,
             theater: false,
+            page_scroll: 0.0,
             qualities: Vec::new(),
             selected_quality_id: String::new(),
             paused: false,
@@ -628,7 +645,7 @@ pub struct TwitchController {
 
     // Currently active tab id and cached mpv bounds
     active_tab_id: Cell<Option<i32>>,
-    last_mpv_bounds: Cell<Option<PhysicalBounds>>,
+    last_mpv_bounds: Cell<Option<(PhysicalBounds, i32)>>,
     fullscreen_active: Cell<bool>,
 
     // For the account: the images it shows, and whom to tell when new ones have arrived.
@@ -958,6 +975,14 @@ impl TwitchController {
         let player = self.players.borrow().get(&tab_id).cloned();
         if let Some(player) = player {
             player.set_visible(false);
+        }
+
+        // Kept for when the tab is shown again.
+        if self.active_tab_id.get() == Some(tab_id)
+            && let Some(ui) = self.ui.upgrade()
+            && let Some(ch) = self.channels.borrow_mut().get_mut(&tab_id)
+        {
+            ch.page_scroll = ui.global::<TwitchChannel>().get_page_scroll();
         }
 
         // Release UI chat/home models so hidden tabs hold zero Slint image buffers. Nothing is
@@ -1840,6 +1865,16 @@ impl TwitchController {
                 "has_client": has_client,
                 "has_image_loader": has_image_loader,
             });
+            val["page_scroll"] = serde_json::json!(self.ui.upgrade().map(|ui| {
+                let tc = ui.global::<TwitchChannel>();
+                [tc.get_page_scroll(), tc.get_page_scroll_max()]
+            }));
+            // x, y, width, height and the rows scrolled out at the top.
+            val["video_window"] = serde_json::json!(
+                self.last_mpv_bounds
+                    .get()
+                    .map(|(b, clipped)| [b.x, b.y, b.width, b.height, clipped])
+            );
             self.rewards_dump(ch, &mut val);
             return Some(val.to_string());
         }
@@ -2266,6 +2301,14 @@ impl TwitchController {
             OverlayAction::ToggleTheater => self.toggle_theater(),
             // The menu lives in the overlay itself.
             OverlayAction::OpenQualityMenu(_) => Vec::new(),
+            OverlayAction::ScrollPage(delta) => {
+                if let Some(ui) = self.ui.upgrade() {
+                    // 60 px a notch, as the wheel does over the rest of the page.
+                    ui.global::<TwitchChannel>()
+                        .invoke_scroll_page(delta as f32 / 2.0);
+                }
+                Vec::new()
+            }
         }
     }
 
@@ -3476,6 +3519,13 @@ impl TwitchController {
             // Another tab or channel: the chat starts at the bottom again, and nothing typed
             // on the previous page stays.
             self.clear_page_input();
+            tc.set_page_scroll_glides(false);
+            tc.set_page_scroll(
+                self.channels
+                    .borrow()
+                    .get(&tab_id)
+                    .map_or(0.0, |ch| ch.page_scroll),
+            );
             self.chat_session.set(self.chat_session.get().wrapping_add(1));
             tc.set_chat_session(self.chat_session.get());
             self.repopulate_chat_model_for_tab(tab_id);
@@ -4103,12 +4153,15 @@ impl TwitchController {
         let Some(hwnd) = parent_hwnd else {
             return Err("Huvudfönstret är inte redo än.".to_string());
         };
-        let bounds = self.compute_video_bounds(hwnd).unwrap_or(PhysicalBounds {
-            x: 0,
-            y: 84,
-            width: 640,
-            height: 360,
-        });
+        let (bounds, clipped) = self.compute_video_bounds(hwnd).unwrap_or((
+            PhysicalBounds {
+                x: 0,
+                y: 84,
+                width: 640,
+                height: 360,
+            },
+            0,
+        ));
         let ch_muted = self.channels.borrow().get(&tab_id).is_some_and(|ch| ch.muted);
         let player = MpvPlayer::new(hwnd, bounds, self.env_muted || ch_muted, &self.mpv_opts)?;
         let post = Rc::clone(&self.post_event);
@@ -4117,6 +4170,10 @@ impl TwitchController {
         });
         // Also turns a double click into an overlay action (fullscreen).
         player.set_overlay_enabled(true);
+        // A scrolled page: the new window must not show above it.
+        if clipped > 0 {
+            let _ = player.place(bounds, clipped);
+        }
         let player = Rc::new(player);
         self.players.borrow_mut().insert(tab_id, Rc::clone(&player));
         Ok(player)
@@ -4124,7 +4181,7 @@ impl TwitchController {
 
     fn current_video_physical_height(&self, parent_hwnd: Option<isize>) -> u32 {
         if let Some(hwnd) = parent_hwnd
-            && let Some(bounds) = self.compute_video_bounds(hwnd)
+            && let Some((bounds, _)) = self.compute_video_bounds(hwnd)
             && bounds.height > 0
         {
             return bounds.height as u32;
@@ -4132,18 +4189,20 @@ impl TwitchController {
         720
     }
 
-    fn compute_video_bounds(&self, parent_hwnd: isize) -> Option<PhysicalBounds> {
+    /// The video window's rectangle and how many rows at its top are scrolled out of the page.
+    fn compute_video_bounds(&self, parent_hwnd: isize) -> Option<(PhysicalBounds, i32)> {
         let (client_w, client_h) = window_ops::client_size(parent_hwnd);
         if client_w <= 0 || client_h <= 0 {
             return None;
         }
         if self.fullscreen_active.get() {
-            return Some(PhysicalBounds {
+            let bounds = PhysicalBounds {
                 x: 0,
                 y: 0,
                 width: client_w,
                 height: client_h,
-            });
+            };
+            return Some((bounds, 0));
         }
         let ui = self.ui.upgrade()?;
         let tc = ui.global::<TwitchChannel>();
@@ -4163,16 +4222,17 @@ impl TwitchController {
             return None;
         }
 
-        let x = vx.clamp(0, client_w);
-        let y = (chrome_px + vy).clamp(0, client_h);
-        let width = vw.min(client_w - x).max(0);
-        let height = vh.min(client_h - y).max(0);
-        Some(PhysicalBounds {
-            x,
-            y,
-            width,
-            height,
-        })
+        let clip_y = (f64::from(tc.get_video_clip_y()) * scale).round() as i32;
+        Some(place_video(
+            (client_w, client_h),
+            PhysicalBounds {
+                x: vx,
+                y: chrome_px + vy,
+                width: vw,
+                height: vh,
+            },
+            chrome_px + clip_y,
+        ))
     }
 
     fn sync_active_mpv_bounds(&self, parent_hwnd: Option<isize>, force: bool) {
@@ -4197,15 +4257,16 @@ impl TwitchController {
         let Some(hwnd) = parent_hwnd else {
             return;
         };
-        let Some(bounds) = self.compute_video_bounds(hwnd) else {
+        let Some((bounds, clipped)) = self.compute_video_bounds(hwnd) else {
             player.set_visible(false);
             return;
         };
-        if force || self.last_mpv_bounds.get() != Some(bounds) {
-            self.last_mpv_bounds.set(Some(bounds));
-            let _ = player.set_bounds(bounds);
+        if force || self.last_mpv_bounds.get() != Some((bounds, clipped)) {
+            self.last_mpv_bounds.set(Some((bounds, clipped)));
+            let _ = player.place(bounds, clipped);
         }
-        player.set_visible(true);
+        // Scrolled out entirely: hidden, and the sound goes on.
+        player.set_visible(clipped < bounds.height);
     }
 
     // -----------------------------------------------------------------------
@@ -4475,6 +4536,27 @@ enum ChatBatchOp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrolled_video_keeps_its_size_and_loses_rows_at_the_top() {
+        let video = |y| PhysicalBounds {
+            x: 240,
+            y,
+            width: 1000,
+            height: 562,
+        };
+        let client = (1600, 900);
+        // Not scrolled, partly, entirely and far past.
+        assert_eq!(place_video(client, video(134), 134), (video(134), 0));
+        assert_eq!(place_video(client, video(-16), 134), (video(-16), 150));
+        assert_eq!(place_video(client, video(-428), 134), (video(-428), 562));
+        assert_eq!(place_video(client, video(-900), 134).1, 562);
+        // A window too small for the video caps it the same at every position.
+        let small = (1600, 400);
+        assert_eq!(place_video(small, video(134), 134).0.height, 266);
+        assert_eq!(place_video(small, video(34), 134).0.height, 266);
+        assert_eq!(place_video(small, video(34), 134).1, 100);
+    }
 
     #[test]
     fn hidden_video_stops_only_when_unheard_for_a_while() {

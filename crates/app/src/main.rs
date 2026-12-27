@@ -77,6 +77,8 @@ pub mod window_ops {
         DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST,
         MONITORINFO, MonitorFromWindow, ReleaseDC, SRCCOPY, SelectObject,
     };
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -85,7 +87,7 @@ pub mod window_ops {
         IsIconic, IsWindowVisible, LR_DEFAULTSIZE, LR_SHARED, LoadImageW, PostMessageW, SW_HIDE,
         SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
         SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
-        SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, WINDOWPLACEMENT, WM_CLOSE,
+        SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, WINDOWPLACEMENT, WM_CLOSE, WM_MOUSEWHEEL,
         WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PARENTNOTIFY, WM_RBUTTONDOWN,
         WM_RBUTTONUP, WM_SETICON, WM_XBUTTONDOWN, WM_XBUTTONUP, WS_CLIPCHILDREN, WS_MAXIMIZE,
         WS_OVERLAPPEDWINDOW,
@@ -233,6 +235,22 @@ pub mod window_ops {
             return;
         };
         let at = LPARAM(((y as isize) << 16) | (x as isize & 0xFFFF));
+        if button.starts_with("wheel") {
+            // Wheel messages carry screen coordinates and the delta in the high word.
+            let mut point = POINT { x, y };
+            let delta: i16 = if button == "wheel-up" { 120 } else { -120 };
+            unsafe {
+                let _ = ClientToScreen(hwnd, &mut point);
+                let _ = PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), at);
+                let _ = PostMessageW(
+                    Some(hwnd),
+                    WM_MOUSEWHEEL,
+                    WPARAM((usize::from(delta as u16)) << 16),
+                    LPARAM(((point.y as isize) << 16) | (point.x as isize & 0xFFFF)),
+                );
+            }
+            return;
+        }
         // Message pair and wParam of the press and the release.
         let (down, up, down_w, up_w): (u32, u32, usize, usize) = match button {
             "right" => (WM_RBUTTONDOWN, WM_RBUTTONUP, 2, 0),

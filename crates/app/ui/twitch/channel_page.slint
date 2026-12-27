@@ -168,9 +168,13 @@ export component TwitchChannelPage inherits Rectangle {
     property <length> min-bottom-chrome-h: root.bare ? 0px : root.control-bar-h + root.quality-bar-h + root.min-info-h;
     property <length> min-bottom-chat-h: root.show-bottom-chat ? 210px : 0px;
 
+    // The centre column (video, channel info, "Om") is one scrolling page with its bar on the right.
+    property <length> gutter: root.bare ? 0px : 8px;
+    property <length> column-w: max(1px, root.center-w - root.gutter);
+
     // Exact 16:9 video rectangle unless window height demands capping to preserve info row / narrow chat.
     property <length> avail-h: max(1px, root.height - root.nav-h);
-    property <length> ideal-video-h: round(root.center-w / 1px * 9 / 16) * 1px;
+    property <length> ideal-video-h: round(root.column-w / 1px * 9 / 16) * 1px;
     property <length> max-video-h: max(120px, root.avail-h - root.min-bottom-chrome-h - root.min-bottom-chat-h);
 
     // Visual height used by layout even if login-open temporarily hides mpv. In theatre mode the
@@ -181,11 +185,24 @@ export component TwitchChannelPage inherits Rectangle {
             ? root.avail-h
             : max(1px, min(root.ideal-video-h, min(root.max-video-h, max(1px, root.avail-h - root.control-bar-h)))));
 
+    // What the page shows of its content; the bottom chat of a narrow window ends it early.
+    property <length> page-h: root.fullscreen
+        ? max(1px, root.height)
+        : (root.show-bottom-chat ? root.stage-video-h + root.min-bottom-chrome-h : root.avail-h);
+    property <length> content-h: root.stage-video-h + (root.bare ? 0px : below.preferred-height);
+    property <length> max-scroll: root.bare ? 0px : max(0px, root.content-h - root.page-h);
+    // Glides to the wheel's target; theatre and fullscreen show the top without losing it.
+    property <length> glide: TwitchChannel.page-scroll;
+    animate glide { duration: TwitchChannel.page-scroll-glides ? 90ms : 0ms; easing: ease-out; }
+    property <length> offset: clamp(root.glide, 0px, root.max-scroll);
+
     property <length> computed-video-x: root.fullscreen ? 0px : root.center-x;
-    property <length> computed-video-y: root.fullscreen ? 0px : root.nav-h;
+    property <length> computed-video-y: root.fullscreen ? 0px : root.nav-h - root.offset;
+    // The video is cut off above this line.
+    property <length> computed-video-clip-y: root.fullscreen ? 0px : root.nav-h;
     property <length> computed-video-w: root.login-open
         ? 0px
-        : (root.fullscreen ? max(1px, root.width) : max(1px, root.center-w));
+        : (root.fullscreen ? max(1px, root.width) : root.column-w);
     property <length> computed-video-h: root.login-open ? 0px : root.stage-video-h;
 
     function sync-video-rect() {
@@ -193,11 +210,17 @@ export component TwitchChannelPage inherits Rectangle {
             root.computed-video-x,
             root.computed-video-y,
             root.computed-video-w,
-            root.computed-video-h
+            root.computed-video-h,
+            root.computed-video-clip-y
         );
     }
 
-    init => { root.sync-video-rect(); }
+    init => {
+        TwitchChannel.page-scroll-max = root.max-scroll;
+        root.sync-video-rect();
+    }
+    changed max-scroll => { TwitchChannel.page-scroll-max = root.max-scroll; }
+    changed computed-video-clip-y => { root.sync-video-rect(); }
     changed computed-video-x => { root.sync-video-rect(); }
     changed computed-video-y => { root.sync-video-rect(); }
     changed computed-video-w => { root.sync-video-rect(); }
@@ -225,12 +248,29 @@ export component TwitchChannelPage inherits Rectangle {
         auto-collapse: root.auto-collapse-sidebar;
     }
 
+    // === SCROLLING PAGE: video stage and everything below it ===
+    Rectangle {
+        x: root.computed-video-x;
+        y: root.computed-video-clip-y;
+        width: root.fullscreen ? max(1px, root.width) : max(1px, root.center-w);
+        height: root.page-h;
+        clip: true;
+
+        TouchArea {
+            scroll-event(ev) => {
+                if (root.max-scroll <= 0px || ev.delta-y == 0px) {
+                    return reject;
+                }
+                TwitchChannel.scroll-page(ev.delta-y);
+                accept
+            }
+
     // === VIDEO STAGE ===
     // Covered by native mpv child HWND when live; Slint never draws above the active video.
     Rectangle {
-        x: root.computed-video-x;
-        y: root.computed-video-y;
-        width: root.fullscreen ? max(1px, root.width) : max(1px, root.center-w);
+        x: 0px;
+        y: -root.offset;
+        width: root.fullscreen ? max(1px, root.width) : root.column-w;
         height: root.stage-video-h;
         background: Theme.video-bg;
         clip: true;
@@ -489,19 +529,14 @@ export component TwitchChannelPage inherits Rectangle {
     }
 
     // === BELOW-VIDEO CONTENT (optional control bar + channel info row + "Om <kanal>" card) ===
-    if !root.bare : Rectangle {
-        x: root.center-x;
-        y: root.nav-h + root.stage-video-h;
-        width: root.center-w;
-        height: root.show-bottom-chat
-            ? root.min-bottom-chrome-h
-            : max(0px, root.height - root.nav-h - root.stage-video-h);
-        background: TwitchTheme.bg-page;
-        clip: true;
-
-        VerticalLayout {
-            spacing: 0px;
-            padding: 0px;
+    below := VerticalLayout {
+        visible: !root.bare;
+        x: 0px;
+        y: root.stage-video-h - root.offset;
+        width: root.column-w;
+        height: self.preferred-height;
+        spacing: 0px;
+        padding: 0px;
 
             // --- Optional legacy control bar (only when show-control-bar == true) ---
             if root.show-ctrl : Rectangle {
@@ -743,16 +778,7 @@ export component TwitchChannelPage inherits Rectangle {
                 }
             }
 
-            // --- Scrollable Channel Info Row + "Om <kanal>" Section ---
-            info-scroll := Flickable {
-                vertical-stretch: 1;
-                content-width: self.width;
-                content-height: info-col.preferred-height;
-
                 info-col := VerticalLayout {
-                    x: 0px;
-                    y: 0px;
-                    width: info-scroll.width;
                     padding-left: root.compact-center ? 14px : 20px;
                     padding-right: root.compact-center ? 14px : 20px;
                     padding-top: root.narrow-layout ? 10px : 16px;
@@ -1116,6 +1142,54 @@ export component TwitchChannelPage inherits Rectangle {
                             }
                         }
                     }
+                }
+    }
+        }
+
+        // Scroll bar in the gutter beside the video, which covers everything Slint draws.
+        if root.max-scroll > 0px : Rectangle {
+            x: parent.width - 8px;
+            y: 4px;
+            width: 8px;
+            height: max(24px, parent.height - 8px);
+
+            property <length> thumb-h: clamp(self.height * (root.page-h / root.content-h), 24px, self.height);
+            property <length> travel: max(1px, self.height - self.thumb-h);
+
+            Rectangle {
+                x: 2px;
+                y: parent.travel * (root.offset / root.max-scroll);
+                width: 4px;
+                height: parent.thumb-h;
+                border-radius: 2px;
+                background: page-bar.pressed
+                    ? TwitchTheme.text-secondary
+                    : (page-bar.has-hover ? #7a7a88cc : #53535faa);
+            }
+
+            page-bar := TouchArea {
+                mouse-cursor: pointer;
+                property <length> drag-y: 0px;
+                property <length> drag-from: 0px;
+                pointer-event(ev) => {
+                    if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
+                        self.drag-y = self.mouse-y;
+                        self.drag-from = root.offset;
+                    }
+                }
+                moved => {
+                    if (self.pressed) {
+                        TwitchChannel.page-scroll-glides = false;
+                        TwitchChannel.page-scroll = clamp(
+                            self.drag-from + (self.mouse-y - self.drag-y) * (root.max-scroll / parent.travel),
+                            0px,
+                            root.max-scroll
+                        );
+                    }
+                }
+                scroll-event(ev) => {
+                    TwitchChannel.scroll-page(ev.delta-y);
+                    accept
                 }
             }
         }

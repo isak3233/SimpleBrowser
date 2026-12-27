@@ -392,7 +392,7 @@ fn main() -> Result<(), String> {
                 OverlayAction::SelectQuality(id) => st.quality_id = id,
                 OverlayAction::ToggleFullscreen => st.fullscreen = !st.fullscreen,
                 OverlayAction::ToggleTheater => st.theater = !st.theater,
-                OverlayAction::OpenQualityMenu(_) => {}
+                OverlayAction::OpenQualityMenu(_) | OverlayAction::ScrollPage(_) => {}
             }
             let cloned = st.clone();
             drop(st);

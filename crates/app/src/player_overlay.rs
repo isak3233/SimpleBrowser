@@ -65,6 +65,9 @@ pub enum OverlayAction {
     ToggleFullscreen,
     ToggleTheater,
     OpenQualityMenu(bool),
+    /// The wheel turned over the video away from the volume control, in wheel deltas
+    /// (120 a notch, positive is up): the page under the video scrolls.
+    ScrollPage(i32),
 }
 
 /// Physical pixel dimensions and DPI scale factor (`dpi / 96.0`) of the mpv child window.

@@ -165,6 +165,13 @@ export global TwitchChannel {
     out property <length> video-y: 0px;
     out property <length> video-width: 0px;
     out property <length> video-height: 0px;
+    // Where the scrolling page starts: the video is not shown above this line.
+    out property <length> video-clip-y: 0px;
+
+    // The channel page's scroll position, kept per tab, and how far the page on screen can go.
+    in-out property <length> page-scroll: 0px;
+    in-out property <length> page-scroll-max: 0px;
+    in-out property <bool> page-scroll-glides: false;
 
     in property <bool> theater: false; /* video + chat, no navigation, sidebar or info row */
     in property <bool> fullscreen: false; /* the video fills the window */
@@ -225,8 +232,18 @@ export global TwitchChannel {
     callback claim-points();
 
     // Internal helpers used by TwitchChannelPage / TwitchChat to keep `out` properties read-only from Rust.
-    public function update-video-rect(x: length, y: length, w: length, h: length) {
-        if (root.video-x != x || root.video-y != y || root.video-width != w || root.video-height != h) {
+    // A wheel step over the page or the video; positive is up, as in PointerScrollEvent.
+    public function scroll-page(delta: length) {
+        if (root.page-scroll-max > 0px) {
+            root.page-scroll-glides = true;
+            root.page-scroll = clamp(min(root.page-scroll, root.page-scroll-max) - delta, 0px, root.page-scroll-max);
+        }
+    }
+
+    public function update-video-rect(x: length, y: length, w: length, h: length, clip-y: length) {
+        if (root.video-x != x || root.video-y != y || root.video-width != w || root.video-height != h
+            || root.video-clip-y != clip-y) {
+            root.video-clip-y = clip-y;
             root.video-x = x;
             root.video-y = y;
             root.video-width = w;

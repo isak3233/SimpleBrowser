@@ -5385,6 +5385,12 @@ impl AppController {
                 self.twitch.scroll_chat_for_script(notches);
                 self.schedule_script_step(Duration::ZERO);
             }
+            ScriptCommand::Scroll(px) => {
+                if let Some(ui) = self.ui.upgrade() {
+                    ui.global::<crate::TwitchChannel>().invoke_scroll_page(-px as f32);
+                }
+                self.schedule_script_step(Duration::ZERO);
+            }
             ScriptCommand::TwitchSimulateFail(fails) => {
                 self.twitch.simulate_stream_failure(fails);
                 self.schedule_script_step(Duration::ZERO);

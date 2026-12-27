@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use libloading::Library;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BLACK_BRUSH, DCX_CACHE, DCX_CLIPSIBLINGS, FillRect, GetDCEx, GetStockObject, HBRUSH, ReleaseDC,
-    ScreenToClient, UpdateWindow,
+    BLACK_BRUSH, CreateRectRgn, DCX_CACHE, DCX_CLIPSIBLINGS, DeleteObject, FillRect, GetDCEx,
+    GetStockObject, HBRUSH, ReleaseDC, ScreenToClient, SetWindowRgn, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -863,6 +863,17 @@ unsafe extern "system" fn mpv_host_wndproc(
                 apply_host_dispatch(hwnd, dispatch);
                 return LRESULT(0);
             }
+            let delta = i32::from((wparam.0 >> 16) as i16);
+            MPV_HOST_CBS.with(|map| {
+                if let Some(entry) = map.borrow_mut().get_mut(&key) {
+                    entry.pending_actions.push_back(OverlayAction::ScrollPage(delta));
+                }
+            });
+            // SAFETY: our own window; a plain posted message.
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_OVERLAY_ACTIONS, WPARAM(0), LPARAM(0));
+            }
+            return LRESULT(0);
         }
         WM_SETCURSOR => {
             if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
@@ -1266,6 +1277,8 @@ impl SendHandle {
 pub struct MpvPlayer {
     core: Rc<MpvCore>,
     hwnd: HWND,
+    /// The window region in use: clipped rows and size, `None` while the whole window shows.
+    clip: Cell<Option<(i32, i32, i32)>>,
 }
 
 impl MpvPlayer {
@@ -1336,7 +1349,11 @@ impl MpvPlayer {
             loaded.as_millis()
         ));
 
-        Ok(Self { core, hwnd })
+        Ok(Self {
+            core,
+            hwnd,
+            clip: Cell::new(None),
+        })
     }
 
     #[allow(dead_code)]
@@ -1551,6 +1568,39 @@ impl MpvPlayer {
 
     pub fn reload(&self, url: &str) -> Result<(), String> {
         self.play(url)
+    }
+
+    /// Moves the video to `bounds` and leaves its top `rows` pixels unshown, for a video that has
+    /// partly scrolled out of its page. The picture keeps its size.
+    pub fn place(&self, bounds: PhysicalBounds, rows: i32) -> Result<(), String> {
+        let clip = (rows > 0).then_some((rows, bounds.width, bounds.height));
+        let hides_more = rows > self.clip.get().map_or(0, |c| c.0);
+        // The order keeps the window inside the page in between the two calls.
+        if hides_more {
+            self.set_clip(clip);
+            self.set_bounds(bounds)
+        } else {
+            let res = self.set_bounds(bounds);
+            self.set_clip(clip);
+            res
+        }
+    }
+
+    fn set_clip(&self, clip: Option<(i32, i32, i32)>) {
+        if self.clip.replace(clip) == clip {
+            return;
+        }
+        // SAFETY: our own window; the system owns the region once it is set.
+        unsafe {
+            let region = clip.map(|(rows, width, height)| {
+                CreateRectRgn(0, rows.min(height), width, height)
+            });
+            if SetWindowRgn(self.hwnd, region, true) == 0
+                && let Some(region) = region
+            {
+                let _ = DeleteObject(region.into());
+            }
+        }
     }
 
     pub fn set_bounds(&self, bounds: PhysicalBounds) -> Result<(), String> {
