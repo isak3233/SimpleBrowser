@@ -5,13 +5,18 @@ use super::*;
 use crate::drag_preview::{self, Preview};
 use crate::tab_drag::{self, Action, Drag, Outcome, Phase, Point, Rect, Strip};
 
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetCapture, VK_LBUTTON, VK_RBUTTON,
+    GetAsyncKeyState, GetCapture, VIRTUAL_KEY, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GetAncestor, GetCursorPos, GetSystemMetrics, SM_SWAPBUTTON, WindowFromPoint,
+    GA_ROOT, GW_HWNDNEXT, GWL_EXSTYLE, GetAncestor, GetCursorPos, GetSystemMetrics, GetTopWindow,
+    GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HWND_TOP, IsIconic,
+    IsWindowVisible, SM_SWAPBUTTON, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetWindowPlacement, SetWindowPos,
+    WINDOWPLACEMENT, WS_EX_TRANSPARENT, WindowFromPoint,
 };
 
 /// `tab-drag-state` in `tab_strip.slint`.
@@ -31,9 +36,145 @@ pub(super) struct DragSession {
     /// Where in the tab it was taken, logical px.
     grab: (f64, f64),
     preview: Option<Preview>,
+    /// The window follows the pointer itself: it has no other tab to leave behind.
+    window_move: Option<WindowMove>,
+    /// The window's only tab.
+    only_tab: bool,
     /// Ticks in a row that found the button up without a release message.
     released_ticks: u8,
     _timer: Timer,
+}
+
+/// The window of a dragged only tab, as it was before it started to follow the pointer.
+#[derive(Clone, Copy)]
+struct WindowMove {
+    hwnd: isize,
+    original: RECT,
+    was_maximized: bool,
+    /// From the window's top left corner to the pointer, logical px.
+    offset: (f64, f64),
+}
+
+impl WindowMove {
+    /// Takes hold of the window at `press`; a maximized one gets its restored size first.
+    fn begin(hwnd: isize, press: Point, scale: f64, no_activate: bool) -> Self {
+        let handle = HWND(hwnd as *mut std::ffi::c_void);
+        let mut original = RECT::default();
+        // SAFETY: valid out pointer.
+        let _ = unsafe { GetWindowRect(handle, &mut original) };
+        let offset = (
+            f64::from(press.x - original.left) / scale,
+            f64::from(press.y - original.top) / scale,
+        );
+        let was_maximized = window_ops::is_maximized(hwnd);
+        if was_maximized {
+            let mut placement = WINDOWPLACEMENT {
+                length: size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: valid pointer to a structure of the stated length.
+            unsafe {
+                if GetWindowPlacement(handle, &mut placement).is_ok() {
+                    placement.showCmd = if no_activate {
+                        SW_SHOWNOACTIVATE.0 as u32
+                    } else {
+                        SW_SHOWNORMAL.0 as u32
+                    };
+                    let _ = SetWindowPlacement(handle, &placement);
+                }
+            }
+        }
+        Self {
+            hwnd,
+            original,
+            was_maximized,
+            offset,
+        }
+    }
+
+    fn follow(&self, at: Point) {
+        let scale = f64::from(drag_preview::dpi_at(at)) / 96.0;
+        let x = at.x - (self.offset.0 * scale).round() as i32;
+        let y = at.y - (self.offset.1 * scale).round() as i32;
+        self.place(x, y);
+    }
+
+    fn put_back(&self) {
+        if self.was_maximized {
+            window_ops::toggle_maximize(self.hwnd);
+        } else {
+            self.place(self.original.left, self.original.top);
+        }
+    }
+
+    fn place(&self, x: i32, y: i32) {
+        // SAFETY: a window of ours.
+        unsafe {
+            let _ = SetWindowPos(
+                HWND(self.hwnd as *mut std::ffi::c_void),
+                None,
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+/// Puts a window of ours above the others without giving it the focus.
+fn raise(hwnd: isize) {
+    // SAFETY: a window of ours.
+    unsafe {
+        let _ = SetWindowPos(
+            HWND(hwnd as *mut std::ffi::c_void),
+            Some(HWND_TOP),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// The topmost window at `at` when `skip` is not there: what `WindowFromPoint` would give if the
+/// dragged window were not under the pointer.
+fn window_below(at: Point, skip: isize) -> Option<isize> {
+    // SAFETY: plain queries while walking the z-order; a window that goes away ends the walk.
+    unsafe {
+        let mut next = GetTopWindow(None).ok();
+        while let Some(window) = next {
+            let mut rect = RECT::default();
+            let mut cloaked = 0u32;
+            if window.0 as isize != skip
+                && IsWindowVisible(window).as_bool()
+                && !IsIconic(window).as_bool()
+                && GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TRANSPARENT.0 as isize == 0
+                && GetWindowRect(window, &mut rect).is_ok()
+                && (rect.left..rect.right).contains(&at.x)
+                && (rect.top..rect.bottom).contains(&at.y)
+                && (DwmGetWindowAttribute(
+                    window,
+                    DWMWA_CLOAKED,
+                    (&raw mut cloaked).cast(),
+                    size_of::<u32>() as u32,
+                )
+                .is_err()
+                    || cloaked == 0)
+            {
+                return Some(window.0 as isize);
+            }
+            next = GetWindow(window, GW_HWNDNEXT).ok();
+        }
+    }
+    None
+}
+
+fn key_down(key: VIRTUAL_KEY) -> bool {
+    // SAFETY: plain query.
+    unsafe { GetAsyncKeyState(i32::from(key.0)) < 0 }
 }
 
 fn primary_button_down() -> bool {
@@ -196,6 +337,8 @@ impl SharedApp {
             real,
             grab,
             preview: None,
+            window_move: None,
+            only_tab: count == 1,
             released_ticks: 0,
             _timer: timer,
         }));
@@ -218,6 +361,11 @@ impl SharedApp {
             self.cancel_drag();
             return;
         };
+        // The focus may be in a web page, so the key messages may never reach us.
+        if key_down(VK_ESCAPE) {
+            self.cancel_drag();
+            return;
+        }
         if !primary_button_down() {
             // The release message is normally first; this catches one that never comes.
             let lost = self.drag.borrow_mut().as_mut().is_some_and(|session| {
@@ -242,15 +390,21 @@ impl SharedApp {
 
     /// The strip of another window of ours that is under `at`, with nothing on top of it there.
     fn strip_under(&self, at: Point, source: WindowId) -> Option<Strip> {
-        // SAFETY: plain queries; a point over no window gives a null handle.
-        let top = unsafe {
-            let hit = WindowFromPoint(POINT { x: at.x, y: at.y });
-            GetAncestor(hit, GA_ROOT)
+        let moving = self
+            .drag
+            .borrow()
+            .as_ref()
+            .and_then(|session| session.window_move.map(|w| w.hwnd));
+        let top = match moving {
+            Some(dragged) => window_below(at, dragged)?,
+            // SAFETY: plain queries; a point over no window gives a null handle.
+            None => unsafe {
+                let hit = WindowFromPoint(POINT { x: at.x, y: at.y });
+                GetAncestor(hit, GA_ROOT).0 as isize
+            },
         };
         let window = self.windows_snapshot().into_iter().find(|w| {
-            w.window_id != source
-                && !w.closing.get()
-                && w.parent_hwnd.get() == Some(top.0 as isize)
+            w.window_id != source && !w.closing.get() && w.parent_hwnd.get() == Some(top)
         })?;
         window.strip().filter(|s| s.rect.contains_within(at, 0))
     }
@@ -286,14 +440,31 @@ impl SharedApp {
         match action {
             Action::Detach => {
                 source.hide_popup();
-                let Some((tab_id, at)) = self
-                    .drag
-                    .borrow()
-                    .as_ref()
-                    .map(|session| (session.tab_id, session.drag.last()))
+                let Some((tab_id, at, press, only_tab)) =
+                    self.drag.borrow().as_ref().map(|session| {
+                        (
+                            session.tab_id,
+                            session.drag.last(),
+                            session.drag.press(),
+                            session.only_tab,
+                        )
+                    })
                 else {
                     return;
                 };
+                if only_tab {
+                    let (Some(hwnd), Some(ui)) = (source.parent_hwnd.get(), source.ui.upgrade())
+                    else {
+                        return;
+                    };
+                    let scale = f64::from(ui.window().scale_factor()).max(0.5);
+                    let held = WindowMove::begin(hwnd, press, scale, self.cfg.no_activate);
+                    source.update_maximized_property();
+                    if let Some(session) = self.drag.borrow_mut().as_mut() {
+                        session.window_move = Some(held);
+                    }
+                    return;
+                }
                 if let Some(ui) = source.ui.upgrade() {
                     ui.set_tab_drag_state(STRIP_LOOSE);
                     ui.set_loose_tab_id(tab_id);
@@ -313,7 +484,11 @@ impl SharedApp {
                 drop(preview);
             }
             Action::Follow(at) => {
-                if let Some(preview) = self
+                // Moving the window re-enters our event handlers: nothing may be borrowed.
+                let held = self.drag.borrow().as_ref().and_then(|s| s.window_move);
+                if let Some(held) = held {
+                    held.follow(at);
+                } else if let Some(preview) = self
                     .drag
                     .borrow_mut()
                     .as_mut()
@@ -324,8 +499,21 @@ impl SharedApp {
             }
             Action::Mark { window, index } => {
                 self.set_drop_marker(window, i32::try_from(index).unwrap_or(-1));
+                // The dragged window covers the strip it is held over.
+                if self.drag.borrow().as_ref().is_some_and(|s| s.window_move.is_some())
+                    && let Some(hwnd) = self.window_by_id(window).and_then(|w| w.parent_hwnd.get())
+                {
+                    raise(hwnd);
+                }
             }
-            Action::Unmark { window } => self.set_drop_marker(window, -1),
+            Action::Unmark { window } => {
+                self.set_drop_marker(window, -1);
+                if self.drag.borrow().as_ref().is_some_and(|s| s.window_move.is_some())
+                    && let Some(hwnd) = source.parent_hwnd.get()
+                {
+                    raise(hwnd);
+                }
+            }
         }
     }
 
@@ -385,6 +573,12 @@ impl SharedApp {
                     }
                 }
                 _ => {}
+            }
+        }
+        if let Some(held) = session.window_move {
+            held.put_back();
+            if let Some(source) = &source {
+                source.update_maximized_property();
             }
         }
         // A button still held must not reorder when it comes up.
