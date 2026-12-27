@@ -12,7 +12,7 @@ fn edge(content: Content) -> Poll {
     Poll::Playlist(EdgeReport {
         edge: content,
         clean_before_ad: (content == Content::Ad).then_some(Duration::ZERO),
-        trailing_clean_segments: usize::from(content == Content::Live),
+        trailing_clean_segments: if content == Content::Live { 14 } else { 0 },
     })
 }
 
@@ -336,4 +336,30 @@ fn a_line_that_gives_no_picture_is_dropped_and_another_one_is_tried() {
     assert!(out.contains(&Command::ReturnToMain));
     assert!(!m.in_break());
     assert_eq!(m.playing(), main);
+}
+
+#[test]
+fn main_line_returns_only_when_the_ad_is_out_of_reach_of_a_new_player() {
+    let mut p = Player::new(SwitchConfig::default());
+    let main = p.machine.main_line();
+    let seen = |line, at, poll| Event::Observed {
+        line,
+        at: sec(at),
+        poll,
+    };
+    p.event(1, seen(main, 1, edge(Content::Ad)));
+    p.event(2, seen(Line::Backup(1), 2, edge(Content::Live)));
+    assert_eq!(p.playing, Line::Backup(1));
+    for t in 3..=6 {
+        let tail = Poll::Playlist(EdgeReport {
+            edge: Content::Live,
+            clean_before_ad: Some(Duration::ZERO),
+            trailing_clean_segments: 3,
+        });
+        p.event(t, seen(main, t, tail));
+        assert_eq!(p.playing, Line::Backup(1), "the ad is three segments away");
+    }
+    p.event(7, seen(main, 7, edge(Content::Live)));
+    p.event(8, seen(main, 8, edge(Content::Live)));
+    assert_eq!(p.playing, main);
 }

@@ -10,6 +10,9 @@ const MIN_OPEN_INTERVAL: Duration = Duration::from_secs(3);
 const FRESH: Duration = Duration::from_secs(8);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 const HISTORY: usize = 32;
+/// A player starts about three segments behind the newest one, so the main line is only
+/// clean when this many of its last segments are; otherwise the end of the ad would show.
+const CLEAN_TAIL: usize = 4;
 
 /// IDs are unique for the lifetime of a controller, including across Reset.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -273,6 +276,10 @@ impl AdSwitch {
         if self.main_sample.is_some_and(|s| at <= s.at) {
             return;
         }
+        let clean_tail = match poll {
+            Poll::Playlist(report) => report.trailing_clean_segments >= CLEAN_TAIL,
+            _ => false,
+        };
         let content = match poll {
             Poll::Ended => {
                 self.retire_backups(out);
@@ -299,6 +306,8 @@ impl AdSwitch {
                 self.in_break = true;
                 self.counters.ad_breaks += 1;
             }
+            // The ad is still within reach of a new player: keep the backup.
+            Content::Live if self.in_break && !clean_tail => {}
             Content::Live if self.in_break => {
                 self.clean_polls += 1;
                 if self.clean_polls == 2 {
