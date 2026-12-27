@@ -4,6 +4,7 @@ mod adblock;
 mod address;
 mod app;
 mod chrome;
+mod drag_preview;
 mod downloads;
 mod memory;
 mod player;
@@ -15,7 +16,6 @@ mod settings;
 mod shortcuts;
 mod single_instance;
 mod store;
-#[allow(dead_code)] // used from the next commit on
 mod tab_drag;
 mod tabs;
 mod twitch;
@@ -73,7 +73,7 @@ pub mod window_ops {
     use std::path::Path;
 
     use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-    use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute, DwmSetWindowAttribute};
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
         DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST,
@@ -239,6 +239,41 @@ pub mod window_ops {
         (
             (rect.right - rect.left).max(0),
             (rect.bottom - rect.top).max(0),
+        )
+    }
+
+    /// Hides a window from the screen without it being hidden to itself.
+    pub fn set_cloaked(hwnd: isize, cloaked: bool) {
+        let value = i32::from(cloaked);
+        // SAFETY: the attribute is a BOOL of the size given.
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                HWND(hwnd as *mut c_void),
+                DWMWA_CLOAK,
+                (&raw const value).cast(),
+                size_of::<i32>() as u32,
+            );
+        }
+    }
+
+    /// The client size the window has, or goes back to if it is maximized.
+    pub fn restored_client_size(hwnd: isize) -> (i32, i32) {
+        if !is_maximized(hwnd) {
+            return client_size(hwnd);
+        }
+        let mut placement = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: valid out pointer of the stated length.
+        if unsafe { GetWindowPlacement(HWND(hwnd as *mut c_void), &mut placement) }.is_err() {
+            return client_size(hwnd);
+        }
+        let (frame_x, frame_y) = crate::chrome::frame_metrics_of(hwnd);
+        let r = placement.rcNormalPosition;
+        (
+            (r.right - r.left - 2 * frame_x).max(1),
+            (r.bottom - r.top - frame_y).max(1),
         )
     }
 
@@ -834,6 +869,8 @@ pub struct MainWindowPlacement {
     pub pos: Option<(i32, i32)>,
     pub size: Option<(u32, u32)>,
     pub no_activate: bool,
+    /// Kept invisible until the tab it was opened for has moved in.
+    pub cloaked: bool,
 }
 
 thread_local! {
@@ -924,6 +961,7 @@ pub fn open_browser_window(
         let ui_weak = ui.as_weak();
         let modifiers = Cell::new(ModifiersState::empty());
         let last_cursor = Cell::new(None::<(f64, f64)>);
+        let swallow_right = Cell::new(false);
         ui.window().on_winit_window_event(move |_winit_win, event| {
             let Some(controller) = ctrl_weak.upgrade() else {
                 return EventResult::Propagate;
@@ -952,6 +990,37 @@ pub fn open_browser_window(
                 }
                 WindowEvent::CursorMoved { position, .. } => {
                     last_cursor.set(Some((position.x, position.y)));
+                    controller.on_pointer_moved(position.x, position.y);
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Released,
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    controller.on_pointer_released();
+                }
+                // The right button calls a tab drag off and opens no menu.
+                WindowEvent::MouseInput {
+                    state,
+                    button: MouseButton::Right,
+                    ..
+                } => {
+                    let swallow = match state {
+                        ElementState::Pressed => {
+                            let called_off = controller.cancel_tab_drag();
+                            swallow_right.set(called_off);
+                            called_off
+                        }
+                        ElementState::Released => swallow_right.replace(false),
+                    };
+                    if swallow {
+                        return EventResult::PreventDefault;
+                    }
+                    if *state == ElementState::Pressed {
+                        controller.mark_active();
+                        controller.on_main_window_mouse_press(last_cursor.get());
+                        controller.focus_host();
+                    }
                 }
                 WindowEvent::MouseInput {
                     state,
@@ -979,6 +1048,11 @@ pub fn open_browser_window(
                 WindowEvent::KeyboardInput { event, .. }
                     if event.state == ElementState::Pressed =>
                 {
+                    if matches!(event.logical_key, Key::Named(NamedKey::Escape))
+                        && controller.cancel_tab_drag()
+                    {
+                        return EventResult::PreventDefault;
+                    }
                     if controller.handle_context_key(&event.logical_key) {
                         return EventResult::PreventDefault;
                     }
@@ -1050,6 +1124,15 @@ pub fn open_browser_window(
     on_ui!(on_activate_tab(id) => UiCommand::ActivateTab(id));
     on_ui!(on_toggle_tab_mute(id) => UiCommand::ToggleTabMute(id));
     on_ui!(on_move_tab(id, new_idx) => UiCommand::MoveTab(id, new_idx.max(0) as usize));
+    {
+        // Not through the queue: the drag has to exist before the pointer moves again.
+        let c = ctrl_weak.clone();
+        ui.on_tab_pressed(move |id| {
+            if let Some(ctrl) = c.upgrade() {
+                ctrl.on_tab_pressed(id);
+            }
+        });
+    }
     on_ui!(on_navigate(raw) => UiCommand::Navigate(raw.to_string()));
     on_ui!(on_address_cancelled() => UiCommand::AddressCancelled);
     on_ui!(on_go_back() => UiCommand::GoBack);
@@ -1187,7 +1270,11 @@ pub fn open_browser_window(
 
     drop(_guard);
 
+    let cloaked = placement.cloaked;
     if let Some(hwnd) = sync_hwnd {
+        if cloaked {
+            window_ops::set_cloaked(hwnd, true);
+        }
         finish_window_hwnd_setup(&ui, &controller, hwnd, is_initial);
     } else {
         let ui_weak = ui.as_weak();
@@ -1229,6 +1316,9 @@ pub fn open_browser_window(
             };
 
             drop(winit_win);
+            if cloaked {
+                window_ops::set_cloaked(hwnd, true);
+            }
 
             if let Some(controller) = ctrl_weak.upgrade() {
                 finish_window_hwnd_setup(&ui, &controller, hwnd, is_initial);
@@ -1272,6 +1362,7 @@ fn main() {
         pos: cfg.window_pos,
         size: cfg.window_size,
         no_activate: cfg.no_activate,
+        cloaked: false,
     };
 
     let mut selector = BackendSelector::new()

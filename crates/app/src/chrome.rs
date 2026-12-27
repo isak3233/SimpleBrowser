@@ -341,8 +341,16 @@ fn get_y_lparam(lparam: LPARAM) -> i32 {
     ((lparam.0 >> 16) & 0xFFFF) as i16 as i32
 }
 
+pub fn frame_metrics_of(hwnd: isize) -> (i32, i32) {
+    frame_metrics(HWND(hwnd as *mut c_void))
+}
+
 fn frame_metrics(hwnd: HWND) -> (i32, i32) {
-    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    frame_metrics_for_dpi(unsafe { GetDpiForWindow(hwnd) }.max(96))
+}
+
+/// Width of the sides and height of the bottom of the resize frame.
+pub fn frame_metrics_for_dpi(dpi: u32) -> (i32, i32) {
     let padded = unsafe { GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) };
     let frame_x = unsafe { GetSystemMetricsForDpi(SM_CXFRAME, dpi) } + padded;
     let frame_y = unsafe { GetSystemMetricsForDpi(SM_CYFRAME, dpi) } + padded;

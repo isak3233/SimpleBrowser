@@ -100,13 +100,25 @@ impl SharedApp {
         }
 
         let (cascaded, size) = source.new_window_placement();
+        self.open_window_for_tab(tab_id, (position.or(cascaded), size), false)
+    }
+
+    /// Opens a window at `placement` and moves the tab into it. `cloaked` keeps the empty
+    /// window from showing before the tab is there.
+    pub(super) fn open_window_for_tab(
+        self: &Rc<Self>,
+        tab_id: i32,
+        placement: WindowPlacement,
+        cloaked: bool,
+    ) -> bool {
         let before = self.windows_snapshot();
         crate::open_browser_window(
             self,
             crate::MainWindowPlacement {
-                pos: position.or(cascaded),
-                size,
+                pos: placement.0,
+                size: placement.1,
                 no_activate: self.cfg.no_activate,
+                cloaked,
             },
             false,
         );
@@ -118,6 +130,7 @@ impl SharedApp {
             return false;
         };
         target.adopt_tab.set(Some(tab_id));
+        target.uncover.set(cloaked);
         // A window opened from a running event loop usually gets its HWND a turn later.
         target.finish_adoption();
         true
@@ -141,6 +154,14 @@ impl AppController {
         // The page the window was born with has no views of its own.
         self.tabs.borrow_mut().take_tab(placeholder);
         self.sync_ui(false);
+        if self.uncover.replace(false)
+            && let Some(hwnd) = self.parent_hwnd.get()
+        {
+            // One frame later, when the strip and the page are drawn.
+            Timer::single_shot(Duration::from_millis(60), move || {
+                window_ops::set_cloaked(hwnd, false);
+            });
+        }
         self.shared.save_session_from_last_active();
     }
 

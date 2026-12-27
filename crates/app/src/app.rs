@@ -94,6 +94,7 @@ const MAX_TITLE_WRITES_PER_VISIT: u8 = 3;
 const SPA_VISIT_STABLE_DELAY: Duration = Duration::from_millis(1500);
 /// Minimum time a SPA URL must remain unchanged before a title change can commit it early.
 const SPA_TITLE_COMMIT_MIN_AGE: Duration = Duration::from_millis(500);
+mod drag;
 mod move_tab;
 
 const ZOOM_LEVELS: &[f64] = &[
@@ -770,6 +771,10 @@ pub struct AppController {
     closing: Cell<bool>,
     /// A tab to move here as soon as this new window has its HWND.
     adopt_tab: Cell<Option<i32>>,
+    /// Last pointer position reported to this window, client px.
+    pointer: Cell<(i32, i32)>,
+    /// The window is cloaked until the adopted tab is in it.
+    uncover: Cell<bool>,
 
     // Pure state (never borrowed across WebView2 / mpv / Win32 calls!)
     tabs: RefCell<TabStore>,
@@ -876,6 +881,8 @@ pub struct SharedApp {
     shutdown_deadline: Cell<Option<Instant>>,
     script_queue: RefCell<VecDeque<ScriptCommand>>,
     script_timer: RefCell<Timer>,
+    /// A tab held with the mouse.
+    drag: RefCell<Option<Box<drag::DragSession>>>,
 }
 
 impl SharedApp {
@@ -952,6 +959,7 @@ impl SharedApp {
             shutdown_deadline: Cell::new(None),
             script_queue: RefCell::new(script_queue),
             script_timer: RefCell::new(Timer::default()),
+            drag: RefCell::new(None),
         });
         UI_APP.with(|slot| {
             *slot.borrow_mut() = Some(Rc::downgrade(&shared));
@@ -1018,6 +1026,8 @@ impl SharedApp {
             parent_hwnd: Cell::new(None),
             closing: Cell::new(false),
             adopt_tab: Cell::new(None),
+            pointer: Cell::new((0, 0)),
+            uncover: Cell::new(false),
             tabs: RefCell::new(TabStore::with_id_counter(Rc::clone(&self.next_tab_id))),
             favicons: RefCell::new(HashMap::new()),
             hidden_since: RefCell::new(HashMap::new()),
@@ -1676,6 +1686,7 @@ impl SharedApp {
 
     pub fn begin_exit(&self) {
         self.exiting.set(true);
+        self.drag.borrow_mut().take();
         *self.script_timer.borrow_mut() = Timer::default();
         *self.restore_guard_timer.borrow_mut() = Timer::default();
         for win in self.windows_snapshot() {
@@ -3832,6 +3843,7 @@ impl AppController {
                 pos,
                 size,
                 no_activate: self.shared.cfg.no_activate,
+                cloaked: false,
             },
             false,
         );

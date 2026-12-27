@@ -79,6 +79,7 @@ export component TabStrip inherits Rectangle {
     callback toggle-tab-mute(int);
     callback tab-context-menu(int);
     callback move-tab(int, int);
+    callback tab-pressed(int);
     callback window-minimize();
     callback window-toggle-maximize();
     callback window-close();
@@ -105,11 +106,16 @@ export component TabStrip inherits Rectangle {
     property <int> drag-from-index: -1;
     property <length> drag-delta-x: 0px;
     property <bool> is-dragging: false;
-    property <int> drop-target-index: root.is-dragging && root.tab-count > 0
+    // Set from outside while a tab is pulled out of the strip (1) or the drag was called off (2):
+    // the strip then neither marks a drop nor reorders.
+    in-out property <int> drag-state: 0;
+    in property <int> loose-tab-id: -1;
+    property <int> drop-target-index: root.is-dragging && root.drag-state == 0 && root.tab-count > 0
         ? clamp(floor(((root.drag-from-index * root.tab-width) + (root.tab-width / 2) + root.drag-delta-x) / root.tab-width), 0, root.tab-count - 1)
         : -1;
 
     out property <length> tabs-area-left: strip-left-pad;
+    out property <length> tab-slot-width: tab-width;
     out property <length> tabs-area-right: strip-left-pad + visible-tabs-width + new-tab-gap + new-tab-btn-size;
     out property <length> window-buttons-left: root.width - win-buttons-total-width;
     out property <length> window-buttons-right: root.width;
@@ -144,6 +150,7 @@ export component TabStrip inherits Rectangle {
             width: root.tab-width;
             height: root.tab-height;
             background: transparent;
+            opacity: tab.id == root.loose-tab-id ? 0.4 : 1.0;
 
             // Right separator line between inactive adjacent tabs
             if !is-active && !is-hovered && idx < root.tab-count - 1 && root.tabs[idx + 1].id != root.active-tab-id : Rectangle {
@@ -212,6 +219,8 @@ export component TabStrip inherits Rectangle {
                         root.drag-from-index = idx;
                         root.drag-delta-x = 0px;
                         root.is-dragging = false;
+                        root.drag-state = 0;
+                        root.tab-pressed(tab.id);
                         root.activate-tab(tab.id);
                     } else if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.up) {
                         if (root.is-dragging && root.drag-tab-id == tab.id && root.drop-target-index >= 0 && root.drop-target-index != idx) {
