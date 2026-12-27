@@ -1,0 +1,82 @@
+import { TwitchTheme } from "theme.slint";
+
+export component HoverCardWindow inherits Window {
+    title: "SimpleBrowserTwitchHover";
+    no-frame: true;
+    background: TwitchTheme.bg-surface;
+    default-font-family: TwitchTheme.font-family;
+
+    in property <bool> collapsed: false;
+    in property <string> channel-name: "";
+    in property <string> channel-game: "";
+    in property <string> stream-title: "";
+    in property <string> viewers-text: "";
+    in property <bool> live: true;
+    out property <length> card-height: card-col.preferred-height;
+
+    width: 208px;
+
+    card-col := VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: 208px;
+        padding: 10px;
+        spacing: 4px;
+        alignment: start;
+
+        if root.collapsed && root.channel-name != "" : Text {
+            text: root.channel-game != "" && root.live
+                ? (root.channel-name + " • " + root.channel-game)
+                : root.channel-name;
+            color: TwitchTheme.link;
+            font-family: TwitchTheme.font-family;
+            font-size: 14px;
+            font-weight: 600;
+            wrap: word-wrap;
+            max-height: 40px;
+            overflow: elide;
+        }
+
+        if root.stream-title != "" && root.live : Text {
+            text: root.stream-title;
+            color: TwitchTheme.text-primary;
+            font-family: TwitchTheme.font-family;
+            font-size: 14px;
+            font-weight: 400;
+            line-height-factor: 1.18;
+            wrap: word-wrap;
+            max-height: 40px;
+            overflow: elide;
+        }
+
+        if root.collapsed && root.live && root.viewers-text != "" : HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+
+            Rectangle {
+                width: 8px;
+                height: 8px;
+                y: 5px;
+                border-radius: 4px;
+                background: TwitchTheme.live-red;
+            }
+
+            Text {
+                text: "Live | " + root.viewers-text + " tittare";
+                color: TwitchTheme.text-alt;
+                font-family: TwitchTheme.font-family;
+                font-size: 14px;
+                font-weight: 400;
+                overflow: elide;
+            }
+        }
+
+        if root.collapsed && !root.live : Text {
+            text: "Offline";
+            color: TwitchTheme.text-secondary;
+            font-family: TwitchTheme.font-family;
+            font-size: 14px;
+            font-weight: 400;
+        }
+    }
+}

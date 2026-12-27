@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -114,11 +114,23 @@ enum Failure {
     Bad,
 }
 
+/// How a decoded image is fitted into the requested physical pixel size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResizeMode {
+    /// Scale down to fit within `max_w x max_h`, keeping aspect ratio; never scales up.
+    Fit,
+    /// Center-crop to `max_w : max_h` and scale to exact `max_w x max_h`.
+    Cover,
+    /// Center-crop square, scale to exact `max_w x max_h`, and apply an anti-aliased circular mask.
+    Circle,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Key {
     url: Arc<str>,
     max_w: u32,
     max_h: u32,
+    mode: ResizeMode,
 }
 
 struct Cached {
@@ -206,10 +218,22 @@ impl ImageLoader {
     ///
     /// Never blocks on I/O.
     pub fn get_decoded(&self, url: &str, max_w: u32, max_h: u32) -> Option<DecodedImage> {
+        self.get_decoded_with_mode(url, max_w, max_h, ResizeMode::Fit)
+    }
+
+    /// Like [`get_decoded`](Self::get_decoded), with an explicit [`ResizeMode`].
+    pub fn get_decoded_with_mode(
+        &self,
+        url: &str,
+        max_w: u32,
+        max_h: u32,
+        mode: ResizeMode,
+    ) -> Option<DecodedImage> {
         let key = Key {
             url: url.into(),
-            max_w: max_w.min(MAX_DIMENSION),
-            max_h: max_h.min(MAX_DIMENSION),
+            max_w: max_w.clamp(1, MAX_DIMENSION),
+            max_h: max_h.clamp(1, MAX_DIMENSION),
+            mode,
         };
         let mut guard = self.shared.lock();
         let state = &mut *guard;
@@ -324,7 +348,7 @@ fn worker(shared: &Shared) {
         // A decoder bug on hostile input must not take the worker down.
         let result = catch_unwind(AssertUnwindSafe(|| {
             let bytes = (shared.fetch)(&key.url)?;
-            decode_image(&bytes, key.max_w, key.max_h).ok_or(Failure::Bad)
+            decode_image(&bytes, key.max_w, key.max_h, key.mode).ok_or(Failure::Bad)
         }))
         .unwrap_or(Err(Failure::Bad));
 
@@ -562,27 +586,27 @@ impl FrameSink {
 }
 
 /// Decodes PNG, JPEG, WebP (static or animated), or GIF (static or animated),
-/// downscaling each stored frame to fit within `max_w` x `max_h`.
-fn decode_image(bytes: &[u8], max_w: u32, max_h: u32) -> Option<DecodedImage> {
+/// scaling each stored frame according to `mode` and `max_w` x `max_h`.
+fn decode_image(bytes: &[u8], max_w: u32, max_h: u32, mode: ResizeMode) -> Option<DecodedImage> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         let image = decode_png(bytes)?;
         verify_rgba_len(&image)?;
-        return Some(DecodedImage::Static(Arc::new(downscale(
-            image, max_w, max_h,
+        return Some(DecodedImage::Static(Arc::new(resize_rgba(
+            image, max_w, max_h, mode,
         ))));
     }
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         let image = decode_jpeg(bytes)?;
         verify_rgba_len(&image)?;
-        return Some(DecodedImage::Static(Arc::new(downscale(
-            image, max_w, max_h,
+        return Some(DecodedImage::Static(Arc::new(resize_rgba(
+            image, max_w, max_h, mode,
         ))));
     }
     if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-        return decode_webp_image(bytes, max_w, max_h);
+        return decode_webp_image(bytes, max_w, max_h, mode);
     }
     if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return decode_gif_image(bytes, max_w, max_h);
+        return decode_gif_image(bytes, max_w, max_h, mode);
     }
     None
 }
@@ -590,7 +614,8 @@ fn decode_image(bytes: &[u8], max_w: u32, max_h: u32) -> Option<DecodedImage> {
 #[cfg(test)]
 /// PNG, JPEG, WebP, or GIF to RGBA. Animations give their first frame unscaled.
 fn decode(bytes: &[u8]) -> Option<Rgba> {
-    decode_image(bytes, MAX_DIMENSION, MAX_DIMENSION).map(|d| (*d.first_frame()).clone())
+    decode_image(bytes, MAX_DIMENSION, MAX_DIMENSION, ResizeMode::Fit)
+        .map(|d| (*d.first_frame()).clone())
 }
 
 fn decode_png(bytes: &[u8]) -> Option<Rgba> {
@@ -788,7 +813,12 @@ fn webp_buf_to_rgba(width: u32, height: u32, has_alpha: bool, buf: Vec<u8>) -> O
     })
 }
 
-fn decode_webp_image(bytes: &[u8], max_w: u32, max_h: u32) -> Option<DecodedImage> {
+fn decode_webp_image(
+    bytes: &[u8],
+    max_w: u32,
+    max_h: u32,
+    mode: ResizeMode,
+) -> Option<DecodedImage> {
     if !webp_frames_ok(bytes.get(12..)?) {
         return None;
     }
@@ -814,8 +844,8 @@ fn decode_webp_image(bytes: &[u8], max_w: u32, max_h: u32) -> Option<DecodedImag
     {
         decoder.read_image(&mut buf).ok()?;
         let rgba = webp_buf_to_rgba(width, height, has_alpha, buf)?;
-        return Some(DecodedImage::Static(Arc::new(downscale(
-            rgba, max_w, max_h,
+        return Some(DecodedImage::Static(Arc::new(resize_rgba(
+            rgba, max_w, max_h, mode,
         ))));
     }
 
@@ -844,7 +874,7 @@ fn decode_webp_image(bytes: &[u8], max_w: u32, max_h: u32) -> Option<DecodedImag
                 rgb_into_rgba(&buf, &mut rgba_scratch);
                 &rgba_scratch
             };
-            downscale_ref(width, height, rgba, max_w, max_h)
+            resize_rgba_ref(width, height, rgba, max_w, max_h, mode)
         });
         if !fits {
             return sink.into_static();
@@ -923,7 +953,12 @@ fn blit_gif_frame(
     }
 }
 
-fn decode_gif_image(bytes: &[u8], max_w: u32, max_h: u32) -> Option<DecodedImage> {
+fn decode_gif_image(
+    bytes: &[u8],
+    max_w: u32,
+    max_h: u32,
+    mode: ResizeMode,
+) -> Option<DecodedImage> {
     let mut options = gif::DecodeOptions::new();
     options.set_color_output(gif::ColorOutput::RGBA);
     options.set_memory_limit(gif::MemoryLimit::Bytes(
@@ -996,7 +1031,7 @@ fn decode_gif_image(bytes: &[u8], max_w: u32, max_h: u32) -> Option<DecodedImage
         blit_gif_frame(&mut canvas, width, height, &frame_buf, rect);
 
         let fits = sink.push(normalize_delay_ms(u32::from(delay) * 10), || {
-            downscale_ref(width, height, &canvas, max_w, max_h)
+            resize_rgba_ref(width, height, &canvas, max_w, max_h, mode)
         });
         if !fits {
             return sink.into_static();
@@ -1007,70 +1042,280 @@ fn decode_gif_image(bytes: &[u8], max_w: u32, max_h: u32) -> Option<DecodedImage
     sink.finish()
 }
 
-// --- Scaling ---
+// --- Scaling (Lanczos-3 in linear light with premultiplied alpha) ---
 
-/// Area-average downscale to fit within `max_w` x `max_h`. Colours are weighted by
-/// alpha so that invisible pixels do not bleed into visible ones.
-fn downscale(image: Rgba, max_w: u32, max_h: u32) -> Rgba {
-    let (mw, mh) = (u64::from(max_w.max(1)), u64::from(max_h.max(1)));
-    if u64::from(image.width) <= mw && u64::from(image.height) <= mh {
-        return image;
-    }
-    downscale_ref(image.width, image.height, &image.data, max_w, max_h)
+fn srgb_to_linear_lut() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = [0.0f32; 256];
+        for (i, slot) in table.iter_mut().enumerate() {
+            let v = i as f32 / 255.0;
+            *slot = if v <= 0.040_45 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            };
+        }
+        table
+    })
 }
 
-/// Area-average downscale from a borrowed RGBA slice.
-fn downscale_ref(width: u32, height: u32, src: &[u8], max_w: u32, max_h: u32) -> Rgba {
-    let (max_w, max_h) = (u64::from(max_w.max(1)), u64::from(max_h.max(1)));
-    let (sw, sh) = (u64::from(width), u64::from(height));
-    if sw <= max_w && sh <= max_h {
-        return Rgba {
-            width,
-            height,
-            data: src.to_vec(),
-        };
-    }
-    let (dw, dh) = if sw * max_h >= sh * max_w {
-        (max_w, ((sh * max_w + sw / 2) / sw).max(1))
+fn linear_to_srgb_u8(v: f32) -> u8 {
+    let v = v.clamp(0.0, 1.0);
+    let s = if v <= 0.003_130_8 {
+        12.92 * v
     } else {
-        (((sw * max_h + sh / 2) / sh).max(1), max_h)
+        1.055 * v.powf(1.0 / 2.4) - 0.055
     };
+    (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+}
 
-    // In units of 1/dw, source pixel i covers [i*dw, (i+1)*dw) and destination
-    // pixel x covers [x*sw, (x+1)*sw); likewise vertically. Exact in integers.
-    let total = sw * sh;
-    let mut data = Vec::with_capacity((dw * dh * 4) as usize);
-    let mut sums = vec![[0u64; 4]; dw as usize];
-    for y in 0..dh {
-        sums.fill([0; 4]);
-        for j in y * sh / dh..((y + 1) * sh).div_ceil(dh) {
-            let wy = ((y + 1) * sh).min((j + 1) * dh) - (y * sh).max(j * dh);
-            let row = &src[(j * sw * 4) as usize..][..(sw * 4) as usize];
-            for (x, sum) in (0..dw).zip(sums.iter_mut()) {
-                for i in x * sw / dw..((x + 1) * sw).div_ceil(dw) {
-                    let wx = ((x + 1) * sw).min((i + 1) * dw) - (x * sw).max(i * dw);
-                    let p = &row[(i * 4) as usize..][..4];
-                    let alpha = u64::from(p[3]) * wx * wy;
-                    for c in 0..3 {
-                        sum[c] += u64::from(p[c]) * alpha;
+fn lanczos3(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax < 1e-6 {
+        return 1.0;
+    }
+    if ax >= 3.0 {
+        return 0.0;
+    }
+    let px = std::f32::consts::PI * ax;
+    let px3 = px / 3.0;
+    (px.sin() / px) * (px3.sin() / px3)
+}
+
+struct AxisTaps {
+    start: usize,
+    weights: Vec<f32>,
+}
+
+fn build_axis_taps(src_len: u32, dst_len: u32, crop_start: f32, crop_span: f32) -> Vec<AxisTaps> {
+    let step = crop_span / dst_len as f32;
+    let filter_scale = step.max(1.0);
+    let radius = 3.0 * filter_scale;
+    let inv_scale = 1.0 / filter_scale;
+    let max_idx = src_len.saturating_sub(1) as i32;
+
+    let mut taps = Vec::with_capacity(dst_len as usize);
+    for d in 0..dst_len {
+        let center = crop_start + (d as f32 + 0.5) * step - 0.5;
+        let lo = (center - radius).floor().max(0.0) as i32;
+        let hi = (center + radius).ceil().min(max_idx as f32) as i32;
+        let mut weights = Vec::with_capacity((hi - lo + 1).max(1) as usize);
+        let mut sum = 0.0f32;
+        for s in lo..=hi {
+            let w = lanczos3((s as f32 - center) * inv_scale);
+            weights.push(w);
+            sum += w;
+        }
+        if sum.abs() > 1e-6 {
+            let inv = 1.0 / sum;
+            for w in &mut weights {
+                *w *= inv;
+            }
+        } else if let Some(first) = weights.first_mut() {
+            *first = 1.0;
+        }
+        taps.push(AxisTaps {
+            start: lo as usize,
+            weights,
+        });
+    }
+    taps
+}
+
+/// 4x4 supersampled anti-aliased circular mask in straight alpha.
+fn apply_circle_mask(width: u32, height: u32, rgba: &mut [u8]) {
+    let cx = width as f32 * 0.5;
+    let cy = height as f32 * 0.5;
+    let r = (width.min(height) as f32) * 0.5;
+    let r_sq = r * r;
+    for y in 0..height {
+        let py = y as f32;
+        for x in 0..width {
+            let px = x as f32;
+            let dx = (px + 0.5) - cx;
+            let dy = (py + 0.5) - cy;
+            let dist = dx.hypot(dy);
+            if dist <= r - 1.0 {
+                continue;
+            }
+            let off = ((y * width + x) as usize) * 4 + 3;
+            if dist >= r + 1.0 {
+                rgba[off] = 0;
+                continue;
+            }
+            let mut hits = 0u32;
+            for sy in 0..4 {
+                let sdy = (py + (sy as f32 + 0.5) * 0.25) - cy;
+                for sx in 0..4 {
+                    let sdx = (px + (sx as f32 + 0.5) * 0.25) - cx;
+                    if sdx * sdx + sdy * sdy <= r_sq {
+                        hits += 1;
                     }
-                    sum[3] += alpha;
                 }
             }
-        }
-        for sum in &sums {
-            for c in 0..3 {
-                let value = (sum[c] + sum[3] / 2).checked_div(sum[3]).unwrap_or(0);
-                data.push(value as u8);
-            }
-            data.push(((sum[3] + total / 2) / total) as u8);
+            let cov = hits as f32 / 16.0;
+            rgba[off] = ((rgba[off] as f32) * cov + 0.5).clamp(0.0, 255.0) as u8;
         }
     }
+}
+
+/// Resizes `image` into the target dimensions using linear-light Lanczos-3 filtering.
+pub fn resize_rgba(mut image: Rgba, max_w: u32, max_h: u32, mode: ResizeMode) -> Rgba {
+    let (mw, mh) = (max_w.max(1), max_h.max(1));
+    match mode {
+        ResizeMode::Fit if image.width <= mw && image.height <= mh => return image,
+        ResizeMode::Cover if image.width == mw && image.height == mh => return image,
+        ResizeMode::Circle if image.width == mw && image.height == mh => {
+            apply_circle_mask(image.width, image.height, &mut image.data);
+            return image;
+        }
+        _ => {}
+    }
+    resize_rgba_ref(image.width, image.height, &image.data, mw, mh, mode)
+}
+
+/// Resizes a borrowed straight-RGBA buffer using linear-light Lanczos-3 filtering.
+fn resize_rgba_ref(
+    width: u32,
+    height: u32,
+    src: &[u8],
+    max_w: u32,
+    max_h: u32,
+    mode: ResizeMode,
+) -> Rgba {
+    let (mw, mh) = (max_w.max(1), max_h.max(1));
+    let (sw, sh) = (width, height);
+    if sw == 0 || sh == 0 {
+        return Rgba {
+            width: 0,
+            height: 0,
+            data: Vec::new(),
+        };
+    }
+
+    let (dw, dh, crop_x, crop_y, crop_w, crop_h) = match mode {
+        ResizeMode::Fit => {
+            if sw <= mw && sh <= mh {
+                return Rgba {
+                    width: sw,
+                    height: sh,
+                    data: src.to_vec(),
+                };
+            }
+            let (sw64, sh64, mw64, mh64) = (
+                u64::from(sw),
+                u64::from(sh),
+                u64::from(mw),
+                u64::from(mh),
+            );
+            let (dw, dh) = if sw64 * mh64 >= sh64 * mw64 {
+                (mw64 as u32, ((sh64 * mw64 + sw64 / 2) / sw64).max(1) as u32)
+            } else {
+                (((sw64 * mh64 + sh64 / 2) / sh64).max(1) as u32, mh64 as u32)
+            };
+            (dw, dh, 0.0, 0.0, sw as f32, sh as f32)
+        }
+        ResizeMode::Cover | ResizeMode::Circle => {
+            if sw == mw && sh == mh {
+                let mut data = src.to_vec();
+                if mode == ResizeMode::Circle {
+                    apply_circle_mask(sw, sh, &mut data);
+                }
+                return Rgba {
+                    width: sw,
+                    height: sh,
+                    data,
+                };
+            }
+            let swf = sw as f32;
+            let shf = sh as f32;
+            let src_aspect = swf / shf;
+            let dst_aspect = mw as f32 / mh as f32;
+            if src_aspect > dst_aspect {
+                let cw = (shf * dst_aspect).min(swf);
+                (mw, mh, (swf - cw) * 0.5, 0.0, cw, shf)
+            } else {
+                let ch = (swf / dst_aspect).min(shf);
+                (mw, mh, 0.0, (shf - ch) * 0.5, swf, ch)
+            }
+        }
+    };
+
+    let lut = srgb_to_linear_lut();
+    let h_taps = build_axis_taps(sw, dw, crop_x, crop_w);
+    let v_taps = build_axis_taps(sh, dh, crop_y, crop_h);
+
+    // Only horizontally resample the source rows actually touched by vertical taps.
+    let min_row = v_taps.iter().map(|t| t.start).min().unwrap_or(0);
+    let max_row = v_taps
+        .iter()
+        .map(|t| t.start + t.weights.len())
+        .max()
+        .unwrap_or(0)
+        .min(sh as usize);
+    let used_rows = max_row.saturating_sub(min_row);
+
+    let dw_usize = dw as usize;
+    let sw_stride = (sw as usize) * 4;
+    let mut horiz = vec![[0.0f32; 4]; used_rows * dw_usize];
+
+    for rel_y in 0..used_rows {
+        let src_row = &src[(min_row + rel_y) * sw_stride..][..sw_stride];
+        let dst_row = &mut horiz[rel_y * dw_usize..][..dw_usize];
+        for (dst_px, tap) in dst_row.iter_mut().zip(&h_taps) {
+            let mut acc = [0.0f32; 4];
+            for (k, &w) in tap.weights.iter().enumerate() {
+                let p = &src_row[(tap.start + k) * 4..][..4];
+                let a = p[3] as f32 * (1.0 / 255.0);
+                let aw = a * w;
+                acc[0] += lut[p[0] as usize] * aw;
+                acc[1] += lut[p[1] as usize] * aw;
+                acc[2] += lut[p[2] as usize] * aw;
+                acc[3] += aw;
+            }
+            *dst_px = acc;
+        }
+    }
+
+    let mut data = Vec::with_capacity((dw as usize) * (dh as usize) * 4);
+    for tap in &v_taps {
+        for x in 0..dw_usize {
+            let mut acc = [0.0f32; 4];
+            for (k, &w) in tap.weights.iter().enumerate() {
+                let px = horiz[(tap.start + k - min_row) * dw_usize + x];
+                acc[0] += px[0] * w;
+                acc[1] += px[1] * w;
+                acc[2] += px[2] * w;
+                acc[3] += px[3] * w;
+            }
+            let a = acc[3].clamp(0.0, 1.0);
+            if a > 1e-6 {
+                let inv_a = 1.0 / a;
+                data.push(linear_to_srgb_u8(acc[0] * inv_a));
+                data.push(linear_to_srgb_u8(acc[1] * inv_a));
+                data.push(linear_to_srgb_u8(acc[2] * inv_a));
+            } else {
+                data.extend_from_slice(&[0, 0, 0]);
+            }
+            data.push((a * 255.0 + 0.5).clamp(0.0, 255.0) as u8);
+        }
+    }
+
+    if mode == ResizeMode::Circle {
+        apply_circle_mask(dw, dh, &mut data);
+    }
+
     Rgba {
-        width: dw as u32,
-        height: dh as u32,
+        width: dw,
+        height: dh,
         data,
     }
+}
+
+#[cfg(test)]
+fn downscale(image: Rgba, max_w: u32, max_h: u32) -> Rgba {
+    resize_rgba(image, max_w, max_h, ResizeMode::Fit)
 }
 
 #[cfg(test)]
@@ -1244,7 +1489,7 @@ mod tests {
     }
 
     #[test]
-    fn downscale_averages_area_and_respects_alpha() {
+    fn downscale_respects_alpha_and_linear_light() {
         // Opaque red next to transparent green: colour stays red, alpha is halved.
         let image = Rgba {
             width: 2,
@@ -1253,15 +1498,54 @@ mod tests {
         };
         assert_eq!(downscale(image, 1, 1).data, [200, 0, 0, 128]);
 
-        // Three source pixels onto two: the middle one is split.
-        let image = Rgba {
-            width: 3,
+        // Linear-light blend of black and white is ~188 sRGB (0.5 linear), not 128.
+        let bw = Rgba {
+            width: 2,
             height: 1,
-            data: [0u8, 90, 180].iter().flat_map(|&v| [v, v, v, 255]).collect(),
+            data: vec![0, 0, 0, 255, 255, 255, 255, 255],
         };
-        let small = downscale(image, 2, 2);
-        assert_eq!((small.width, small.height), (2, 1));
-        assert_eq!(small.data, [30, 30, 30, 255, 150, 150, 150, 255]);
+        let mid = downscale(bw, 1, 1);
+        assert_eq!((mid.width, mid.height), (1, 1));
+        assert!((184..=190).contains(&mid.data[0]), "got {}", mid.data[0]);
+        assert_eq!(mid.data[3], 255);
+    }
+
+    #[test]
+    fn cover_and_circle_match_exact_physical_sizes_and_antialias_edge() {
+        // 300x300 source downscaled to sidebar/card/channel physical sizes at 100%, 125%, 150%.
+        let avatar_src = Rgba {
+            width: 300,
+            height: 300,
+            data: [180u8, 120, 240, 255].repeat(300 * 300),
+        };
+        for side in [16u32, 20, 24, 30, 38, 40, 45, 50, 60, 64, 80, 96] {
+            let out = resize_rgba(avatar_src.clone(), side, side, ResizeMode::Circle);
+            assert_eq!((out.width, out.height), (side, side));
+            // Top-left corner is outside the circle (alpha 0).
+            assert_eq!(out.data[3], 0, "corner must be transparent at {side}px");
+            // Center pixel is fully opaque (alpha 255).
+            let center = ((side / 2 * side + side / 2) as usize) * 4;
+            assert_eq!(out.data[center + 3], 255, "center must be opaque at {side}px");
+            // Circle edge has intermediate anti-aliased alpha values.
+            let aa_pixels = out
+                .data
+                .chunks_exact(4)
+                .filter(|px| (1..=254).contains(&px[3]))
+                .count();
+            assert!(aa_pixels > 0, "expected anti-aliased edge pixels at {side}px");
+        }
+
+        // 640x360 thumbnail cover-scaled to exact drawn sizes (even with 1px aspect rounding).
+        let thumb_src = Rgba {
+            width: 640,
+            height: 360,
+            data: [40u8, 80, 120, 255].repeat(640 * 360),
+        };
+        for (w, h) in [(308, 173), (385, 216), (462, 260), (540, 304)] {
+            let out = resize_rgba(thumb_src.clone(), w, h, ResizeMode::Cover);
+            assert_eq!((out.width, out.height), (w, h));
+            assert!(out.data.chunks_exact(4).all(|px| px[3] == 255));
+        }
     }
 
     #[test]
@@ -1515,7 +1799,7 @@ mod tests {
             ],
         );
 
-        let decoded = decode_image(&gif, 16, 16).unwrap();
+        let decoded = decode_image(&gif, 16, 16, ResizeMode::Fit).unwrap();
         let DecodedImage::Animated(anim) = decoded else {
             panic!("expected animated GIF");
         };
@@ -1552,7 +1836,7 @@ mod tests {
             }],
         );
         assert!(matches!(
-            decode_image(&single_gif, 16, 16).unwrap(),
+            decode_image(&single_gif, 16, 16, ResizeMode::Fit).unwrap(),
             DecodedImage::Static(_)
         ));
     }
@@ -1583,7 +1867,8 @@ mod tests {
     #[test]
     fn byte_cap_thins_frames_and_too_many_source_frames_give_static() {
         // 360_000 bytes per frame: only four fit.
-        let DecodedImage::Animated(anim) = decode_image(&uniform_gif(300, 8), 300, 300).unwrap()
+        let DecodedImage::Animated(anim) =
+            decode_image(&uniform_gif(300, 8), 300, 300, ResizeMode::Fit).unwrap()
         else {
             panic!("expected thinned animation");
         };
@@ -1592,7 +1877,7 @@ mod tests {
 
         let endless = uniform_gif(1, MAX_SOURCE_FRAMES + 1);
         assert!(matches!(
-            decode_image(&endless, 16, 16).unwrap(),
+            decode_image(&endless, 16, 16, ResizeMode::Fit).unwrap(),
             DecodedImage::Static(_)
         ));
     }
@@ -1620,7 +1905,7 @@ mod tests {
             })
             .collect();
         let over_frame_cap = encode_gif(2, 2, &many_frames);
-        let decoded = decode_image(&over_frame_cap, 16, 16).unwrap();
+        let decoded = decode_image(&over_frame_cap, 16, 16, ResizeMode::Fit).unwrap();
         let DecodedImage::Animated(thinned) = decoded else {
             panic!("expected thinned animation when exceeding frame cap");
         };
@@ -1661,10 +1946,11 @@ mod tests {
             ],
         );
         assert!(matches!(
-            decode_image(&over_byte_cap, 2048, 2048).unwrap(),
+            decode_image(&over_byte_cap, 2048, 2048, ResizeMode::Fit).unwrap(),
             DecodedImage::Static(_)
         ));
-        let DecodedImage::Animated(downscaled_anim) = decode_image(&over_byte_cap, 28, 28).unwrap()
+        let DecodedImage::Animated(downscaled_anim) =
+            decode_image(&over_byte_cap, 28, 28, ResizeMode::Fit).unwrap()
         else {
             panic!("expected animated after downscale");
         };
@@ -1679,7 +1965,7 @@ mod tests {
         let blue_4x4 = [0, 0, 255, 255].repeat(16);
         let webp = animated_webp_bytes(4, 4, &[(&red_4x4, 10), (&blue_4x4, 120)]);
 
-        let decoded = decode_image(&webp, 2, 2).unwrap();
+        let decoded = decode_image(&webp, 2, 2, ResizeMode::Fit).unwrap();
         let DecodedImage::Animated(anim) = decoded else {
             panic!("expected animated WebP");
         };
@@ -1703,7 +1989,9 @@ mod tests {
             })
             .collect();
         let over_cap = animated_webp_bytes(2, 2, &many);
-        let DecodedImage::Animated(thinned) = decode_image(&over_cap, 16, 16).unwrap() else {
+        let DecodedImage::Animated(thinned) =
+            decode_image(&over_cap, 16, 16, ResizeMode::Fit).unwrap()
+        else {
             panic!("expected thinned WebP animation");
         };
         assert!(thinned.frame_count() <= MAX_ANIM_FRAMES);
@@ -1714,7 +2002,7 @@ mod tests {
         let mut bad_vp8x = Vec::new();
         bad_vp8x.extend_from_slice(b"RIFF\x16\0\0\0WEBP");
         bad_vp8x.extend_from_slice(&chunk(b"VP8X", &[0x02, 0, 0, 0, 1, 0, 0, 1, 0, 0]));
-        assert!(decode_image(&bad_vp8x, 16, 16).is_none());
+        assert!(decode_image(&bad_vp8x, 16, 16, ResizeMode::Fit).is_none());
     }
 
     #[test]

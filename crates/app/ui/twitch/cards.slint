@@ -21,7 +21,7 @@ export component TwitchStreamCard inherits Rectangle {
     property <bool> has-tags: root.info.tags.length > 0;
 
     width: root.card-width;
-    height: root.thumb-h + 6px + (root.has-tags ? 98px : 74px);
+    height: root.thumb-h + 6px + (root.has-tags ? 104px : 78px);
     background: transparent;
 
     // 16:9 thumbnail stage with Twitch 6px hover lift + purple edge
@@ -60,7 +60,7 @@ export component TwitchStreamCard inherits Rectangle {
                 width: parent.width;
                 height: parent.height;
                 source: root.info.thumbnail;
-                image-fit: cover;
+                image-fit: fill;
             }
 
             if !root.info.has-thumbnail : Rectangle {
@@ -79,21 +79,21 @@ export component TwitchStreamCard inherits Rectangle {
                 }
             }
 
-            // Top-left LIVE badge
+            // Top-left LIVE badge (36x19px, 13/600)
             if root.info.live : Rectangle {
                 x: 10px;
                 y: 10px;
-                height: 20px;
-                width: live-txt.preferred-width + 10px;
+                width: 36px;
+                height: 19px;
                 border-radius: TwitchTheme.radius-sm;
                 background: TwitchTheme.live-red;
 
-                live-txt := Text {
+                Text {
                     text: "LIVE";
                     color: #ffffff;
                     font-family: TwitchTheme.font-family;
-                    font-size: 11px;
-                    font-weight: 700;
+                    font-size: 13px;
+                    font-weight: 600;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                 }
@@ -116,8 +116,8 @@ export component TwitchStreamCard inherits Rectangle {
                     text: root.info.viewers + " tittare";
                     color: #ffffff;
                     font-family: TwitchTheme.font-family;
-                    font-size: 12px;
-                    font-weight: 500;
+                    font-size: 13px;
+                    font-weight: 400;
                     vertical-alignment: center;
                     overflow: elide;
                 }
@@ -171,7 +171,8 @@ export component TwitchStreamCard inherits Rectangle {
                 text: root.info.name != "" ? root.info.name : root.info.login;
                 color: TwitchTheme.text-secondary;
                 font-family: TwitchTheme.font-family;
-                font-size: 13px;
+                font-size: 14px;
+                font-weight: 400;
                 overflow: elide;
             }
 
@@ -179,12 +180,13 @@ export component TwitchStreamCard inherits Rectangle {
                 text: root.info.game;
                 color: TwitchTheme.text-secondary;
                 font-family: TwitchTheme.font-family;
-                font-size: 13px;
+                font-size: 14px;
+                font-weight: 400;
                 overflow: elide;
             }
 
-            if root.has-tags : Rectangle {
-                height: 24px;
+            if root.has-tags : stream-tag-bar := Rectangle {
+                height: 26px;
                 clip: true;
                 background: transparent;
 
@@ -195,6 +197,7 @@ export component TwitchStreamCard inherits Rectangle {
 
                     for tag in root.info.tags : TwitchTagPill {
                         label: tag;
+                        visible: self.x + self.width <= stream-tag-bar.width;
                     }
                 }
             }
@@ -225,7 +228,7 @@ export component TwitchCategoryCard inherits Rectangle {
     property <bool> has-tags: root.info.tags.length > 0;
 
     width: root.card-width;
-    height: root.art-h + 6px + (root.has-tags ? 72px : 48px);
+    height: root.art-h + 6px + (root.has-tags ? 76px : 50px);
     background: transparent;
 
     // 3:4 box-art stage
@@ -262,7 +265,7 @@ export component TwitchCategoryCard inherits Rectangle {
                 width: parent.width;
                 height: parent.height;
                 source: root.info.art;
-                image-fit: cover;
+                image-fit: fill;
             }
 
             if !root.info.has-art : Rectangle {
@@ -318,12 +321,13 @@ export component TwitchCategoryCard inherits Rectangle {
             text: root.info.viewers + " tittare";
             color: TwitchTheme.text-secondary;
             font-family: TwitchTheme.font-family;
-            font-size: 13px;
+            font-size: 14px;
+            font-weight: 400;
             overflow: elide;
         }
 
-        if root.has-tags : Rectangle {
-            height: 24px;
+        if root.has-tags : cat-tag-bar := Rectangle {
+            height: 26px;
             clip: true;
             background: transparent;
 
@@ -334,6 +338,7 @@ export component TwitchCategoryCard inherits Rectangle {
 
                 for tag in root.info.tags : TwitchTagPill {
                     label: tag;
+                    visible: self.x + self.width <= cat-tag-bar.width;
                 }
             }
         }
@@ -358,16 +363,18 @@ export component TwitchFeaturedHero inherits Rectangle {
     callback clicked();
 
     property <bool> stacked: root.width < 680px;
-    property <length> info-panel-w: root.stacked ? root.width : clamp(root.width * 0.28, 220px, 280px);
+    property <length> info-panel-w: root.stacked ? root.width : floor(clamp(root.width * 0.28, 220px, 280px) / 1px) * 1px;
     property <length> hero-w: min(root.width, 820px);
     property <length> thumb-w: root.stacked ? root.width : max(240px, root.hero-w - root.info-panel-w);
     property <length> thumb-h: round(root.thumb-w / 1px * 9 / 16) * 1px;
+    out property <length> computed-thumb-w: root.thumb-w;
+    out property <length> computed-thumb-h: root.thumb-h;
 
     height: root.stacked ? (root.thumb-h + 132px) : root.thumb-h;
     background: transparent;
 
     Rectangle {
-        x: root.stacked ? 0px : max(0px, (parent.width - root.hero-w) / 2);
+        x: root.stacked ? 0px : floor(max(0px, (parent.width - root.hero-w) / 2) / 1px) * 1px;
         y: 0px;
         width: root.stacked ? parent.width : root.hero-w;
         height: parent.height;
@@ -391,23 +398,23 @@ export component TwitchFeaturedHero inherits Rectangle {
                 width: parent.width;
                 height: parent.height;
                 source: root.info.thumbnail;
-                image-fit: cover;
+                image-fit: fill;
             }
 
             if root.info.live : Rectangle {
                 x: 12px;
                 y: 12px;
-                height: 22px;
-                width: hero-live-txt.preferred-width + 12px;
+                width: 36px;
+                height: 19px;
                 border-radius: TwitchTheme.radius-sm;
                 background: TwitchTheme.live-red;
 
-                hero-live-txt := Text {
+                Text {
                     text: "LIVE";
                     color: #ffffff;
                     font-family: TwitchTheme.font-family;
-                    font-size: 11.5px;
-                    font-weight: 700;
+                    font-size: 13px;
+                    font-weight: 600;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                 }
@@ -450,7 +457,7 @@ export component TwitchFeaturedHero inherits Rectangle {
                             color: TwitchTheme.link;
                             font-family: TwitchTheme.font-family;
                             font-size: 14px;
-                            font-weight: 700;
+                            font-weight: 600;
                             overflow: elide;
                         }
 
@@ -458,7 +465,8 @@ export component TwitchFeaturedHero inherits Rectangle {
                             text: root.info.game;
                             color: TwitchTheme.link;
                             font-family: TwitchTheme.font-family;
-                            font-size: 13px;
+                            font-size: 14px;
+                            font-weight: 400;
                             overflow: elide;
                         }
 
@@ -466,13 +474,14 @@ export component TwitchFeaturedHero inherits Rectangle {
                             text: root.info.viewers + " tittare";
                             color: TwitchTheme.text-alt;
                             font-family: TwitchTheme.font-family;
-                            font-size: 13px;
+                            font-size: 14px;
+                            font-weight: 400;
                             overflow: elide;
                         }
                     }
                 }
 
-                if root.info.tags.length > 0 : Rectangle {
+                if root.info.tags.length > 0 : hero-tag-bar := Rectangle {
                     height: 22px;
                     clip: true;
                     background: transparent;
@@ -483,6 +492,7 @@ export component TwitchFeaturedHero inherits Rectangle {
 
                         for tag in root.info.tags : TwitchTagPill {
                             label: tag;
+                            visible: self.x + self.width <= hero-tag-bar.width;
                         }
                     }
                 }
@@ -491,7 +501,8 @@ export component TwitchFeaturedHero inherits Rectangle {
                     text: root.info.title;
                     color: TwitchTheme.text-alt;
                     font-family: TwitchTheme.font-family;
-                    font-size: 13px;
+                    font-size: 14px;
+                    font-weight: 400;
                     wrap: word-wrap;
                     overflow: elide;
                 }

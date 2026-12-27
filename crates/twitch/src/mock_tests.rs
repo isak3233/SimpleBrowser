@@ -956,7 +956,7 @@ fn helix_followed_live_followed_channels_is_following_emotes_and_chat() {
     );
     assert_eq!(
         live[0].thumbnail_url.as_deref(),
-        Some("https://static-cdn.jtvnw.net/previews-ttv/live_user_bigstream-440x248.jpg")
+        Some("https://static-cdn.jtvnw.net/previews-ttv/live_user_bigstream-640x360.jpg")
     );
     assert_eq!(live[1].login, "smallstream");
     assert_eq!(live[1].tags.len(), 5);

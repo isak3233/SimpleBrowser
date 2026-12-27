@@ -109,7 +109,7 @@ component LoadMoreRow inherits HorizontalLayout {
                 text: "Visa mer";
                 color: TwitchTheme.link;
                 font-family: TwitchTheme.font-family;
-                font-size: 13px;
+                font-size: 14px;
                 font-weight: 600;
                 vertical-alignment: center;
             }
@@ -117,7 +117,7 @@ component LoadMoreRow inherits HorizontalLayout {
             Image {
                 width: 14px;
                 height: 14px;
-                y: (parent.height - self.height) / 2;
+                y: 6px;
                 source: @image-url("icons/chevron-down.svg");
                 colorize: TwitchTheme.link;
                 image-fit: contain;
@@ -127,7 +127,7 @@ component LoadMoreRow inherits HorizontalLayout {
         more-btn-touch := TouchArea {
             mouse-cursor: pointer;
             accessible-role: button;
-            accessible-label: "Visa fler kanaler";
+            accessible-label: "Visa mer";
             clicked => { root.clicked(); }
         }
     }
@@ -203,6 +203,38 @@ export component TwitchHomePage inherits Rectangle {
         : (root.is-home
             ? (TwitchHome.has-featured || root.stream-count > 0 || root.cat-count > 0)
             : (root.stream-count > 0));
+
+    property <length> stream-thumb-w: max(120px, root.stream-card-w - 6px);
+    property <length> stream-thumb-h: round(root.stream-thumb-w / 1px * 9 / 16) * 1px;
+    property <length> cat-art-w: max(100px, root.cat-card-w - 6px);
+    property <length> cat-art-h: round(root.cat-art-w / 1px * 4 / 3) * 1px;
+    property <bool> hero-stacked: root.inner-w < 680px;
+    property <length> hero-info-w: root.hero-stacked ? root.inner-w : floor(clamp(root.inner-w * 0.28, 220px, 280px) / 1px) * 1px;
+    property <length> hero-w: min(root.inner-w, 820px);
+    property <length> hero-thumb-w: root.hero-stacked ? root.inner-w : max(240px, root.hero-w - root.hero-info-w);
+    property <length> hero-thumb-h: round(root.hero-thumb-w / 1px * 9 / 16) * 1px;
+
+    function sync-card-sizes() {
+        if (TwitchHome.card-thumb-w != root.stream-thumb-w
+            || TwitchHome.card-thumb-h != root.stream-thumb-h
+            || TwitchHome.cat-art-w != root.cat-art-w
+            || TwitchHome.cat-art-h != root.cat-art-h
+            || TwitchHome.featured-thumb-w != root.hero-thumb-w
+            || TwitchHome.featured-thumb-h != root.hero-thumb-h) {
+            TwitchHome.card-thumb-w = root.stream-thumb-w;
+            TwitchHome.card-thumb-h = root.stream-thumb-h;
+            TwitchHome.cat-art-w = root.cat-art-w;
+            TwitchHome.cat-art-h = root.cat-art-h;
+            TwitchHome.featured-thumb-w = root.hero-thumb-w;
+            TwitchHome.featured-thumb-h = root.hero-thumb-h;
+            TwitchHome.card-sizes-changed();
+        }
+    }
+
+    init => { root.sync-card-sizes(); }
+    changed stream-thumb-w => { root.sync-card-sizes(); }
+    changed cat-art-w => { root.sync-card-sizes(); }
+    changed hero-thumb-w => { root.sync-card-sizes(); }
 
     public function focus-search() {
         top-nav.focus-search();
@@ -369,7 +401,7 @@ export component TwitchHomePage inherits Rectangle {
                                 width: parent.width;
                                 height: parent.height;
                                 source: TwitchHome.category.art;
-                                image-fit: cover;
+                                image-fit: fill;
                             }
 
                             if !TwitchHome.category.has-art : Text {
@@ -471,7 +503,7 @@ export component TwitchHomePage inherits Rectangle {
                             : "Inga matchande kanaler";
                         color: TwitchTheme.text-secondary;
                         font-family: TwitchTheme.font-family;
-                        font-size: 13.5px;
+                        font-size: 14px;
                     }
                 }
             }

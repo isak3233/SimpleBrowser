@@ -267,14 +267,14 @@ impl TwitchClient {
         let login = normalize_login(login)?;
         const QUERY: &str = "query($login: String!) { \
             user(login: $login) { \
-                id login displayName profileImageURL(width: 70) description \
+                id login displayName profileImageURL(width: 300) description \
                 roles { isPartner } \
                 followers { totalCount } \
                 lastBroadcast { startedAt } \
                 stream { \
                     id title viewersCount createdAt \
                     freeformTags { name } \
-                    game { name displayName slug boxArtURL(width: 285, height: 380) } \
+                    game { name displayName slug boxArtURL(width: 360, height: 480) } \
                 } \
             } \
         }";
@@ -297,9 +297,9 @@ impl TwitchClient {
                 edges { \
                     node { \
                         title viewersCount createdAt \
-                        previewImageURL(width: 440, height: 248) \
+                        previewImageURL(width: 640, height: 360) \
                         freeformTags { name } \
-                        broadcaster { login displayName profileImageURL(width: 70) } \
+                        broadcaster { login displayName profileImageURL(width: 300) } \
                         game { name displayName slug } \
                     } \
                 } \
@@ -328,7 +328,7 @@ impl TwitchClient {
                 edges { \
                     node { \
                         slug name displayName viewersCount \
-                        boxArtURL(width: 285, height: 380) \
+                        boxArtURL(width: 360, height: 480) \
                         tags(tagType: CONTENT) { localizedName tagName } \
                     } \
                 } \
@@ -357,7 +357,7 @@ impl TwitchClient {
         const QUERY: &str = "query($slug: String!) { \
             game(slug: $slug) { \
                 slug name displayName viewersCount \
-                boxArtURL(width: 285, height: 380) \
+                boxArtURL(width: 360, height: 480) \
                 tags(tagType: CONTENT) { localizedName tagName } \
             } \
         }";
@@ -386,9 +386,9 @@ impl TwitchClient {
                     edges { \
                         node { \
                             title viewersCount createdAt \
-                            previewImageURL(width: 440, height: 248) \
+                            previewImageURL(width: 640, height: 360) \
                             freeformTags { name } \
-                            broadcaster { login displayName profileImageURL(width: 70) } \
+                            broadcaster { login displayName profileImageURL(width: 300) } \
                             game { name displayName slug } \
                         } \
                     } \
@@ -421,10 +421,10 @@ impl TwitchClient {
             searchUsers(userQuery: $q, first: $first) { \
                 edges { \
                     node { \
-                        login displayName profileImageURL(width: 70) \
+                        login displayName profileImageURL(width: 300) \
                         stream { \
                             title viewersCount createdAt \
-                            previewImageURL(width: 440, height: 248) \
+                            previewImageURL(width: 640, height: 360) \
                             freeformTags { name } \
                             game { name displayName slug } \
                         } \
@@ -677,6 +677,7 @@ impl TwitchClient {
         let mut request = http::agent_for(&self.inner.gql_url)
             .post(&self.inner.gql_url)
             .header("Client-ID", TWITCH_CLIENT_ID)
+            .header("Accept-Language", "sv-SE,sv;q=0.9")
             .header("Content-Type", "application/json");
         for (name, value) in headers {
             let mut value = ureq::http::HeaderValue::from_str(value)
