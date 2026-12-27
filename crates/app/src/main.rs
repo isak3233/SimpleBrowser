@@ -15,6 +15,8 @@ mod settings;
 mod shortcuts;
 mod single_instance;
 mod store;
+#[allow(dead_code)] // used from the next commit on
+mod tab_drag;
 mod tabs;
 mod twitch;
 mod twitch_account;
