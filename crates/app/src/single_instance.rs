@@ -2253,6 +2253,7 @@ mod tests {
                 native: false,
             }],
             active: 0,
+            ..Default::default()
         });
         store.flush();
         store.shutdown();

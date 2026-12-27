@@ -8020,15 +8020,13 @@ fn build_session_snapshot(tabs: &TabStore) -> Session {
             .first()
             .is_none_or(|t| t.url.is_empty() || t.url.eq_ignore_ascii_case("simple://newtab"));
     if only_empty_new_tab {
-        return Session {
-            tabs: Vec::new(),
-            active: 0,
-        };
+        return Session::default();
     }
 
     Session {
         active: active_idx.min(out_tabs.len().saturating_sub(1)),
         tabs: out_tabs,
+        ..Default::default()
     }
 }
 
@@ -10229,6 +10227,7 @@ mod tests {
                 },
             ],
             active: 0,
+            ..Default::default()
         };
         let (entries, active_idx) = plan_session_restore(session, false).unwrap();
         assert_eq!(entries.len(), 4);

@@ -90,11 +90,125 @@ pub struct SessionTab {
     pub native: bool,
 }
 
-/// Persisted window session (`session.json`).
+/// Where a window is: the outer top-left corner and the client size in physical screen pixels,
+/// as it is when not maximized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowPlace {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// One window of the session.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionWindow {
+    pub tabs: Vec<SessionTab>,
+    #[serde(default)]
+    pub active: usize,
+    #[serde(default, deserialize_with = "lenient_place")]
+    pub place: Option<WindowPlace>,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+/// A place that cannot be read costs the window its place, not its tabs.
+fn lenient_place<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<WindowPlace>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
+/// The persisted session (`session.json`).
+///
+/// `tabs` and `active` are those of the last active window: all that 0.2.x wrote, and all that
+/// it reads.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Session {
     pub tabs: Vec<SessionTab>,
     pub active: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<SessionWindow>,
+    /// Index into `windows`.
+    pub last_active: usize,
+}
+
+impl Session {
+    pub fn from_windows(windows: Vec<SessionWindow>, last_active: usize) -> Self {
+        let mut session = Self {
+            windows,
+            last_active,
+            ..Default::default()
+        };
+        session.copy_last_active();
+        session
+    }
+
+    fn copy_last_active(&mut self) {
+        self.last_active = self.last_active.min(self.windows.len().saturating_sub(1));
+        if let Some(window) = self.windows.get(self.last_active) {
+            self.tabs = window.tabs.clone();
+            self.active = window.active;
+        }
+    }
+
+    /// The windows to restore, the last active one first. A file from 0.2.x is one window.
+    pub fn into_windows(mut self) -> Vec<SessionWindow> {
+        if self.windows.is_empty() {
+            if self.tabs.is_empty() {
+                return Vec::new();
+            }
+            return vec![SessionWindow {
+                tabs: self.tabs,
+                active: self.active,
+                ..Default::default()
+            }];
+        }
+        let front = self.windows.remove(self.last_active.min(self.windows.len() - 1));
+        self.windows.insert(0, front);
+        self.windows
+    }
+}
+
+/// Reads `session.json`, and whether parts of it had to be left out.
+fn parse_session(raw: &[u8]) -> Option<(Session, bool)> {
+    let value: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    let mut damaged = false;
+    let windows: Vec<SessionWindow> = match value.get("windows") {
+        None => Vec::new(),
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| {
+                let window = serde_json::from_value(item.clone()).ok();
+                damaged |= window.is_none();
+                window
+            })
+            .collect(),
+        Some(_) => {
+            damaged = true;
+            Vec::new()
+        }
+    };
+    let index = |key: &str| {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+    };
+    if !windows.is_empty() {
+        let last_active = index("last_active").unwrap_or(0);
+        return Some((Session::from_windows(windows, last_active), damaged));
+    }
+    let tabs = serde_json::from_value(value.get("tabs")?.clone()).ok()?;
+    Some((
+        Session {
+            tabs,
+            active: index("active")?,
+            ..Default::default()
+        },
+        damaged,
+    ))
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1724,10 +1838,14 @@ impl Store {
             }
         };
         lock(&self.worker.shared.state).session_unread = false;
-        let Ok(mut parsed) = serde_json::from_slice::<Session>(&raw) else {
+        let Some((mut parsed, damaged)) = parse_session(&raw) else {
             lock(&self.worker.shared.state).session_unread = true;
             return None;
         };
+        // What was left out is kept in a backup before the first write.
+        if damaged {
+            lock(&self.worker.shared.state).session_unread = true;
+        }
         sanitize_session(&mut parsed);
         if parsed.tabs.is_empty() {
             return None;
@@ -2171,10 +2289,37 @@ fn sanitize_title(raw: &str, fallback_url: &str) -> String {
 }
 
 fn sanitize_session(session: &mut Session) {
-    let mut clean_tabs = Vec::with_capacity(session.tabs.len());
+    sanitize_tabs(&mut session.tabs, &mut session.active);
+    if session.windows.is_empty() {
+        session.last_active = 0;
+        return;
+    }
+    let mut last_active = 0;
+    let mut kept = Vec::with_capacity(session.windows.len());
+    for (index, mut window) in session.windows.drain(..).enumerate() {
+        sanitize_tabs(&mut window.tabs, &mut window.active);
+        if window.tabs.is_empty() {
+            continue;
+        }
+        if index == session.last_active {
+            last_active = kept.len();
+        }
+        kept.push(window);
+    }
+    session.windows = kept;
+    session.last_active = last_active;
+    if session.windows.is_empty() {
+        session.tabs.clear();
+        session.active = 0;
+    }
+    session.copy_last_active();
+}
+
+fn sanitize_tabs(tabs: &mut Vec<SessionTab>, active_index: &mut usize) {
+    let mut clean_tabs = Vec::with_capacity(tabs.len());
     // Index of the active tab among the ones that are kept.
     let mut active = 0;
-    for (index, tab) in session.tabs.drain(..).enumerate() {
+    for (index, tab) in tabs.drain(..).enumerate() {
         let trimmed_url = tab.url.trim();
         let url = if trimmed_url.is_empty() {
             String::new()
@@ -2195,12 +2340,12 @@ fn sanitize_session(session: &mut Session) {
             title,
             native: tab.native,
         });
-        if index < session.active {
+        if index < *active_index {
             active += 1;
         }
     }
-    session.tabs = clean_tabs;
-    session.active = active.min(session.tabs.len().saturating_sub(1));
+    *tabs = clean_tabs;
+    *active_index = active.min(tabs.len().saturating_sub(1));
 }
 
 fn is_allowed_internal_session_url(url: &str) -> bool {
@@ -2877,6 +3022,7 @@ mod tests {
                     },
                 ],
                 active: 1,
+                ..Default::default()
             };
             store.save_session(s1.clone());
             // Calling save_session again with identical data is a no-op
@@ -3117,6 +3263,7 @@ mod tests {
                 native: false,
             }],
             active: 0,
+            ..Default::default()
         }
     }
 
@@ -3374,6 +3521,7 @@ mod tests {
                 tab("https://b.example.com/"),
             ],
             active: 3,
+            ..Default::default()
         };
         sanitize_session(&mut session);
         assert_eq!((session.tabs.len(), session.active), (2, 1));
@@ -3421,6 +3569,122 @@ mod tests {
         store.flush();
         let loaded = store_in(&tmp).load_session().unwrap();
         assert_eq!(loaded.tabs[0].url, "https://ticking.example.com/");
+    }
+
+    fn saved_tab(url: &str) -> SessionTab {
+        SessionTab {
+            url: url.to_string(),
+            title: "t".to_string(),
+            native: false,
+        }
+    }
+
+    fn saved_window(url: &str, x: i32) -> SessionWindow {
+        SessionWindow {
+            tabs: vec![saved_tab(url)],
+            active: 0,
+            place: Some(WindowPlace {
+                x,
+                y: 10,
+                width: 800,
+                height: 600,
+            }),
+            maximized: false,
+        }
+    }
+
+    #[test]
+    fn session_keeps_all_windows_and_old_fields_hold_the_last_active_one() {
+        let session = Session::from_windows(
+            vec![
+                saved_window("https://a.example/", 1),
+                saved_window("https://b.example/", 2),
+            ],
+            1,
+        );
+        let raw = serde_json::to_vec(&session).unwrap();
+        let (read, damaged) = parse_session(&raw).unwrap();
+        assert!(!damaged);
+        assert_eq!(read, session);
+
+        // What 0.2.x reads.
+        #[derive(Deserialize)]
+        struct Old {
+            tabs: Vec<SessionTab>,
+            active: usize,
+        }
+        let old: Old = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(old.tabs[old.active].url, "https://b.example/");
+
+        let urls: Vec<String> = read
+            .into_windows()
+            .into_iter()
+            .map(|w| w.tabs[0].url.clone())
+            .collect();
+        assert_eq!(urls, ["https://b.example/", "https://a.example/"]);
+    }
+
+    #[test]
+    fn session_from_0_2_loads_as_one_window() {
+        let raw = br#"{"tabs":[{"url":"https://a.example/","title":"A","native":false},
+            {"url":"https://b.example/","title":"B","native":false}],"active":1}"#;
+        let (session, damaged) = parse_session(raw).unwrap();
+        assert!(!damaged);
+        let windows = session.into_windows();
+        assert_eq!(windows.len(), 1);
+        assert_eq!((windows[0].tabs.len(), windows[0].active), (2, 1));
+        assert_eq!(windows[0].place, None);
+    }
+
+    #[test]
+    fn damaged_session_keeps_what_can_be_read() {
+        assert!(parse_session(b"{\"tabs\":[").is_none());
+        assert!(parse_session(b"[1]").is_none());
+
+        let raw = br#"{"tabs":[],"active":0,"last_active":9,"windows":[
+            {"tabs":"no"},
+            {"tabs":[{"url":"https://a.example/","title":"A","native":false}],"place":{"x":"left"}}]}"#;
+        let (session, damaged) = parse_session(raw).unwrap();
+        assert!(damaged);
+        assert_eq!(session.windows.len(), 1);
+        assert_eq!(session.windows[0].place, None);
+        assert_eq!(session.tabs[0].url, "https://a.example/");
+
+        let raw = br#"{"tabs":[{"url":"https://a.example/","title":"A","native":false}],
+            "active":0,"windows":7}"#;
+        let (session, damaged) = parse_session(raw).unwrap();
+        assert!(damaged);
+        assert_eq!(session.into_windows().len(), 1);
+    }
+
+    #[test]
+    fn damaged_window_is_backed_up_before_the_next_write() {
+        let tmp = TempDir::new("damaged_window");
+        let path = tmp.0.join("session.json");
+        let original = br#"{"tabs":[],"active":0,"windows":[{"tabs":7},
+            {"tabs":[{"url":"https://a.example/","title":"A","native":false}]}]}"#;
+        fs::write(&path, original).unwrap();
+        {
+            let store = store_in(&tmp);
+            assert!(store.load_session().is_some());
+            store.save_session(one_tab("https://new.example.com/"));
+        }
+        assert_eq!(fs::read(tmp.0.join("session.json.bak")).unwrap(), original);
+    }
+
+    #[test]
+    fn sanitizing_drops_empty_windows_and_follows_the_last_active_one() {
+        let mut session = Session::from_windows(
+            vec![
+                saved_window("javascript:alert(1)", 1),
+                saved_window("https://a.example/", 2),
+                saved_window("https://b.example/", 3),
+            ],
+            2,
+        );
+        sanitize_session(&mut session);
+        assert_eq!((session.windows.len(), session.last_active), (2, 1));
+        assert_eq!(session.tabs[0].url, "https://b.example/");
     }
 }
 
