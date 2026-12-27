@@ -42,6 +42,14 @@ pub enum ScriptCommand {
     /// Scrolls the channel page, in logical pixels; positive is down.
     Scroll(i32),
     TwitchSimulateFail(usize),
+    /// `twitch-ad <seconds>`: the main line reports an ad for that long.
+    TwitchAd(u64),
+    /// `twitch-ad-backup <seconds|off>`: backup lines report an ad after that long.
+    TwitchAdBackup(Option<u64>),
+    /// `twitch-ad-audible <on|off>`: background tabs count as audible in a muted test.
+    TwitchAdAudible(bool),
+    /// `twitch-ad-broken <on|off>`: new lines never give a picture.
+    TwitchAdBroken(bool),
     /// A callback of the Twitch pages, as a click there would invoke it.
     TwitchUi(String, String),
     /// A click in the video, in physical pixels; negative counts from the right or bottom edge.
@@ -242,6 +250,19 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptCommand>, String> {
                 arg.parse::<i32>()
                     .map_err(|_| format!("script: invalid scroll '{arg}'"))?,
             ),
+            "twitch-ad" => ScriptCommand::TwitchAd(
+                arg.parse()
+                    .map_err(|_| format!("script: invalid twitch-ad '{arg}'"))?,
+            ),
+            "twitch-ad-backup" => ScriptCommand::TwitchAdBackup(match arg {
+                "off" => None,
+                _ => Some(
+                    arg.parse()
+                        .map_err(|_| format!("script: invalid twitch-ad-backup '{arg}'"))?,
+                ),
+            }),
+            "twitch-ad-audible" => ScriptCommand::TwitchAdAudible(arg == "on"),
+            "twitch-ad-broken" => ScriptCommand::TwitchAdBroken(arg == "on"),
             "twitch-simulate-fail" | "twitch_simulate_fail" | "twitch-simulate-eof" => {
                 let fails = if arg.is_empty() {
                     0

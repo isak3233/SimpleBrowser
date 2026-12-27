@@ -249,6 +249,7 @@ export component MainWindow inherits Window {
     callback twitch-logout-web();
     callback twitch-connect-web();
     callback settings-set-twitch-auto-claim(bool);
+    callback settings-set-twitch-block-ads(bool);
     callback window-minimize();
     callback window-toggle-maximize();
     callback window-close();
@@ -505,6 +506,7 @@ export component MainWindow inherits Window {
                 set-new-tab-mode(m) => { root.settings-set-new-tab-mode(m); }
                 set-new-tab-url(u) => { root.settings-set-new-tab-url(u); }
                 set-adblock-enabled(v) => { root.settings-set-adblock-enabled(v); }
+                set-twitch-block-ads(v) => { root.settings-set-twitch-block-ads(v); }
                 remove-adblock-paused-site(s) => { root.settings-remove-adblock-site(s); }
                 set-bookmark-bar-visible(v) => { root.settings-set-bookmark-bar-visible(v); }
                 pick-download-dir => { root.settings-pick-download-dir(); }

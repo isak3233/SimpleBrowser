@@ -1182,6 +1182,31 @@ impl OverlayController {
         out
     }
 
+    /// The controller now draws into another video window (the stream was switched to another
+    /// line): everything it shows has to be drawn again there.
+    pub fn moved_to_new_window(
+        &mut self,
+        viewport: OverlayViewport,
+        visible: bool,
+    ) -> OverlayOutput {
+        self.viewport = viewport;
+        self.window_visible = visible;
+        // A drag ends with the old window, which had the mouse captured.
+        self.dragging_volume = false;
+        self.pressed_target = None;
+        self.last_sent = None;
+        OverlayOutput {
+            render: self.compute_render_delta(),
+            timer: if self.controls_visible && !self.quality_menu_open {
+                TimerCommand::Start(OVERLAY_AUTO_HIDE)
+            } else {
+                TimerCommand::Stop
+            },
+            cursor: self.cursor_state(),
+            ..OverlayOutput::default()
+        }
+    }
+
     /// Another window is in front: the cursor must show.
     pub fn restore_cursor(&mut self) {
         self.cursor_hidden = false;

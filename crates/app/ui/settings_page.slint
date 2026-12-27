@@ -20,6 +20,7 @@ export struct SettingsData {
     download-dir-is-custom: bool,
     ask-where-to-save: bool,
     twitch-auto-claim: bool,
+    twitch-block-ads: bool,
     suspend-after-minutes: int,
     suspend-env-locked: bool,
     default-zoom-percent: int,
@@ -304,6 +305,7 @@ export component SettingsPage inherits Rectangle {
         download-dir-is-custom: false,
         ask-where-to-save: false,
         twitch-auto-claim: true,
+        twitch-block-ads: true,
         suspend-after-minutes: 5,
         suspend-env-locked: false,
         default-zoom-percent: 100,
@@ -336,6 +338,7 @@ export component SettingsPage inherits Rectangle {
     callback set-new-tab-mode(string);
     callback set-new-tab-url(string);
     callback set-adblock-enabled(bool);
+    callback set-twitch-block-ads(bool);
     callback remove-adblock-paused-site(string);
     callback set-bookmark-bar-visible(bool);
     callback pick-download-dir();
@@ -768,6 +771,37 @@ export component SettingsPage inherits Rectangle {
                             enabled: !root.data.adblock-env-locked;
                             accessible-name: "Aktivera annonsblockering globalt";
                             toggled(v) => { root.set-adblock-enabled(v); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        alignment: stretch;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+
+                            Text {
+                                text: "Blockera reklam på Twitch";
+                                color: Theme.text-primary;
+                                font-family: Theme.font-family;
+                                font-size: 13px;
+                            }
+                            Text {
+                                text: "Visar en annan anslutning till sändningen medan Twitch kör reklam.";
+                                color: Theme.text-muted;
+                                font-family: Theme.font-family;
+                                font-size: 11.5px;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        ToggleSwitch {
+                            y: (parent.height - self.height) / 2;
+                            checked: root.data.twitch-block-ads;
+                            accessible-name: "Blockera reklam på Twitch";
+                            toggled(v) => { root.set-twitch-block-ads(v); }
                         }
                     }
 

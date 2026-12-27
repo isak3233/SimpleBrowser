@@ -8,6 +8,8 @@ use chat_animation::{ChatAnimations, ChatRow};
 #[path = "twitch_rewards.rs"]
 mod rewards;
 use rewards::ChannelRewards;
+#[path = "twitch_ads.rs"]
+mod ad_switching;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -661,6 +663,8 @@ pub struct TwitchController {
     /// Channel ids being followed or unfollowed, for `dump`.
     following_busy: RefCell<HashSet<String>>,
     shown_order: Cell<u64>,
+    /// Ad breaks: line selection and the second player of a switch.
+    ads: ad_switching::AdState,
 }
 
 impl TwitchController {
@@ -716,6 +720,7 @@ impl TwitchController {
             auto_claim: Cell::new(false),
             following_busy: RefCell::default(),
             shown_order: Cell::new(0),
+            ads: Default::default(),
         })
     }
 
@@ -975,6 +980,7 @@ impl TwitchController {
         let player = self.players.borrow().get(&tab_id).cloned();
         if let Some(player) = player {
             player.set_visible(false);
+            self.ads_follow(tab_id);
         }
 
         // Kept for when the tab is shown again.
@@ -1145,6 +1151,7 @@ impl TwitchController {
             if let (Some(url), Some(player)) = (live_url, existing_player)
                 && player.load_url(&url).is_ok()
             {
+                self.ads_main_loaded(tab_id);
                 let (generation, chat_reconnect_login) = {
                     let mut channels = self.channels.borrow_mut();
                     let Some(ch) = channels.get_mut(&tab_id) else {
@@ -1245,6 +1252,7 @@ impl TwitchController {
     }
 
     pub fn shutdown(&self) {
+        self.ads_clear();
         self.sync_settings_from_ui();
         self.flush_settings_now();
         self.settings_writer.finish();
@@ -1273,6 +1281,7 @@ impl TwitchController {
     }
 
     fn teardown_all_resources(&self) {
+        self.ads_clear();
         self.flush_settings_now();
         self.settings_timer.borrow().stop();
         self.flush_timer.borrow().stop();
@@ -1328,6 +1337,7 @@ impl TwitchController {
     }
 
     fn destroy_player(&self, tab_id: i32) {
+        self.ads_drop(tab_id);
         let removed = self.players.borrow_mut().remove(&tab_id);
         drop(removed);
         if self.active_tab_id.get() == Some(tab_id) {
@@ -1596,7 +1606,9 @@ impl TwitchController {
                 let in_flight = ch
                     .fetch_started
                     .is_some_and(|t| now.duration_since(t) < FETCH_LOST_AFTER);
-                if ch.status == TwitchStatus::Live && !ch.paused && !in_flight {
+                // A line switch under way has its own time limit.
+                let switching = self.ads_switching(tab_id);
+                if ch.status == TwitchStatus::Live && !ch.paused && !in_flight && !switching {
                     if ch.retry.is_due(now) {
                         ch.retry.next_retry_at = None;
                         ch.fetch_started = Some(now);
@@ -1876,6 +1888,7 @@ impl TwitchController {
                     .map(|(b, clipped)| [b.x, b.y, b.width, b.height, clipped])
             );
             self.rewards_dump(ch, &mut val);
+            self.ads_dump(active_tab_id, &mut val);
             return Some(val.to_string());
         }
 
@@ -1925,6 +1938,7 @@ impl TwitchController {
                 "image_cache_entries": img_cache_entries,
                 "has_client": has_client,
                 "has_image_loader": has_image_loader,
+                "mpv_players": crate::player::live_player_count(),
             });
             return Some(val.to_string());
         }
@@ -1956,6 +1970,7 @@ impl TwitchController {
                 "has_client": has_client,
                 "has_image_loader": has_image_loader,
                 "background_channels": bg_channels,
+                "mpv_players": crate::player::live_player_count(),
             });
             return Some(val.to_string());
         }
@@ -2018,6 +2033,7 @@ impl TwitchController {
         let player = self.players.borrow().get(&tab_id).cloned();
         if let Some(player) = player {
             let _ = player.load_url(&chosen.url);
+            self.ads_main_loaded(tab_id);
             self.sync_active_mpv_bounds(parent_hwnd, true);
         }
 
@@ -2071,6 +2087,7 @@ impl TwitchController {
             } else if let Some(url) = resume_url {
                 // Jump to live edge on resume by reloading the variant stream URL.
                 let _ = player.load_url(&url);
+                self.ads_resumed(tab_id);
             } else {
                 let _ = player.set_paused(false);
             }
@@ -2635,6 +2652,7 @@ impl TwitchController {
                 if paused {
                     let _ = player.set_paused(true);
                 }
+                self.ads_main_loaded(tab_id);
 
                 if is_active {
                     self.sync_active_channel_ui(tab_id, false, parent_hwnd, &mut actions);
@@ -3148,6 +3166,7 @@ impl TwitchController {
     // -----------------------------------------------------------------------
 
     fn on_flush_tick(self: &Rc<Self>) {
+        self.ads_step();
         let Some(active_id) = self.active_tab_id.get() else {
             self.pending_image_urls.borrow_mut().clear();
             return;
@@ -4267,6 +4286,7 @@ impl TwitchController {
         }
         // Scrolled out entirely: hidden, and the sound goes on.
         player.set_visible(clipped < bounds.height);
+        self.ads_follow(active_id);
     }
 
     // -----------------------------------------------------------------------

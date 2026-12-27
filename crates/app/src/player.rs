@@ -6,7 +6,7 @@ use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,9 +26,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CS_HREDRAW, CS_OWNDC, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    GA_ROOT, GW_CHILD, GW_HWNDNEXT, GetAncestor, GetClientRect, GetCursorPos, GetForegroundWindow,
-    GetParent, GetWindow, HCURSOR, HTCLIENT, IDC_ARROW, IDC_HAND, IsWindowVisible, KillTimer,
-    LoadCursorW, MSG,
+    GA_ROOT, GW_CHILD, GW_HWNDNEXT, GW_HWNDPREV, GWL_STYLE, GetAncestor, GetClientRect,
+    GetCursorPos, GetForegroundWindow, GetParent, GetWindow, GetWindowLongW, GetWindowRect,
+    HCURSOR, HTCLIENT, HWND_TOP, IDC_ARROW, IDC_HAND, IsIconic, IsWindowVisible, KillTimer,
+    LoadCursorW, MSG, SWP_NOMOVE, SWP_NOSIZE, WS_VISIBLE,
     MsgWaitForMultipleObjects, PM_NOREMOVE, PM_QS_SENDMESSAGE, PeekMessageW, PostMessageW,
     QS_SENDMESSAGE, RegisterClassW, SW_HIDE, SW_SHOWNA, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetTimer,
     SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED,
@@ -53,6 +54,7 @@ pub const DEFAULT_VIDEO_URL: &str = "https://test-streams.mux.dev/x36xhzz/x36xhz
 const MPV_EVENT_NONE: c_int = 0;
 const MPV_EVENT_COMMAND_REPLY: c_int = 5;
 const MPV_EVENT_END_FILE: c_int = 7;
+const MPV_EVENT_PLAYBACK_RESTART: c_int = 21;
 const MPV_EVENT_PROPERTY_CHANGE: c_int = 22;
 const MPV_FORMAT_STRING: c_int = 1;
 const MPV_FORMAT_INT64: c_int = 4;
@@ -319,6 +321,8 @@ struct MpvCore {
     api: Arc<MpvApi>,
     values: RefCell<[Option<String>; OBSERVED.len()]>,
     end_file: Cell<bool>,
+    /// Playback has begun at least once: the first frame is there.
+    started: Cell<bool>,
 }
 
 impl MpvCore {
@@ -348,6 +352,7 @@ impl MpvCore {
                     eprintln!("{msg}");
                     memory::log_ram_line(&msg);
                 }
+                MPV_EVENT_PLAYBACK_RESTART => self.started.set(true),
                 MPV_EVENT_END_FILE if !event.data.is_null() => {
                     // SAFETY: the data of an end-file event is mpv_event_end_file.
                     let end = unsafe { &*event.data.cast::<MpvEventEndFile>() };
@@ -998,7 +1003,11 @@ fn ensure_mpv_window_class(hinstance: HINSTANCE) -> Result<(), String> {
         .clone()
 }
 
-fn create_child_hwnd(parent_hwnd: isize, bounds: PhysicalBounds) -> Result<HWND, String> {
+fn create_child_hwnd(
+    parent_hwnd: isize,
+    bounds: PhysicalBounds,
+    show: bool,
+) -> Result<HWND, String> {
     let hmodule =
         unsafe { GetModuleHandleW(None) }.map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
     let hinstance: HINSTANCE = hmodule.into();
@@ -1024,10 +1033,12 @@ fn create_child_hwnd(parent_hwnd: isize, bounds: PhysicalBounds) -> Result<HWND,
     .map_err(|e| format!("CreateWindowExW failed for mpv child window: {e}"))?;
 
     // Painted now: mpv's start-up blocks this thread before the first WM_PAINT would arrive.
-    // SAFETY: the window just created by this thread.
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOWNA);
-        let _ = UpdateWindow(hwnd);
+    if show {
+        // SAFETY: the window just created by this thread.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNA);
+            let _ = UpdateWindow(hwnd);
+        }
     }
 
     Ok(hwnd)
@@ -1264,6 +1275,13 @@ pub fn wait_for_teardowns(deadline: Instant) -> bool {
     }
 }
 
+/// Cores created and not yet destroyed, for `dump`.
+static LIVE_PLAYERS: AtomicUsize = AtomicUsize::new(0);
+
+pub fn live_player_count() -> usize {
+    LIVE_PLAYERS.load(Ordering::Acquire)
+}
+
 struct SendHandle(*mut MpvHandle);
 // SAFETY: libmpv handles may be used from any thread; ownership moves to the teardown worker.
 unsafe impl Send for SendHandle {}
@@ -1288,10 +1306,48 @@ impl MpvPlayer {
         muted: bool,
         extra_opts: &[(String, String)],
     ) -> Result<Self, String> {
+        Self::create(parent_hwnd, bounds, muted, extra_opts, true)
+    }
+
+    /// A muted player that will take over from `current`: its window is not shown and lies
+    /// directly below, so that [`Self::show_below`] changes nothing the user sees.
+    pub fn new_standby(
+        current: &MpvPlayer,
+        extra_opts: &[(String, String)],
+    ) -> Result<Self, String> {
+        // SAFETY: our own child window.
+        let parent_hwnd = unsafe { GetParent(current.hwnd) }
+            .map_err(|e| format!("The video window has no parent: {e}"))?
+            .0 as isize;
+        let bounds = current.window_bounds();
+        let player = Self::create(parent_hwnd, bounds, true, extra_opts, false)?;
+        // SAFETY: two of our own sibling windows.
+        let _ = unsafe {
+            SetWindowPos(
+                player.hwnd,
+                Some(current.hwnd),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        };
+        player.follow(current);
+        Ok(player)
+    }
+
+    fn create(
+        parent_hwnd: isize,
+        bounds: PhysicalBounds,
+        muted: bool,
+        extra_opts: &[(String, String)],
+        show: bool,
+    ) -> Result<Self, String> {
         let started = Instant::now();
         let api = library()?;
         let loaded = started.elapsed();
-        let hwnd = create_child_hwnd(parent_hwnd, bounds)?;
+        let hwnd = create_child_hwnd(parent_hwnd, bounds, show)?;
 
         let handle = match init_mpv_instance(&api, hwnd, "gpu-next,gpu", muted, extra_opts) {
             Ok(h) => h,
@@ -1322,7 +1378,9 @@ impl MpvPlayer {
             api,
             values: RefCell::default(),
             end_file: Cell::new(false),
+            started: Cell::new(false),
         });
+        LIVE_PLAYERS.fetch_add(1, Ordering::AcqRel);
 
         let viewport = read_viewport(hwnd, None);
         let key = hwnd.0 as isize;
@@ -1603,6 +1661,123 @@ impl MpvPlayer {
         }
     }
 
+    /// Whether the first frame has been decoded, and there is a picture unless `audio_only`.
+    pub fn has_first_frame(&self, audio_only: bool) -> bool {
+        self.pump_events();
+        self.core.started.get() && (audio_only || self.value("video-params/w").is_some())
+    }
+
+    /// Whether this player's window is meant to be seen (its own flag, not its parents').
+    pub fn is_shown(&self) -> bool {
+        // SAFETY: our own window.
+        let style = unsafe { GetWindowLongW(self.hwnd, GWL_STYLE) };
+        style as u32 & WS_VISIBLE.0 != 0
+    }
+
+    pub fn window_minimized(&self) -> bool {
+        // SAFETY: our own window and its top-level ancestor.
+        unsafe { IsIconic(GetAncestor(self.hwnd, GA_ROOT)).as_bool() }
+    }
+
+    /// The window's rectangle in its parent's client pixels.
+    fn window_bounds(&self) -> PhysicalBounds {
+        let mut rect = RECT::default();
+        // SAFETY: our own window and its parent.
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut rect);
+            if let Ok(parent) = GetParent(self.hwnd) {
+                let mut corner = POINT {
+                    x: rect.left,
+                    y: rect.top,
+                };
+                let _ = ScreenToClient(parent, &mut corner);
+                rect = RECT {
+                    left: corner.x,
+                    top: corner.y,
+                    right: corner.x + (rect.right - rect.left),
+                    bottom: corner.y + (rect.bottom - rect.top),
+                };
+            }
+        }
+        PhysicalBounds {
+            x: rect.left,
+            y: rect.top,
+            width: rect.right - rect.left,
+            height: rect.bottom - rect.top,
+        }
+    }
+
+    /// Takes the place, size and scroll clip of `other`.
+    pub fn follow(&self, other: &MpvPlayer) {
+        let bounds = other.window_bounds();
+        let rows = other.clip.get().map_or(0, |c| c.0);
+        if bounds != self.window_bounds() || rows != self.clip.get().map_or(0, |c| c.0) {
+            let _ = self.place(bounds, rows);
+        }
+    }
+
+    /// Shows the window where it lies in the z-order, without the black fill of
+    /// [`Self::set_visible`]: it is covered by the player it follows.
+    pub fn show_below(&self, visible: bool) {
+        if visible == self.is_shown() {
+            return;
+        }
+        // SAFETY: our own window.
+        unsafe {
+            let _ = ShowWindow(self.hwnd, if visible { SW_SHOWNA } else { SW_HIDE });
+        }
+    }
+
+    /// Takes over from `old`, which lies above: comes in front of it and takes its overlay with
+    /// the visibility, hover and open menu it has.
+    pub fn take_over_from(&self, old: &MpvPlayer) {
+        self.follow(old);
+        let visible = old.is_shown();
+        // SAFETY: our own sibling windows. The window above `old` (if any) is the one to go
+        // under, so that the new one gets exactly the place of the old one in front of it.
+        unsafe {
+            let above = GetWindow(old.hwnd, GW_HWNDPREV)
+                .ok()
+                .filter(|w| !w.0.is_null() && *w != self.hwnd)
+                .unwrap_or(HWND_TOP);
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(above),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        self.show_below(visible);
+
+        let from = old.hwnd.0 as isize;
+        let viewport = read_viewport(self.hwnd, None);
+        let moved = MPV_HOST_CBS.with(|map| {
+            let mut map = map.borrow_mut();
+            let entry = map.get_mut(&from)?;
+            let overlay = std::mem::replace(&mut entry.overlay, OverlayController::new(viewport));
+            let actions = std::mem::take(&mut entry.pending_actions);
+            Some((overlay, actions))
+        });
+        if let Some((overlay, actions)) = moved {
+            with_host_dispatch(self.hwnd, |entry| {
+                entry.overlay = overlay;
+                entry.pending_actions.extend(actions);
+                let mut output = entry.overlay.moved_to_new_window(viewport, visible);
+                if !entry.pending_actions.is_empty() {
+                    // SAFETY: our own window; a plain posted message.
+                    let _ = unsafe {
+                        PostMessageW(Some(self.hwnd), WM_OVERLAY_ACTIONS, WPARAM(0), LPARAM(0))
+                    };
+                }
+                output.actions.clear();
+                output
+            });
+        }
+    }
+
     pub fn set_bounds(&self, bounds: PhysicalBounds) -> Result<(), String> {
         let res = unsafe {
             SetWindowPos(
@@ -1666,6 +1841,7 @@ impl Drop for MpvPlayer {
                 // SAFETY: the player gave up the handle; nothing else uses it any more.
                 unsafe { (api.terminate_destroy)(handle.get()) };
                 drop(api);
+                LIVE_PLAYERS.fetch_sub(1, Ordering::AcqRel);
                 worker_done.store(true, Ordering::Release);
                 let _ = slint::invoke_from_event_loop(|| {
                     reap_teardowns();

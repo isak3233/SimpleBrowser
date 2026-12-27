@@ -1279,6 +1279,12 @@ fn main() {
     }
     {
         let c = Rc::clone(&controller);
+        ui.on_settings_set_twitch_block_ads(move |v| {
+            c.enqueue(AppEvent::Ui(UiCommand::SettingsSetTwitchBlockAds(v)));
+        });
+    }
+    {
+        let c = Rc::clone(&controller);
         ui.on_settings_set_suspend_minutes(move |m| {
             c.enqueue(AppEvent::Ui(UiCommand::SettingsSetSuspendMinutes(m)));
         });

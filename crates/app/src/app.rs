@@ -218,6 +218,7 @@ pub enum UiCommand {
     SettingsResetDownloadDir,
     SettingsSetAskWhereToSave(bool),
     SettingsSetTwitchAutoClaim(bool),
+    SettingsSetTwitchBlockAds(bool),
     SettingsSetSuspendMinutes(i32),
     SettingsSetDefaultZoom(i32),
     SettingsClearBrowsingData {
@@ -775,6 +776,7 @@ impl AppController {
         );
 
         twitch.set_auto_claim(settings.twitch_auto_claim);
+        twitch.set_block_ads(settings.twitch_block_ads);
 
         let account = TwitchAccount::new(
             ui.clone(),
@@ -1920,6 +1922,7 @@ impl AppController {
             UiCommand::SettingsResetDownloadDir => self.cmd_settings_reset_download_dir(),
             UiCommand::SettingsSetAskWhereToSave(v) => self.cmd_settings_set_ask_where_to_save(v),
             UiCommand::SettingsSetTwitchAutoClaim(v) => self.cmd_settings_set_twitch_auto_claim(v),
+            UiCommand::SettingsSetTwitchBlockAds(v) => self.cmd_settings_set_twitch_block_ads(v),
             UiCommand::SettingsSetSuspendMinutes(m) => self.cmd_settings_set_suspend_minutes(m),
             UiCommand::SettingsSetDefaultZoom(z) => self.cmd_settings_set_default_zoom(z),
             UiCommand::SettingsClearBrowsingData {
@@ -5391,6 +5394,22 @@ impl AppController {
                 }
                 self.schedule_script_step(Duration::ZERO);
             }
+            ScriptCommand::TwitchAd(seconds) => {
+                self.twitch.fake_ad(seconds);
+                self.schedule_script_step(Duration::ZERO);
+            }
+            ScriptCommand::TwitchAdBackup(clean) => {
+                self.twitch.fake_ad_backup(clean);
+                self.schedule_script_step(Duration::ZERO);
+            }
+            ScriptCommand::TwitchAdAudible(on) => {
+                self.twitch.fake_ad_audible(on);
+                self.schedule_script_step(Duration::ZERO);
+            }
+            ScriptCommand::TwitchAdBroken(on) => {
+                self.twitch.fake_ad_broken(on);
+                self.schedule_script_step(Duration::ZERO);
+            }
             ScriptCommand::TwitchSimulateFail(fails) => {
                 self.twitch.simulate_stream_failure(fails);
                 self.schedule_script_step(Duration::ZERO);
@@ -7238,14 +7257,14 @@ fn write_small_json_atomic(path: &Path, bytes: &[u8]) {
     }
 }
 
-fn now_unix_secs() -> i64 {
+pub(crate) fn now_unix_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
 }
 
-fn local_utc_offset_secs() -> i64 {
+pub(crate) fn local_utc_offset_secs() -> i64 {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetSystemTimeAsFileTime(lpSystemTimeAsFileTime: *mut FILETIME);
@@ -7269,7 +7288,7 @@ fn local_utc_offset_secs() -> i64 {
 }
 
 /// Converts days since 1970-01-01 to `(year, month 1..=12, day 1..=31)`.
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -8628,6 +8647,7 @@ impl AppController {
             download_dir_is_custom: s.download_dir.is_some(),
             ask_where_to_save: s.ask_where_to_save,
             twitch_auto_claim: s.twitch_auto_claim,
+            twitch_block_ads: s.twitch_block_ads,
             suspend_after_minutes: s.suspend_after_minutes as i32,
             suspend_env_locked: self.cfg.suspend_env_override.is_some(),
             default_zoom_percent: s.default_zoom_percent,
@@ -8822,6 +8842,13 @@ impl AppController {
         self.refresh_settings_page();
     }
 
+    fn cmd_settings_set_twitch_block_ads(self: &Rc<Self>, on: bool) {
+        self.settings.borrow_mut().twitch_block_ads = on;
+        self.twitch.set_block_ads(on);
+        self.save_settings_now();
+        self.refresh_settings_page();
+    }
+
     fn cmd_settings_set_twitch_auto_claim(self: &Rc<Self>, on: bool) {
         self.settings.borrow_mut().twitch_auto_claim = on;
         let actions = self.twitch.set_auto_claim(on);
@@ -8994,6 +9021,10 @@ impl AppController {
                 let on = matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes");
                 self.cmd_settings_set_twitch_auto_claim(on);
             }
+            "twitch_block_ads" | "twitch-block-ads" => {
+                let on = matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes");
+                self.cmd_settings_set_twitch_block_ads(on);
+            }
             "suspend_after_minutes" | "suspend-after-minutes" => {
                 if let Ok(m) = value.parse::<i32>() {
                     self.cmd_settings_set_suspend_minutes(m);
@@ -9027,6 +9058,7 @@ impl AppController {
             "ask_where_to_save": s.ask_where_to_save,
             "auto_update": s.auto_update,
             "twitch_auto_claim": s.twitch_auto_claim,
+            "twitch_block_ads": s.twitch_block_ads,
             "suspend_after_minutes": s.suspend_after_minutes,
             "default_zoom_percent": s.default_zoom_percent,
             "clear_data_status": fb.clear_data_status,

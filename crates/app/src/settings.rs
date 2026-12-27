@@ -159,6 +159,8 @@ pub struct Settings {
     pub auto_update: bool,
     /// Take Twitch's bonus points while a stream plays in a tab.
     pub twitch_auto_claim: bool,
+    /// Play another stream line while Twitch runs an ad.
+    pub twitch_block_ads: bool,
     /// Hidden tab auto-suspend delay in minutes: `0` (off), `5`, `15`, or `60`.
     pub suspend_after_minutes: u32,
     /// Default web page zoom percentage (25..=500).
@@ -180,6 +182,7 @@ impl Default for Settings {
             ask_where_to_save: false,
             auto_update: true,
             twitch_auto_claim: true,
+            twitch_block_ads: true,
             suspend_after_minutes: 5,
             default_zoom_percent: 100,
         }
@@ -279,6 +282,10 @@ impl Settings {
         map.insert(
             "twitch_auto_claim".to_string(),
             Value::Bool(self.twitch_auto_claim),
+        );
+        map.insert(
+            "twitch_block_ads".to_string(),
+            Value::Bool(self.twitch_block_ads),
         );
         map.insert(
             "suspend_after_minutes".to_string(),
@@ -510,6 +517,9 @@ pub fn parse_settings_json(raw: &str) -> Settings {
     }
     if let Some(b) = map.get("twitch_auto_claim").and_then(Value::as_bool) {
         out.twitch_auto_claim = b;
+    }
+    if let Some(b) = map.get("twitch_block_ads").and_then(Value::as_bool) {
+        out.twitch_block_ads = b;
     }
 
     if let Some(n) = map.get("suspend_after_minutes").and_then(Value::as_u64)
@@ -787,6 +797,7 @@ mod tests {
         assert_eq!(s1.search_engine, SearchEngineId::Google);
         assert!(s1.adblock_enabled);
         assert!(s1.twitch_auto_claim);
+        assert!(s1.twitch_block_ads);
         assert_eq!(s1.suspend_after_minutes, 5);
         assert_eq!(s1.default_zoom_percent, 100);
 
@@ -898,6 +909,7 @@ mod tests {
             ask_where_to_save: true,
             auto_update: false,
             twitch_auto_claim: false,
+            twitch_block_ads: false,
             suspend_after_minutes: 15,
             default_zoom_percent: 125,
         };
