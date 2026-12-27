@@ -367,6 +367,7 @@ fn launch(dir: &Path, install: &Path, asset: &Download, relaunch: bool) -> io::R
     Ok(())
 }
 
+#[derive(Clone)]
 pub enum Status {
     /// Not an installed copy.
     Unavailable(String),
@@ -392,7 +393,7 @@ impl Status {
 }
 
 /// Puts the status on the settings page. Returns a text that should also be shown as a notice.
-pub fn show_status(ui: &crate::MainWindow, status: Status) -> Option<String> {
+pub fn show_status(ui: &crate::MainWindow, status: &Status) -> Option<String> {
     use slint::ComponentHandle;
     let view = ui.global::<crate::UpdateView>();
     view.set_installed(!matches!(status, Status::Unavailable(_)));
@@ -401,7 +402,7 @@ pub fn show_status(ui: &crate::MainWindow, status: Status) -> Option<String> {
     view.set_available(matches!(status, Status::Available(_)));
     view.set_status(status.message().into());
     match status {
-        Status::InstallFailed(message) => Some(message),
+        Status::InstallFailed(message) => Some(message.clone()),
         _ => None,
     }
 }

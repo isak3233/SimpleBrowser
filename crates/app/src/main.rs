@@ -31,7 +31,7 @@ use std::env;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
@@ -44,7 +44,7 @@ use slint::winit_030::{EventResult, WinitWindowAccessor};
 use slint::{BackendSelector, ComponentHandle, Timer, TimerMode};
 
 use crate::adblock::adblock_env_override;
-use crate::app::{AppConfig, AppController, AppEvent, UiCommand};
+use crate::app::{AppConfig, SharedApp, UiCommand};
 use crate::player::parse_mpv_opts;
 use crate::script::{ScriptCommand, parse_script};
 use crate::shortcuts::{ShortcutAction, match_winit_shortcut};
@@ -54,7 +54,6 @@ use crate::single_instance::{
 use crate::twitch::TwitchEvent;
 
 static IPC_GATE: IpcGate = IpcGate::new();
-static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static PENDING_RAISE: AtomicBool = AtomicBool::new(false);
 static NO_ACTIVATE_MODE: AtomicBool = AtomicBool::new(false);
 
@@ -724,10 +723,7 @@ fn post_ipc_ticket_to_ui(ticket: Arc<LaunchTicket>) -> bool {
                 });
             }
             IpcRequest::RaiseOnly => {
-                let hwnd = MAIN_HWND.load(Ordering::Acquire);
-                if hwnd != 0 {
-                    window_ops::bring_to_front(hwnd, NO_ACTIVATE_MODE.load(Ordering::Acquire));
-                } else {
+                if !app::raise_last_active_window_on_ui(NO_ACTIVATE_MODE.load(Ordering::Acquire)) {
                     PENDING_RAISE.store(true, Ordering::Release);
                 }
                 ticket.finish_ui();
@@ -747,7 +743,6 @@ fn dispatch_forwarded_launch_from_ipc(request: IpcRequest) -> DispatchResult {
 struct IpcClosingGuard;
 impl Drop for IpcClosingGuard {
     fn drop(&mut self) {
-        MAIN_HWND.store(0, Ordering::Release);
         IPC_GATE.mark_closing();
     }
 }
@@ -824,33 +819,36 @@ fn main() {
         ui.set_storage_error(slint::SharedString::from(READ_ONLY_NOTICE));
     }
 
-    let controller = AppController::new(
-        ui.as_weak(),
-        AppConfig {
-            muted: cfg.muted,
-            no_activate: cfg.no_activate,
-            no_restore: cfg.no_restore,
-            read_only,
-            adblock_env_override: cfg.adblock_env_override,
-            suspend_env_override: cfg.suspend_env_override,
-            mpv_opts: cfg.mpv_opts,
-            initial_urls: cfg.initial_urls,
-            script: cfg.script,
-            script_log: cfg.script_log,
-        },
-    );
-    controller.start_adblock_background_updater();
+    let shared = SharedApp::new(AppConfig {
+        muted: cfg.muted,
+        no_activate: cfg.no_activate,
+        no_restore: cfg.no_restore,
+        read_only,
+        adblock_env_override: cfg.adblock_env_override,
+        suspend_env_override: cfg.suspend_env_override,
+        mpv_opts: cfg.mpv_opts,
+        initial_urls: cfg.initial_urls,
+        script: cfg.script,
+        script_log: cfg.script_log,
+    });
+    shared.start_adblock_background_updater();
+
+    let controller = shared.create_window(ui.as_weak());
+    let ctrl_weak = Rc::downgrade(&controller);
 
     // Sync initial NewTab + RAM state immediately (0 WebView2 processes at startup).
     controller.sync_ui(true);
     let initial_snapshot = memory::sample();
-    controller.apply_ram_snapshot(&initial_snapshot);
+    shared.apply_ram_snapshot(&initial_snapshot);
     memory::log_ram_line(&initial_snapshot.format_log_line(0));
 
     // Gate window closing with an in-page confirmation bar if downloads are actively running.
     {
-        let controller = Rc::clone(&controller);
+        let ctrl_weak = ctrl_weak.clone();
         ui.window().on_close_requested(move || {
+            let Some(controller) = ctrl_weak.upgrade() else {
+                return slint::CloseRequestResponse::HideWindow;
+            };
             if controller.handle_window_close_request() {
                 controller.begin_exit();
                 slint::CloseRequestResponse::HideWindow
@@ -862,16 +860,22 @@ fn main() {
 
     // Winit window events: resize, DPI, move, and Slint-side keyboard shortcuts.
     {
-        let controller = Rc::clone(&controller);
+        let ctrl_weak = ctrl_weak.clone();
         let ui_weak = ui.as_weak();
         let modifiers = Cell::new(ModifiersState::empty());
         let last_cursor = Cell::new(None::<(f64, f64)>);
         ui.window().on_winit_window_event(move |_winit_win, event| {
+            let Some(controller) = ctrl_weak.upgrade() else {
+                return EventResult::Propagate;
+            };
             match event {
                 WindowEvent::CloseRequested => {
                     if !controller.should_block_close_for_downloads() {
                         controller.begin_exit();
                     }
+                }
+                WindowEvent::Focused(true) => {
+                    controller.mark_active();
                 }
                 WindowEvent::Resized(_) => {
                     controller.hide_popup();
@@ -900,6 +904,7 @@ fn main() {
                     ..
                 } => {
                     if *state == ElementState::Pressed {
+                        controller.mark_active();
                         controller.mouse_navigate(if *button == MouseButton::Back {
                             ShortcutAction::GoBack
                         } else {
@@ -912,6 +917,7 @@ fn main() {
                     state: ElementState::Pressed,
                     ..
                 } => {
+                    controller.mark_active();
                     controller.on_main_window_mouse_press(last_cursor.get());
                     controller.focus_host();
                 }
@@ -925,7 +931,7 @@ fn main() {
                         && modifiers.get().is_empty()
                     {
                         if controller.is_fullscreen() {
-                            controller.enqueue(AppEvent::Shortcut(ShortcutAction::ExitFullscreen));
+                            controller.enqueue_shortcut(ShortcutAction::ExitFullscreen);
                             return EventResult::PreventDefault;
                         }
                         if controller.is_menu_open() {
@@ -938,7 +944,7 @@ fn main() {
                                     || u.global::<TwitchShell>().get_text_focused()
                             })
                         {
-                            controller.enqueue(AppEvent::Twitch(TwitchEvent::ToggleTheater));
+                            controller.enqueue_twitch(TwitchEvent::ToggleTheater);
                             return EventResult::PreventDefault;
                         }
                     }
@@ -952,17 +958,17 @@ fn main() {
                         && let Key::Character(ref ch) = event.logical_key
                     {
                         if ch.eq_ignore_ascii_case("f") {
-                            controller.enqueue(AppEvent::Twitch(TwitchEvent::ToggleFullscreen));
+                            controller.enqueue_twitch(TwitchEvent::ToggleFullscreen);
                             return EventResult::PreventDefault;
                         }
                         if ch.eq_ignore_ascii_case("m") {
-                            controller.enqueue(AppEvent::Twitch(TwitchEvent::ToggleMute));
+                            controller.enqueue_twitch(TwitchEvent::ToggleMute);
                             return EventResult::PreventDefault;
                         }
                     }
                     if let Some(action) = match_winit_shortcut(&event.logical_key, modifiers.get())
                     {
-                        controller.enqueue(AppEvent::Shortcut(action));
+                        controller.enqueue_shortcut(action);
                         return EventResult::PreventDefault;
                     }
                 }
@@ -972,380 +978,127 @@ fn main() {
         });
     }
 
-    // Wire Slint contract callbacks -> reentrancy-safe AppController queue.
-    {
-        let c = Rc::clone(&controller);
-        ui.on_new_tab(move || c.enqueue(AppEvent::Ui(UiCommand::NewTab)));
+    // Wire Slint contract callbacks -> reentrancy-safe SharedApp queue (holding only Weak).
+    macro_rules! on_ui {
+        ($cb:ident ( $($arg:ident),* ) => $cmd:expr) => {{
+            let c = ctrl_weak.clone();
+            ui.$cb(move |$($arg),*| {
+                if let Some(ctrl) = c.upgrade() {
+                    ctrl.enqueue_ui($cmd);
+                }
+            });
+        }};
     }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_close_tab(move |id| c.enqueue(AppEvent::Ui(UiCommand::CloseTab(id))));
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_tab_context_menu(move |id| c.enqueue(AppEvent::Ui(UiCommand::TabMenu(id))));
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_activate_tab(move |id| c.enqueue(AppEvent::Ui(UiCommand::ActivateTab(id))));
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_toggle_tab_mute(move |id| c.enqueue(AppEvent::Ui(UiCommand::ToggleTabMute(id))));
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_move_tab(move |id, new_idx| {
-            let idx = new_idx.max(0) as usize;
-            c.enqueue(AppEvent::Ui(UiCommand::MoveTab(id, idx)));
-        });
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_navigate(move |raw| c.enqueue(AppEvent::Ui(UiCommand::Navigate(raw.to_string()))));
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_address_cancelled(move || c.enqueue(AppEvent::Ui(UiCommand::AddressCancelled)));
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_go_back(move || c.enqueue(AppEvent::Ui(UiCommand::GoBack)));
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_go_forward(move || c.enqueue(AppEvent::Ui(UiCommand::GoForward)));
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_reload(move || c.enqueue(AppEvent::Ui(UiCommand::Reload)));
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_stop_loading(move || c.enqueue(AppEvent::Ui(UiCommand::StopLoading)));
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_toggle_adblock_site(move || c.enqueue(AppEvent::Ui(UiCommand::ToggleAdblockSite)));
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_address_edited(move |txt| {
-            c.enqueue(AppEvent::Ui(UiCommand::AddressEdited(txt.to_string())));
-        });
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_address_focus_changed(move |focused| {
-            c.enqueue(AppEvent::Ui(UiCommand::AddressFocusChanged(focused)));
-        });
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_address_key_down(move || c.enqueue(AppEvent::Ui(UiCommand::AddressKeyDown)));
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_address_key_up(move || c.enqueue(AppEvent::Ui(UiCommand::AddressKeyUp)));
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_address_shift_delete(move || {
-            c.enqueue(AppEvent::Ui(UiCommand::AddressShiftDelete));
-        });
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_address_dismiss_suggestions(move || {
-            c.enqueue(AppEvent::Ui(UiCommand::AddressDismissSuggestions));
-        });
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_toggle_bookmark(move || c.enqueue(AppEvent::Ui(UiCommand::ToggleBookmark)));
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_toggle_menu(move || c.enqueue(AppEvent::Ui(UiCommand::ToggleMenu)));
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_open_url(move |u| c.enqueue(AppEvent::Ui(UiCommand::OpenUrl(u.to_string()))));
-    }
+    on_ui!(on_new_tab() => UiCommand::NewTab);
+    on_ui!(on_close_tab(id) => UiCommand::CloseTab(id));
+    on_ui!(on_tab_context_menu(id) => UiCommand::TabMenu(id));
+    on_ui!(on_activate_tab(id) => UiCommand::ActivateTab(id));
+    on_ui!(on_toggle_tab_mute(id) => UiCommand::ToggleTabMute(id));
+    on_ui!(on_move_tab(id, new_idx) => UiCommand::MoveTab(id, new_idx.max(0) as usize));
+    on_ui!(on_navigate(raw) => UiCommand::Navigate(raw.to_string()));
+    on_ui!(on_address_cancelled() => UiCommand::AddressCancelled);
+    on_ui!(on_go_back() => UiCommand::GoBack);
+    on_ui!(on_go_forward() => UiCommand::GoForward);
+    on_ui!(on_reload() => UiCommand::Reload);
+    on_ui!(on_stop_loading() => UiCommand::StopLoading);
+    on_ui!(on_toggle_adblock_site() => UiCommand::ToggleAdblockSite);
+    on_ui!(on_address_edited(txt) => UiCommand::AddressEdited(txt.to_string()));
+    on_ui!(on_address_focus_changed(focused) => UiCommand::AddressFocusChanged(focused));
+    on_ui!(on_address_key_down() => UiCommand::AddressKeyDown);
+    on_ui!(on_address_key_up() => UiCommand::AddressKeyUp);
+    on_ui!(on_address_shift_delete() => UiCommand::AddressShiftDelete);
+    on_ui!(on_address_dismiss_suggestions() => UiCommand::AddressDismissSuggestions);
+    on_ui!(on_toggle_bookmark() => UiCommand::ToggleBookmark);
+    on_ui!(on_toggle_menu() => UiCommand::ToggleMenu);
+    on_ui!(on_open_url(u) => UiCommand::OpenUrl(u.to_string()));
     controller.wire_native_links(ui.global::<NativeLinks>());
-    {
-        let c = Rc::clone(&controller);
-        ui.on_open_bookmarks_page(move || {
-            c.enqueue(AppEvent::Ui(UiCommand::OpenBookmarksPage));
-        });
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_history_search_changed(move |q| {
-            c.enqueue(AppEvent::Ui(UiCommand::HistorySearchChanged(q.to_string())));
-        });
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_history_delete_url(move |u| {
-            c.enqueue(AppEvent::Ui(UiCommand::HistoryDeleteUrl(u.to_string())));
-        });
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_history_clear(move |r| c.enqueue(AppEvent::Ui(UiCommand::HistoryClear(r))));
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_bookmarks_search_changed(move |q| {
-            c.enqueue(AppEvent::Ui(UiCommand::BookmarksSearchChanged(
-                q.to_string(),
-            )));
-        });
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_bookmark_rename(move |id, title| {
-            c.enqueue(AppEvent::Ui(UiCommand::BookmarkRename(
-                id,
-                title.to_string(),
-            )));
-        });
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_bookmark_delete(move |id| {
-            c.enqueue(AppEvent::Ui(UiCommand::BookmarkDelete(id)));
-        });
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_bookmark_move_up(move |id| {
-            c.enqueue(AppEvent::Ui(UiCommand::BookmarkMoveUp(id)));
-        });
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_bookmark_move_down(move |id| {
-            c.enqueue(AppEvent::Ui(UiCommand::BookmarkMoveDown(id)));
-        });
-    }
+    on_ui!(on_open_bookmarks_page() => UiCommand::OpenBookmarksPage);
+    on_ui!(on_history_search_changed(q) => UiCommand::HistorySearchChanged(q.to_string()));
+    on_ui!(on_history_delete_url(u) => UiCommand::HistoryDeleteUrl(u.to_string()));
+    on_ui!(on_history_clear(r) => UiCommand::HistoryClear(r));
+    on_ui!(on_bookmarks_search_changed(q) => UiCommand::BookmarksSearchChanged(q.to_string()));
+    on_ui!(on_bookmark_rename(id, title) => UiCommand::BookmarkRename(id, title.to_string()));
+    on_ui!(on_bookmark_delete(id) => UiCommand::BookmarkDelete(id));
+    on_ui!(on_bookmark_move_up(id) => UiCommand::BookmarkMoveUp(id));
+    on_ui!(on_bookmark_move_down(id) => UiCommand::BookmarkMoveDown(id));
     // Downloads & Settings callbacks
-    {
-        let c = Rc::clone(&controller);
-        ui.on_downloads_search_changed(move |q| {
-            c.enqueue(AppEvent::Ui(UiCommand::DownloadsSearchChanged(
-                q.to_string(),
-            )));
-        });
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_download_pause(move |id| c.enqueue(AppEvent::Ui(UiCommand::DownloadPause(id))));
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_download_resume(move |id| c.enqueue(AppEvent::Ui(UiCommand::DownloadResume(id))));
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_download_cancel(move |id| c.enqueue(AppEvent::Ui(UiCommand::DownloadCancel(id))));
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_download_open(move |id| c.enqueue(AppEvent::Ui(UiCommand::DownloadOpen(id))));
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_download_show_in_folder(move |id| {
-            c.enqueue(AppEvent::Ui(UiCommand::DownloadShowInFolder(id)));
-        });
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_download_remove(move |id| c.enqueue(AppEvent::Ui(UiCommand::DownloadRemove(id))));
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_downloads_clear_finished(move || {
-            c.enqueue(AppEvent::Ui(UiCommand::DownloadsClearFinished));
-        });
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_downloads_open_folder(move || {
-            c.enqueue(AppEvent::Ui(UiCommand::DownloadsOpenFolder));
-        });
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_confirm_close_with_downloads(move || {
-            c.enqueue(AppEvent::Ui(UiCommand::ConfirmCloseWithDownloads));
-        });
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_cancel_close_with_downloads(move || {
-            c.enqueue(AppEvent::Ui(UiCommand::CancelCloseWithDownloads));
-        });
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_settings_set_search_engine(move |e| {
-            c.enqueue(AppEvent::Ui(UiCommand::SettingsSetSearchEngine(
-                e.to_string(),
-            )));
-        });
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_settings_set_custom_search_url(move |u| {
-            c.enqueue(AppEvent::Ui(UiCommand::SettingsSetCustomSearchUrl(
-                u.to_string(),
-            )));
-        });
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_settings_set_startup_mode(move |m| {
-            c.enqueue(AppEvent::Ui(UiCommand::SettingsSetStartupMode(
-                m.to_string(),
-            )));
-        });
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_settings_set_startup_url(move |u| {
-            c.enqueue(AppEvent::Ui(UiCommand::SettingsSetStartupUrl(
-                u.to_string(),
-            )));
-        });
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_settings_set_new_tab_mode(move |m| {
-            c.enqueue(AppEvent::Ui(UiCommand::SettingsSetNewTabMode(
-                m.to_string(),
-            )));
-        });
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_settings_set_new_tab_url(move |u| {
-            c.enqueue(AppEvent::Ui(UiCommand::SettingsSetNewTabUrl(
-                u.to_string(),
-            )));
-        });
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_settings_set_adblock_enabled(move |v| {
-            c.enqueue(AppEvent::Ui(UiCommand::SettingsSetAdblockEnabled(v)));
-        });
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_settings_remove_adblock_site(move |s| {
-            c.enqueue(AppEvent::Ui(UiCommand::SettingsRemoveAdblockSite(
-                s.to_string(),
-            )));
-        });
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_settings_set_bookmark_bar_visible(move |v| {
-            c.enqueue(AppEvent::Ui(UiCommand::SettingsSetBookmarkBarVisible(v)));
-        });
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_settings_pick_download_dir(move || {
-            c.enqueue(AppEvent::Ui(UiCommand::SettingsPickDownloadDir));
-        });
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_settings_reset_download_dir(move || {
-            c.enqueue(AppEvent::Ui(UiCommand::SettingsResetDownloadDir));
-        });
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_settings_set_ask_where_to_save(move |v| {
-            c.enqueue(AppEvent::Ui(UiCommand::SettingsSetAskWhereToSave(v)));
-        });
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_settings_set_twitch_auto_claim(move |v| {
-            c.enqueue(AppEvent::Ui(UiCommand::SettingsSetTwitchAutoClaim(v)));
-        });
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_settings_set_twitch_block_ads(move |v| {
-            c.enqueue(AppEvent::Ui(UiCommand::SettingsSetTwitchBlockAds(v)));
-        });
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_settings_set_suspend_minutes(move |m| {
-            c.enqueue(AppEvent::Ui(UiCommand::SettingsSetSuspendMinutes(m)));
-        });
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_settings_set_default_zoom(move |z| {
-            c.enqueue(AppEvent::Ui(UiCommand::SettingsSetDefaultZoom(z)));
-        });
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_settings_clear_browsing_data(move |hist, cookies, cache, range| {
-            c.enqueue(AppEvent::Ui(UiCommand::SettingsClearBrowsingData {
-                history: hist,
-                cookies,
-                cache,
-                range,
-            }));
-        });
-    }
-    {
-        let c = Rc::clone(&controller);
-        ui.on_settings_open_data_dir(move || {
-            c.enqueue(AppEvent::Ui(UiCommand::SettingsOpenDataDir));
-        });
-    }
+    on_ui!(on_downloads_search_changed(q) => UiCommand::DownloadsSearchChanged(q.to_string()));
+    on_ui!(on_download_pause(id) => UiCommand::DownloadPause(id));
+    on_ui!(on_download_resume(id) => UiCommand::DownloadResume(id));
+    on_ui!(on_download_cancel(id) => UiCommand::DownloadCancel(id));
+    on_ui!(on_download_open(id) => UiCommand::DownloadOpen(id));
+    on_ui!(on_download_show_in_folder(id) => UiCommand::DownloadShowInFolder(id));
+    on_ui!(on_download_remove(id) => UiCommand::DownloadRemove(id));
+    on_ui!(on_downloads_clear_finished() => UiCommand::DownloadsClearFinished);
+    on_ui!(on_downloads_open_folder() => UiCommand::DownloadsOpenFolder);
+    on_ui!(on_confirm_close_with_downloads() => UiCommand::ConfirmCloseWithDownloads);
+    on_ui!(on_cancel_close_with_downloads() => UiCommand::CancelCloseWithDownloads);
+    on_ui!(on_settings_set_search_engine(e) => UiCommand::SettingsSetSearchEngine(e.to_string()));
+    on_ui!(on_settings_set_custom_search_url(u) => UiCommand::SettingsSetCustomSearchUrl(u.to_string()));
+    on_ui!(on_settings_set_startup_mode(m) => UiCommand::SettingsSetStartupMode(m.to_string()));
+    on_ui!(on_settings_set_startup_url(u) => UiCommand::SettingsSetStartupUrl(u.to_string()));
+    on_ui!(on_settings_set_new_tab_mode(m) => UiCommand::SettingsSetNewTabMode(m.to_string()));
+    on_ui!(on_settings_set_new_tab_url(u) => UiCommand::SettingsSetNewTabUrl(u.to_string()));
+    on_ui!(on_settings_set_adblock_enabled(v) => UiCommand::SettingsSetAdblockEnabled(v));
+    on_ui!(on_settings_remove_adblock_site(s) => UiCommand::SettingsRemoveAdblockSite(s.to_string()));
+    on_ui!(on_settings_set_bookmark_bar_visible(v) => UiCommand::SettingsSetBookmarkBarVisible(v));
+    on_ui!(on_settings_pick_download_dir() => UiCommand::SettingsPickDownloadDir);
+    on_ui!(on_settings_reset_download_dir() => UiCommand::SettingsResetDownloadDir);
+    on_ui!(on_settings_set_ask_where_to_save(v) => UiCommand::SettingsSetAskWhereToSave(v));
+    on_ui!(on_settings_set_twitch_auto_claim(v) => UiCommand::SettingsSetTwitchAutoClaim(v));
+    on_ui!(on_settings_set_twitch_block_ads(v) => UiCommand::SettingsSetTwitchBlockAds(v));
+    on_ui!(on_settings_set_suspend_minutes(m) => UiCommand::SettingsSetSuspendMinutes(m));
+    on_ui!(on_settings_set_default_zoom(z) => UiCommand::SettingsSetDefaultZoom(z));
+    on_ui!(on_settings_clear_browsing_data(hist, cookies, cache, range) => UiCommand::SettingsClearBrowsingData {
+        history: hist,
+        cookies,
+        cache,
+        range,
+    });
+    on_ui!(on_settings_open_data_dir() => UiCommand::SettingsOpenDataDir);
 
-    // Wire native Twitch global callbacks -> AppController event queue.
+    // Wire native Twitch global callbacks -> SharedApp event queue.
     {
-        let c = Rc::clone(&controller);
-        twitch::wire_ui(&ui, Rc::new(move |ev| c.enqueue(AppEvent::Twitch(ev))));
+        let c = ctrl_weak.clone();
+        twitch::wire_ui(
+            &ui,
+            Rc::new(move |ev| {
+                if let Some(ctrl) = c.upgrade() {
+                    ctrl.enqueue_twitch(ev);
+                }
+            }),
+        );
     }
 
     // Window chrome callbacks routed through `window_ops`.
     {
-        let c = Rc::clone(&controller);
+        let c = ctrl_weak.clone();
         ui.on_window_minimize(move || {
-            if let Some(hwnd) = c.parent_hwnd() {
+            if let Some(ctrl) = c.upgrade()
+                && let Some(hwnd) = ctrl.parent_hwnd()
+            {
                 window_ops::minimize(hwnd);
             }
         });
     }
     {
-        let c = Rc::clone(&controller);
+        let c = ctrl_weak.clone();
         ui.on_window_toggle_maximize(move || {
-            if let Some(hwnd) = c.parent_hwnd() {
+            if let Some(ctrl) = c.upgrade()
+                && let Some(hwnd) = ctrl.parent_hwnd()
+            {
                 window_ops::toggle_maximize(hwnd);
-                c.update_maximized_property();
-                c.schedule_chrome_rects_refresh(None);
+                ctrl.update_maximized_property();
+                ctrl.schedule_chrome_rects_refresh(None);
             }
         });
     }
     {
-        let c = Rc::clone(&controller);
+        let c = ctrl_weak.clone();
         ui.on_window_close(move || {
-            if let Some(hwnd) = c.parent_hwnd() {
+            if let Some(ctrl) = c.upgrade()
+                && let Some(hwnd) = ctrl.parent_hwnd()
+            {
                 window_ops::close(hwnd);
             }
         });
@@ -1354,7 +1107,7 @@ fn main() {
     // Obtain Win32 HWND once winit creates the window inside ui.run().
     {
         let ui_weak = ui.as_weak();
-        let controller = Rc::clone(&controller);
+        let ctrl_weak = ctrl_weak.clone();
         let window_pos = cfg.window_pos;
         let window_size = cfg.window_size;
 
@@ -1393,7 +1146,6 @@ fn main() {
 
             drop(winit_win);
 
-            MAIN_HWND.store(hwnd, Ordering::Release);
             window_ops::install_chrome(hwnd);
             let ui_for_max = ui.as_weak();
             window_ops::set_max_button_state_callback(hwnd, move |hovered, pressed| {
@@ -1405,7 +1157,9 @@ fn main() {
                     }
                 });
             });
-            controller.set_parent_hwnd(hwnd);
+            if let Some(controller) = ctrl_weak.upgrade() {
+                controller.set_parent_hwnd(hwnd);
+            }
             if PENDING_RAISE.swap(false, Ordering::AcqRel) {
                 window_ops::bring_to_front(hwnd, NO_ACTIVATE_MODE.load(Ordering::Acquire));
             }
@@ -1413,15 +1167,20 @@ fn main() {
         .expect("Failed to spawn Slint startup task");
     }
 
+    // Registry in SharedApp is the sole strong owner of AppController from now on.
+    drop(controller);
+
     // 1-second periodic timer: RAM sampling, hidden-tab suspend check, mpv diagnostics.
     let periodic_timer = Timer::default();
     {
-        let controller = Rc::clone(&controller);
+        let shared_weak = Rc::downgrade(&shared);
         let tick = Cell::new(0u64);
         periodic_timer.start(TimerMode::Repeated, Duration::from_secs(1), move || {
             let next = tick.get() + 1;
             tick.set(next);
-            controller.on_periodic_tick(next);
+            if let Some(shared) = shared_weak.upgrade() {
+                shared.on_periodic_tick(next);
+            }
         });
     }
 
@@ -1448,14 +1207,13 @@ fn main() {
 
     let _ = ui.run();
 
-    MAIN_HWND.store(0, Ordering::Release);
     IPC_GATE.mark_closing();
     periodic_timer.stop();
-    let clean_shutdown = controller.shutdown();
+    let clean_shutdown = shared.shutdown();
     if let Some(mut guard) = instance_guard.take() {
         guard.stop();
     }
-    controller.install_ready_update();
+    shared.install_ready_update();
     if !clean_shutdown {
         // An mpv core is still busy. Ending the process now is safe: everything else is closed
         // and saved, and unwinding would destroy the window under mpv's video thread.

@@ -526,8 +526,42 @@ pub enum WebEvent {
         default_result_path: String,
         total_bytes: Option<u64>,
     },
-    GotFocus,
-    Shortcut(ShortcutAction),
+    GotFocus {
+        tab_id: i32,
+    },
+    Shortcut {
+        tab_id: i32,
+        action: ShortcutAction,
+    },
+}
+
+impl WebEvent {
+    /// Tab that owns this event (always resolved in the window registry when handled).
+    pub fn tab_id(&self) -> i32 {
+        match self {
+            Self::TitleChanged { tab_id, .. }
+            | Self::SourceChanged { tab_id, .. }
+            | Self::HistoryChanged { tab_id, .. }
+            | Self::NavigationStarting { tab_id }
+            | Self::TwitchRouteIntercepted { tab_id, .. }
+            | Self::NavigationCompleted { tab_id, .. }
+            | Self::NavigationFailed { tab_id, .. }
+            | Self::NewWindowRequested {
+                opener_tab_id: tab_id,
+                ..
+            }
+            | Self::FaviconChanged { tab_id, .. }
+            | Self::AudibleChanged { tab_id, .. }
+            | Self::ProcessFailed { tab_id, .. }
+            | Self::HtmlFullscreenChanged { tab_id, .. }
+            | Self::WindowCloseRequested { tab_id }
+            | Self::SuspendCompleted { tab_id, .. }
+            | Self::ZoomFactorChanged { tab_id, .. }
+            | Self::DownloadStarting { tab_id, .. }
+            | Self::GotFocus { tab_id }
+            | Self::Shortcut { tab_id, .. } => *tab_id,
+        }
+    }
 }
 
 /// RAII wrapper around an active `ICoreWebView2DownloadOperation` that guarantees all event
@@ -1646,13 +1680,16 @@ impl WebTab {
 
                         if vk == VK_ESCAPE && !ctrl && !shift && !alt && is_fullscreen.get() {
                             args.SetHandled(true)?;
-                            on_event(WebEvent::Shortcut(ShortcutAction::ExitFullscreen));
+                            on_event(WebEvent::Shortcut {
+                                tab_id,
+                                action: ShortcutAction::ExitFullscreen,
+                            });
                             return Ok(());
                         }
 
                         if let Some(action) = match_win32_shortcut(vk, ctrl, shift, alt) {
                             args.SetHandled(true)?;
-                            on_event(WebEvent::Shortcut(action));
+                            on_event(WebEvent::Shortcut { tab_id, action });
                         }
                         Ok(())
                     })),
@@ -1668,7 +1705,7 @@ impl WebTab {
             let _ = unsafe {
                 controller.add_GotFocus(
                     &FocusChangedEventHandler::create(Box::new(move |_, _| {
-                        on_event(WebEvent::GotFocus);
+                        on_event(WebEvent::GotFocus { tab_id });
                         Ok(())
                     })),
                     &mut token,

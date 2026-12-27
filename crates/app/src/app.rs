@@ -96,50 +96,172 @@ const ZOOM_LEVELS: &[f64] = &[
     0.25, 0.33, 0.50, 0.67, 0.75, 0.80, 0.90, 1.0, 1.10, 1.25, 1.50, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0,
 ];
 
+pub type WindowId = u64;
+
+/// Process-wide registry of open browser windows. Owns the sole strong `Rc<AppController>` for
+/// every live window and tracks activation order so the last active window is always known.
+pub(crate) struct WindowRegistry<T> {
+    next_id: WindowId,
+    windows: Vec<(WindowId, T)>,
+    /// Most recently active window id is at the back.
+    activation_order: Vec<WindowId>,
+}
+
+impl<T> WindowRegistry<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            next_id: 1,
+            windows: Vec::new(),
+            activation_order: Vec::new(),
+        }
+    }
+
+    pub(crate) fn alloc_id(&mut self) -> WindowId {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        id
+    }
+
+    pub(crate) fn insert(&mut self, id: WindowId, item: T) {
+        self.windows.push((id, item));
+        self.mark_active(id);
+    }
+
+    pub(crate) fn mark_active(&mut self, id: WindowId) {
+        if !self.windows.iter().any(|(wid, _)| *wid == id) {
+            return;
+        }
+        self.activation_order.retain(|&wid| wid != id);
+        self.activation_order.push(id);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn remove(&mut self, id: WindowId) -> Option<T> {
+        self.activation_order.retain(|&wid| wid != id);
+        let pos = self.windows.iter().position(|(wid, _)| *wid == id)?;
+        Some(self.windows.remove(pos).1)
+    }
+
+    pub(crate) fn get(&self, id: WindowId) -> Option<&T> {
+        self.windows
+            .iter()
+            .find(|(wid, _)| *wid == id)
+            .map(|(_, item)| item)
+    }
+
+    pub(crate) fn last_active_id(&self) -> Option<WindowId> {
+        self.activation_order
+            .last()
+            .copied()
+            .or_else(|| self.windows.last().map(|(id, _)| *id))
+    }
+
+    pub(crate) fn last_active(&self) -> Option<&T> {
+        let id = self.last_active_id()?;
+        self.get(id)
+    }
+
+    pub(crate) fn find_by(&self, mut pred: impl FnMut(&T) -> bool) -> Option<&T> {
+        self.windows
+            .iter()
+            .find(|(_, item)| pred(item))
+            .map(|(_, item)| item)
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (WindowId, &T)> {
+        self.windows.iter().map(|(id, item)| (*id, item))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.windows.len()
+    }
+
+    pub(crate) fn clear(&mut self) -> Vec<T> {
+        self.activation_order.clear();
+        self.windows.drain(..).map(|(_, item)| item).collect()
+    }
+}
+
 thread_local! {
-    static UI_CONTROLLER: RefCell<Option<RcWeak<AppController>>> = const { RefCell::new(None) };
+    static UI_APP: RefCell<Option<RcWeak<SharedApp>>> = const { RefCell::new(None) };
+}
+
+fn current_shared_app() -> Option<Rc<SharedApp>> {
+    UI_APP
+        .try_with(|slot| slot.borrow().as_ref().and_then(RcWeak::upgrade))
+        .ok()
+        .flatten()
 }
 
 /// Enqueues an event from a worker thread.
 fn post_app_event_from_bg(event: impl FnOnce() -> AppEvent + Send + 'static) {
     let _ = slint::invoke_from_event_loop(move || {
-        let ctrl = UI_CONTROLLER.with(|slot| slot.borrow().as_ref().and_then(RcWeak::upgrade));
-        if let Some(ctrl) = ctrl {
-            ctrl.enqueue(event());
+        if let Some(shared) = current_shared_app() {
+            shared.enqueue(event());
         }
     });
 }
 
-/// The same for the Twitch account's workers and UI callbacks. The event is queued, not handled
-/// at once, so this is safe to call while a controller is busy.
+/// The same for the Twitch account's workers. The event is queued, not handled at once, so this
+/// is safe to call while a controller is busy.
 pub fn post_account_event_from_bg(event: AccountEvent) {
-    post_app_event_from_bg(move || AppEvent::Account(event));
+    post_app_event_from_bg(move || AppEvent::Account {
+        window: None,
+        event,
+    });
+}
+
+/// Enqueues an account event originating from a specific window's UI callbacks.
+pub fn post_account_event_from_ui(window_id: WindowId, event: AccountEvent) {
+    if let Some(shared) = current_shared_app() {
+        shared.enqueue(AppEvent::Account {
+            window: Some(window_id),
+            event,
+        });
+    }
 }
 
 /// Thread-safe bridge allowing background Twitch worker threads to enqueue events on the UI thread.
-pub fn post_twitch_event_from_bg(event: TwitchEvent) {
-    post_app_event_from_bg(move || AppEvent::Twitch(event));
+pub fn post_twitch_event_from_bg(window_id: WindowId, event: TwitchEvent) {
+    post_app_event_from_bg(move || AppEvent::Twitch {
+        window: Some(window_id),
+        event,
+    });
 }
 
 /// Dispatches a validated single-instance IPC launch on the UI thread.
 ///
 /// Returns `false` when the browser is closing and the launch must be handled by the sender.
 pub fn dispatch_forwarded_launch_on_ui(launch: ForwardedLaunch) -> bool {
-    let ctrl = UI_CONTROLLER.with(|slot| slot.borrow().as_ref().and_then(RcWeak::upgrade));
-    match ctrl {
-        Some(ctrl) if !ctrl.shared.exiting.get() => {
-            ctrl.enqueue(AppEvent::ForwardedLaunch(launch));
+    match current_shared_app() {
+        Some(shared) if !shared.exiting.get() => {
+            shared.enqueue(AppEvent::ForwardedLaunch(launch));
             true
         }
         _ => false,
     }
 }
 
+/// Brings the last active window to the front on the UI thread (for single-instance `RaiseOnly`).
+/// Returns `false` if no window has an HWND yet.
+pub fn raise_last_active_window_on_ui(no_activate: bool) -> bool {
+    let Some(shared) = current_shared_app() else {
+        return false;
+    };
+    let Some(ctrl) = shared.last_active_window() else {
+        return false;
+    };
+    let Some(hwnd) = ctrl.parent_hwnd() else {
+        return false;
+    };
+    window_ops::bring_to_front(hwnd, no_activate);
+    true
+}
+
 /// True once the browser has started closing (events are dropped from then on).
 pub fn is_exiting_on_ui() -> bool {
-    UI_CONTROLLER
-        .with(|slot| slot.borrow().as_ref().and_then(RcWeak::upgrade))
-        .is_none_or(|ctrl| ctrl.shared.exiting.get())
+    current_shared_app().is_none_or(|shared| shared.exiting.get())
 }
 
 pub struct AppConfig {
@@ -237,12 +359,18 @@ pub enum UiCommand {
 
 #[derive(Debug)]
 pub enum AppEvent {
-    Ui(UiCommand),
+    Ui(WindowId, UiCommand),
     Web(WebEvent),
-    Twitch(TwitchEvent),
-    Account(AccountEvent),
-    Shortcut(ShortcutAction),
-    Menu(MenuAction),
+    Twitch {
+        window: Option<WindowId>,
+        event: TwitchEvent,
+    },
+    Account {
+        window: Option<WindowId>,
+        event: AccountEvent,
+    },
+    Shortcut(WindowId, ShortcutAction),
+    Menu(WindowId, MenuAction),
     /// Validated launch forwarded from a secondary process sharing the same data folder.
     ForwardedLaunch(ForwardedLaunch),
     /// libmpv is loaded: a video tab's player can be created.
@@ -624,6 +752,7 @@ impl FullscreenState {
 }
 
 pub struct AppController {
+    window_id: WindowId,
     shared: Rc<SharedApp>,
     ui: Weak<MainWindow>,
     parent_hwnd: Cell<Option<isize>>,
@@ -688,8 +817,11 @@ pub struct AppController {
     twitch: Rc<TwitchController>,
 }
 
-struct SharedApp {
+pub struct SharedApp {
+    windows: RefCell<WindowRegistry<Rc<AppController>>>,
+    next_tab_id: Rc<Cell<i32>>,
     updater: crate::update::Updater,
+    last_update_status: RefCell<Option<crate::update::Status>>,
     restart_for_update: Cell<bool>,
     cfg: AppConfig,
     store: Rc<Store>,
@@ -708,6 +840,7 @@ struct SharedApp {
     /// One at a time: the page costs a few hundred MB.
     integrity_job: RefCell<Option<IntegrityJob>>,
     integrity_gate: RefCell<twitch_integrity::Gate>,
+    cached_integrity: RefCell<Option<CachedIntegrity>>,
     next_integrity_job: Cell<u64>,
     next_cookie_job: Cell<u64>,
     /// "Logga ut även på twitch.tv" could not run yet: do it with the next web engine.
@@ -731,8 +864,8 @@ struct SharedApp {
     script_timer: RefCell<Timer>,
 }
 
-impl AppController {
-    pub fn new(ui: Weak<MainWindow>, cfg: AppConfig) -> Rc<Self> {
+impl SharedApp {
+    pub fn new(cfg: AppConfig) -> Rc<Self> {
         let script_queue = cfg
             .script
             .clone()
@@ -740,56 +873,37 @@ impl AppController {
             .unwrap_or_default();
         let data_dir = memory::app_data_dir();
         let store = Rc::new(Store::new(data_dir.clone()));
-        {
-            // Raised on the store's worker thread, e.g. when clearing the history failed.
-            let ui = ui.clone();
-            store.set_error_callback(move |message| {
-                let _ = ui.upgrade_in_event_loop(move |ui| {
-                    ui.set_storage_error(SharedString::from(message));
-                });
+        store.set_error_callback(move |message| {
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(shared) = current_shared_app() {
+                    for win in shared.windows_snapshot() {
+                        if let Some(ui) = win.ui.upgrade() {
+                            ui.set_storage_error(SharedString::from(message.as_str()));
+                        }
+                    }
+                }
             });
-        }
+        });
         let settings = load_settings(&data_dir);
         let settings_writer = SettingsWriter::new(data_dir.clone(), cfg.read_only);
         let download_store = DownloadStore::new(data_dir.clone(), cfg.read_only);
-        let bookmark_bar_visible = settings.bookmark_bar.unwrap_or(false);
         let effective_adblock = cfg.adblock_env_override.unwrap_or(settings.adblock_enabled);
-        let popup = PopupController::new(0);
         let adblock_runtime = Rc::new(AdblockRuntime::new(
             effective_adblock,
             &adblock_data_dir(),
             cfg.read_only,
         ));
-        let twitch = TwitchController::new(
-            ui.clone(),
-            cfg.muted,
-            cfg.read_only,
-            cfg.mpv_opts.clone(),
-            Rc::new(|ev| {
-                let ctrl =
-                    UI_CONTROLLER.with(|slot| slot.borrow().as_ref().and_then(RcWeak::upgrade));
-                if let Some(ctrl) = ctrl {
-                    ctrl.enqueue(AppEvent::Twitch(ev));
-                }
-            }),
+        let account = TwitchAccount::new(data_dir.clone(), cfg.read_only);
+        let updater = crate::update::Updater::new(
+            &data_dir,
+            cfg.read_only || cfg.no_activate || cfg.script.is_some(),
+            settings.auto_update,
         );
-
-        twitch.set_auto_claim(settings.twitch_auto_claim);
-        twitch.set_block_ads(settings.twitch_block_ads);
-
-        let account = TwitchAccount::new(
-            ui.clone(),
-            Rc::clone(&twitch),
-            memory::app_data_dir(),
-            cfg.read_only,
-        );
-        if let Some(ui) = ui.upgrade() {
-            twitch_account::wire_ui(&ui);
-        }
-
-        let updater = crate::update::Updater::new(&data_dir, cfg.read_only || cfg.no_activate || cfg.script.is_some(), settings.auto_update);
-        let shared = Rc::new(SharedApp {
+        let shared = Rc::new(Self {
+            windows: RefCell::new(WindowRegistry::new()),
+            next_tab_id: Rc::new(Cell::new(1)),
             updater,
+            last_update_status: RefCell::new(None),
             restart_for_update: Cell::new(false),
             cfg,
             store,
@@ -804,6 +918,7 @@ impl AppController {
             temp_cookie_webviews: RefCell::new(Vec::new()),
             integrity_job: RefCell::new(None),
             integrity_gate: RefCell::default(),
+            cached_integrity: RefCell::new(None),
             next_integrity_job: Cell::new(1),
             next_cookie_job: Cell::new(1),
             pending_cookie_logout: Cell::new(false),
@@ -824,11 +939,52 @@ impl AppController {
             script_queue: RefCell::new(script_queue),
             script_timer: RefCell::new(Timer::default()),
         });
-        let controller = Rc::new(Self {
-            shared,
-            ui,
+        UI_APP.with(|slot| {
+            *slot.borrow_mut() = Some(Rc::downgrade(&shared));
+        });
+        shared
+    }
+
+    pub fn create_window(self: &Rc<Self>, ui: Weak<MainWindow>) -> Rc<AppController> {
+        let window_id = self.windows.borrow_mut().alloc_id();
+        let (bookmark_bar_visible, auto_claim, block_ads, auto_update) = {
+            let s = self.settings.borrow();
+            (
+                s.bookmark_bar.unwrap_or(false),
+                s.twitch_auto_claim,
+                s.twitch_block_ads,
+                s.auto_update,
+            )
+        };
+        let popup = PopupController::new(0);
+        let shared_weak = Rc::downgrade(self);
+        let twitch = TwitchController::new(
+            window_id,
+            ui.clone(),
+            self.cfg.muted,
+            self.cfg.read_only,
+            self.cfg.mpv_opts.clone(),
+            Rc::new(move |ev| {
+                if let Some(shared) = shared_weak.upgrade() {
+                    shared.enqueue(AppEvent::Twitch {
+                        window: Some(window_id),
+                        event: ev,
+                    });
+                }
+            }),
+        );
+        twitch.set_auto_claim(auto_claim);
+        twitch.set_block_ads(block_ads);
+        if let Some(integrity) = self.cached_integrity.borrow().clone() {
+            twitch.set_integrity(integrity);
+        }
+
+        let controller = Rc::new(AppController {
+            window_id,
+            shared: Rc::clone(self),
+            ui: ui.clone(),
             parent_hwnd: Cell::new(None),
-            tabs: RefCell::new(TabStore::new()),
+            tabs: RefCell::new(TabStore::with_id_counter(Rc::clone(&self.next_tab_id))),
             favicons: RefCell::new(HashMap::new()),
             hidden_since: RefCell::new(HashMap::new()),
             suspend_pending: RefCell::new(HashSet::new()),
@@ -878,29 +1034,25 @@ impl AppController {
             blocked_ui_timer_armed: Cell::new(false),
             web_tabs: RefCell::new(HashMap::new()),
             video_tabs: RefCell::new(HashMap::new()),
-            twitch,
+            twitch: Rc::clone(&twitch),
         });
 
-        UI_CONTROLLER.with(|slot| {
-            *slot.borrow_mut() = Some(Rc::downgrade(&controller));
-        });
+        self.windows
+            .borrow_mut()
+            .insert(window_id, Rc::clone(&controller));
+        self.account
+            .register_window(window_id, ui.clone(), Rc::downgrade(&twitch));
 
-        let weak = Rc::downgrade(&controller);
-        controller.popup.on_created(move |popup| {
-            if let Some(ctrl) = weak.upgrade() {
-                ctrl.wire_native_links(popup.global::<crate::NativeLinks>());
-            }
-        });
-        controller.wire_popup_callbacks();
-        if let Some(ui) = controller.ui.upgrade() {
+        if let Some(ui_strong) = ui.upgrade() {
+            twitch_account::wire_ui(&ui_strong, window_id);
             let weak = Rc::downgrade(&controller);
-            ui.global::<crate::UpdateView>().on_action(move |action| {
+            ui_strong.global::<crate::UpdateView>().on_action(move |action| {
                 if let Some(app) = weak.upgrade() {
                     match action.as_str() {
                         "check" => app.shared.updater.check(),
                         "download" => app.shared.updater.download(),
                         "restart" => app.handle_menu_action(MenuAction::Restart),
-                        "dismiss" => app.show_update_notice(""),
+                        "dismiss" => app.shared.broadcast_update_notice(""),
                         "toggle" => {
                             let on = !app.shared.settings.borrow().auto_update;
                             app.set_auto_update(on);
@@ -909,21 +1061,707 @@ impl AppController {
                     }
                 }
             });
-            ui.global::<crate::UpdateView>().set_automatic(controller.shared.settings.borrow().auto_update);
+            ui_strong
+                .global::<crate::UpdateView>()
+                .set_automatic(auto_update);
+            if let Some(status) = self.last_update_status.borrow().as_ref() {
+                let _ = crate::update::show_status(&ui_strong, status);
+            }
         }
 
+        let weak = Rc::downgrade(&controller);
+        controller.popup.on_created(move |popup| {
+            if let Some(ctrl) = weak.upgrade() {
+                ctrl.wire_native_links(popup.global::<crate::NativeLinks>());
+            }
+        });
+        controller.wire_popup_callbacks();
+
         controller
+    }
+
+    pub fn windows_snapshot(&self) -> Vec<Rc<AppController>> {
+        self.windows
+            .borrow()
+            .iter()
+            .map(|(_, c)| Rc::clone(c))
+            .collect()
+    }
+
+    pub fn window_by_id(&self, id: WindowId) -> Option<Rc<AppController>> {
+        self.windows.borrow().get(id).cloned()
+    }
+
+    pub fn last_active_window(&self) -> Option<Rc<AppController>> {
+        self.windows.borrow().last_active().cloned()
+    }
+
+    pub fn window_owning_tab(&self, tab_id: i32) -> Option<Rc<AppController>> {
+        self.windows
+            .borrow()
+            .find_by(|w| w.tabs.borrow().get(tab_id).is_some())
+            .cloned()
+    }
+
+    pub fn mark_window_active(&self, id: WindowId) {
+        self.windows.borrow_mut().mark_active(id);
+    }
+
+    pub fn any_window_has_web_tabs(&self) -> bool {
+        self.windows.borrow().iter().any(|(_, w)| {
+            !w.web_tabs.borrow().is_empty() || w.tabs.borrow().has_loaded_web_tabs()
+        })
+    }
+
+    pub fn any_window_needs_history(&self) -> bool {
+        self.windows.borrow().iter().any(|(_, w)| w.needs_history())
+    }
+
+    pub fn any_window_has_twitch_tabs(&self) -> bool {
+        self.windows
+            .borrow()
+            .iter()
+            .any(|(_, w)| w.twitch.has_any_tabs())
+    }
+
+    pub fn start_adblock_background_updater(self: &Rc<Self>) {
+        if !self.adblock_runtime.is_enabled() {
+            return;
+        }
+        if self.adblock_list_manager.borrow().is_some() {
+            return;
+        }
+        let manager = AdblockListManager::start(adblock_data_dir(), |ready| {
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(shared) = current_shared_app() {
+                    shared.on_adblock_cache_ready(ready);
+                }
+            });
+        });
+        *self.adblock_list_manager.borrow_mut() = Some(manager);
+    }
+
+    fn on_adblock_cache_ready(&self, ready: ReadyCacheInfo) {
+        *self.adblock_ready_cache.borrow_mut() = Some(ready.clone());
+
+        // Only load the engine into UI memory if at least one loaded web tab currently exists
+        // in any window. When only native or unloaded restored tabs exist, keep RAM at baseline.
+        if !self.any_window_has_web_tabs() {
+            return;
+        }
+
+        let already_same = self
+            .adblock_runtime
+            .engine()
+            .is_some_and(|e| e.cache_key() == ready.cache_key);
+        if already_same {
+            return;
+        }
+
+        self.load_adblock_engine(&ready);
+        self.broadcast_adblock_changed();
+    }
+
+    fn load_adblock_engine(&self, ready: &ReadyCacheInfo) {
+        match AdblockEngine::load_from_cache(&ready.cache_path, ready.cache_key) {
+            Ok(engine) => {
+                self.adblock_runtime.set_engine(Some(Rc::new(engine)));
+            }
+            Err(err) => {
+                memory::log_ram_line(&format!("[adblock] cache load failed: {err}"));
+                let _ = fs::remove_file(&ready.cache_path);
+                *self.adblock_ready_cache.borrow_mut() = None;
+                if self.adblock_failed_key.replace(Some(ready.cache_key)) != Some(ready.cache_key)
+                    && let Some(mgr) = self.adblock_list_manager.borrow().as_ref()
+                {
+                    mgr.request_rebuild();
+                }
+            }
+        }
+    }
+
+    fn broadcast_settings_changed(&self) {
+        for win in self.windows_snapshot() {
+            if win
+                .tabs
+                .borrow()
+                .active_tab()
+                .is_some_and(|t| t.kind == TabKind::Settings)
+            {
+                win.refresh_settings_page();
+            }
+        }
+    }
+
+    fn broadcast_bookmark_bar_visible(&self, visible: bool) {
+        for win in self.windows_snapshot() {
+            win.set_bookmark_bar_visible(visible);
+            if win
+                .tabs
+                .borrow()
+                .active_tab()
+                .is_some_and(|t| t.kind == TabKind::Settings)
+            {
+                win.refresh_settings_page();
+            }
+        }
+    }
+
+    fn broadcast_bookmarks_changed(&self) {
+        for win in self.windows_snapshot() {
+            if win.bookmark_bar_visible.get() {
+                win.sync_bookmark_bar_items();
+            }
+            if win
+                .tabs
+                .borrow()
+                .active_tab()
+                .is_some_and(|t| t.kind == TabKind::Bookmarks)
+            {
+                win.refresh_bookmarks_page();
+            }
+            win.sync_ui(false);
+        }
+    }
+
+    fn broadcast_history_changed(&self) {
+        for win in self.windows_snapshot() {
+            if win
+                .tabs
+                .borrow()
+                .active_tab()
+                .is_some_and(|t| t.kind == TabKind::History)
+            {
+                win.refresh_history_page();
+            }
+        }
+    }
+
+    fn broadcast_downloads_changed(&self, immediate: bool) {
+        for win in self.windows_snapshot() {
+            win.schedule_downloads_ui_refresh(immediate);
+        }
+    }
+
+    fn broadcast_adblock_changed(&self) {
+        for win in self.windows_snapshot() {
+            win.sync_shield_ui();
+            if win
+                .tabs
+                .borrow()
+                .active_tab()
+                .is_some_and(|t| t.kind == TabKind::Settings)
+            {
+                win.refresh_settings_page();
+            }
+        }
+    }
+
+    fn broadcast_auto_update(&self, on: bool) {
+        for win in self.windows_snapshot() {
+            if let Some(ui) = win.ui.upgrade() {
+                ui.global::<crate::UpdateView>().set_automatic(on);
+            }
+        }
+    }
+
+    fn broadcast_update_notice(&self, text: &str) {
+        for win in self.windows_snapshot() {
+            win.show_update_notice(text);
+        }
+    }
+
+    pub fn apply_ram_snapshot(&self, snapshot: &RamSnapshot) {
+        for win in self.windows_snapshot() {
+            win.apply_ram_snapshot(snapshot);
+        }
+    }
+
+    pub fn enqueue(self: &Rc<Self>, event: AppEvent) {
+        if self.exiting.get() {
+            return;
+        }
+        self.event_queue.borrow_mut().push_back(event);
+        if !self.drain_scheduled.replace(true) {
+            let weak = Rc::downgrade(self);
+            Timer::single_shot(Duration::ZERO, move || {
+                if let Some(shared) = weak.upgrade() {
+                    shared.drain_events();
+                }
+            });
+        }
+    }
+
+    pub fn drain_events(self: &Rc<Self>) {
+        self.drain_scheduled.set(false);
+        if self.exiting.get() {
+            self.event_queue.borrow_mut().clear();
+            return;
+        }
+        if self.draining.replace(true) {
+            return;
+        }
+
+        loop {
+            if self.exiting.get() {
+                self.event_queue.borrow_mut().clear();
+                break;
+            }
+            let next = self.event_queue.borrow_mut().pop_front();
+            let Some(ev) = next else {
+                break;
+            };
+            self.handle_event(ev);
+        }
+
+        self.draining.set(false);
+        if !self.exiting.get() {
+            self.account.sync();
+            if let Some(win) = self.last_active_window() {
+                win.check_integrity_job();
+            }
+        }
+        if !self.exiting.get()
+            && !self.event_queue.borrow().is_empty()
+            && !self.drain_scheduled.replace(true)
+        {
+            let weak = Rc::downgrade(self);
+            Timer::single_shot(Duration::ZERO, move || {
+                if let Some(shared) = weak.upgrade() {
+                    shared.drain_events();
+                }
+            });
+        }
+    }
+
+    fn handle_event(self: &Rc<Self>, event: AppEvent) {
+        if self.exiting.get() {
+            return;
+        }
+        match event {
+            AppEvent::Ui(win_id, cmd) => {
+                if let Some(win) = self.window_by_id(win_id) {
+                    win.handle_ui_command(cmd);
+                }
+            }
+            AppEvent::Web(ev) => {
+                if let WebEvent::ProcessFailed {
+                    browser_exited: true,
+                    message,
+                    ..
+                } = ev
+                {
+                    self.handle_browser_process_failed(message);
+                    return;
+                }
+                let tab_id = ev.tab_id();
+                if let Some(owner) = self.window_owning_tab(tab_id) {
+                    if matches!(ev, WebEvent::GotFocus { .. }) {
+                        self.mark_window_active(owner.window_id);
+                    }
+                    owner.handle_web_event(ev);
+                }
+            }
+            AppEvent::Twitch { window, event } => {
+                let target = if let Some(tab_id) = event.tab_id() {
+                    // Always look up the current owner of the tab in the registry.
+                    self.window_owning_tab(tab_id)
+                } else {
+                    window
+                        .and_then(|id| self.window_by_id(id))
+                        .or_else(|| self.last_active_window())
+                };
+                if let Some(win) = target {
+                    let actions = win.twitch.handle_event(event, win.parent_hwnd.get());
+                    win.apply_twitch_actions(actions);
+                }
+            }
+            AppEvent::Account { window, event } => {
+                let target = window
+                    .and_then(|id| self.window_by_id(id))
+                    .or_else(|| self.last_active_window());
+                let (win_id, active_tab) = target
+                    .as_ref()
+                    .map(|w| (Some(w.window_id), w.tabs.borrow().active_id()))
+                    .unwrap_or((None, -1));
+                let actions = self.account.handle(event, win_id, active_tab);
+                if let Some(win) = target {
+                    win.apply_account_actions(actions);
+                }
+            }
+            AppEvent::Shortcut(win_id, action) => {
+                if let Some(win) = self.window_by_id(win_id) {
+                    win.handle_shortcut(action);
+                }
+            }
+            AppEvent::Menu(win_id, action) => {
+                if let Some(win) = self.window_by_id(win_id) {
+                    win.handle_menu_action(action);
+                }
+            }
+            AppEvent::ForwardedLaunch(launch) => {
+                if let Some(win) = self.last_active_window() {
+                    win.handle_forwarded_launch(launch);
+                } else {
+                    self.pending_forwarded.borrow_mut().push(launch);
+                }
+            }
+            AppEvent::VideoLibraryReady(tab_id) => {
+                if let Some(owner) = self.window_owning_tab(tab_id) {
+                    owner.create_video_player(tab_id);
+                }
+            }
+            AppEvent::HistoryLoadFinished { load_gen, ok } => {
+                for win in self.windows_snapshot() {
+                    win.handle_history_load_finished(load_gen, ok);
+                }
+            }
+            AppEvent::DownloadSaveDialogDone {
+                pending_id,
+                chosen_path,
+            } => {
+                let owner_tab = self
+                    .pending_save_dialogs
+                    .borrow()
+                    .get(&pending_id)
+                    .map(|p| p.tab_id);
+                let target = owner_tab
+                    .and_then(|tid| self.window_owning_tab(tid))
+                    .or_else(|| self.last_active_window());
+                if let Some(win) = target {
+                    win.handle_download_save_dialog_done(pending_id, chosen_path);
+                }
+            }
+            AppEvent::DownloadDirPicked(result) => {
+                if let Some(win) = self.last_active_window() {
+                    win.handle_download_dir_picked(result);
+                }
+            }
+            AppEvent::DownloadProgress {
+                download_id,
+                received,
+                total,
+            } => {
+                if let Some(win) = self.last_active_window() {
+                    win.handle_download_progress(download_id, received, total);
+                }
+            }
+            AppEvent::DownloadStateChanged {
+                download_id,
+                state,
+                reason,
+                can_resume,
+                received,
+                total,
+            } => {
+                if let Some(win) = self.last_active_window() {
+                    win.handle_download_state_changed(
+                        download_id,
+                        state,
+                        reason,
+                        can_resume,
+                        received,
+                        total,
+                    );
+                }
+            }
+            AppEvent::WebClearDataFinished {
+                message,
+                cookies_cleared,
+            } => {
+                if cookies_cleared {
+                    for win in self.windows_snapshot() {
+                        win.twitch.renew_device_id();
+                    }
+                }
+                if let Some(win) = self.last_active_window() {
+                    win.handle_web_clear_data_finished(message);
+                }
+            }
+            AppEvent::TwitchCookiesCleared { result, temp } => {
+                if let Some(win) = self.last_active_window() {
+                    win.handle_twitch_cookies_cleared(result, temp);
+                }
+            }
+            AppEvent::TwitchWebSessionRead {
+                epoch,
+                session,
+                temp,
+            } => {
+                if let Some(win) = self.last_active_window() {
+                    win.release_cookie_view(temp);
+                }
+                self.enqueue(AppEvent::Account {
+                    window: None,
+                    event: AccountEvent::WebCookies { epoch, session },
+                });
+            }
+            AppEvent::IntegrityPage { job, login } => {
+                if let Some(win) = self.last_active_window() {
+                    win.open_integrity_page(job, &login);
+                }
+            }
+            AppEvent::IntegrityFound { job, integrity } => {
+                if let Some(win) = self.last_active_window() {
+                    win.integrity_found(job, integrity);
+                }
+            }
+            AppEvent::IntegrityDone { ok } => {
+                for win in self.windows_snapshot() {
+                    let actions = win.twitch.integrity_done(ok);
+                    win.apply_twitch_actions(actions);
+                }
+                self.enqueue(AppEvent::Account {
+                    window: None,
+                    event: AccountEvent::IntegrityDone { ok },
+                });
+            }
+        }
+    }
+
+    fn handle_browser_process_failed(self: &Rc<Self>, message: String) {
+        let windows = self.windows_snapshot();
+        for win in &windows {
+            win.handle_browser_process_failed_in_window(&message);
+        }
+        let parked = std::mem::take(&mut *self.parked_download_webviews.borrow_mut());
+        let temp_clear = self.temp_clear_webview.borrow_mut().take();
+        let temp_cookies = std::mem::take(&mut *self.temp_cookie_webviews.borrow_mut());
+        if let Some(win) = windows.first() {
+            win.fail_all_active_downloads("WebView2-processen avslutades oväntat");
+        }
+        drop(parked);
+        drop(temp_clear);
+        drop(temp_cookies);
+        let integrity = self.integrity_job.borrow_mut().take();
+        if integrity.is_some() {
+            drop(integrity);
+            self.integrity_gate.borrow_mut().failed(Instant::now());
+            post_app_event_from_bg(|| AppEvent::IntegrityDone { ok: false });
+        }
+        let env = self.web_env.borrow_mut().take();
+        drop(env);
+        let had_engine = self.adblock_runtime.engine.borrow_mut().take().is_some();
+        if had_engine {
+            trim_process_memory();
+        }
+        for win in &windows {
+            win.sync_ui(false);
+            win.schedule_session_save();
+        }
+    }
+
+    pub fn on_periodic_tick(self: &Rc<Self>, tick: u64) {
+        for status in self.updater.events.try_iter() {
+            *self.last_update_status.borrow_mut() = Some(status.clone());
+            for win in self.windows_snapshot() {
+                if let Some(ui) = win.ui.upgrade() {
+                    if let Some(notice) = crate::update::show_status(&ui, &status) {
+                        win.show_update_notice(&notice);
+                    }
+                    win.popup.update_menu_state(win.current_menu_state());
+                }
+            }
+        }
+        if self.exiting.get() {
+            return;
+        }
+        let windows = self.windows_snapshot();
+        let mut any_visible = false;
+        for win in &windows {
+            let minimized = win
+                .parent_hwnd
+                .get()
+                .is_some_and(window_ops::is_minimized);
+            if !minimized {
+                any_visible = true;
+                win.relayout(false, None);
+            }
+            win.check_suspend_candidates();
+
+            let video: Vec<Rc<MpvPlayer>> = win.video_tabs.borrow().values().cloned().collect();
+            for player in video {
+                player.pump_events();
+            }
+
+            let twitch_actions = win.twitch.on_periodic_tick(tick, win.parent_hwnd.get());
+            win.apply_twitch_actions(twitch_actions);
+        }
+        reap_teardowns();
+
+        // Only runs when at least one download is active (zero work when idle).
+        if !self.active_downloads.borrow().is_empty()
+            && let Some(win) = self.last_active_window()
+        {
+            win.reconcile_active_downloads();
+        }
+
+        self.account.sync();
+        if let Some(win) = self.last_active_window() {
+            win.check_integrity_job();
+        }
+
+        // Sample RAM every 5 s, and never while all windows are minimized.
+        if any_visible && tick.is_multiple_of(5) {
+            let snapshot = memory::sample();
+            self.apply_ram_snapshot(&snapshot);
+            memory::log_ram_line(&snapshot.format_log_line(tick));
+
+            if let Some(win) = self.last_active_window() {
+                let active_id = win.tabs.borrow().active_id();
+                let player = win.video_tabs.borrow().get(&active_id).cloned();
+                if let Some(player) = player
+                    && let Some(diag) = player.diagnostics_summary()
+                {
+                    memory::log_ram_line(&diag);
+                }
+            }
+        }
+    }
+
+    pub fn schedule_script_step(self: &Rc<Self>, delay: Duration) {
+        let weak = Rc::downgrade(self);
+        self.script_timer
+            .borrow()
+            .start(TimerMode::SingleShot, delay, move || {
+                if let Some(shared) = weak.upgrade()
+                    && let Some(win) = shared.last_active_window()
+                {
+                    win.run_next_script_step();
+                }
+            });
+    }
+
+    pub fn shutdown(&self) -> bool {
+        let deadline = self
+            .shutdown_deadline
+            .get()
+            .unwrap_or_else(|| Instant::now() + MPV_SHUTDOWN_WAIT);
+        self.shutdown_deadline.set(Some(deadline));
+        self.exiting.set(true);
+        *self.script_timer.borrow_mut() = Timer::default();
+        *self.restore_guard_timer.borrow_mut() = Timer::default();
+
+        let last_active = self.last_active_window();
+        let windows = self.windows_snapshot();
+        for win in &windows {
+            win.begin_exit();
+        }
+        if let Some(win) = last_active.as_ref().or_else(|| windows.first()) {
+            win.cancel_all_active_downloads_for_shutdown();
+        }
+        if !self.cfg.read_only {
+            for win in &windows {
+                win.flush_pending_history_writes();
+            }
+            if let Some(win) = last_active.as_ref() {
+                win.save_session_now();
+            }
+        }
+        self.settings_writer.shutdown();
+        self.download_store.borrow().shutdown();
+        self.store.shutdown();
+        if self.restore_guard_active.replace(false) && !self.cfg.read_only {
+            let mut stable = RestoreGuardState::default();
+            mark_restore_stable(&mut stable);
+            save_restore_guard(&memory::app_data_dir(), &stable);
+        }
+
+        for win in &windows {
+            if let Some(hwnd) = win.parent_hwnd.get() {
+                window_ops::hide(hwnd);
+            }
+            let players: Vec<Rc<MpvPlayer>> = win
+                .video_tabs
+                .borrow_mut()
+                .drain()
+                .map(|(_, v)| v)
+                .collect();
+            drop(players);
+            win.twitch.shutdown();
+            let web_views: Vec<Rc<WebTab>> = win
+                .web_tabs
+                .borrow_mut()
+                .drain()
+                .map(|(_, v)| v)
+                .collect();
+            drop(web_views);
+            self.account.unregister_window(win.window_id);
+        }
+
+        let parked_views = std::mem::take(&mut *self.parked_download_webviews.borrow_mut());
+        let temp_clear = self.temp_clear_webview.borrow_mut().take();
+        let temp_cookies = std::mem::take(&mut *self.temp_cookie_webviews.borrow_mut());
+        drop(parked_views);
+        drop(temp_clear);
+        drop(temp_cookies);
+        let integrity = self.integrity_job.borrow_mut().take();
+        drop(integrity);
+        let env = self.web_env.borrow_mut().take();
+        drop(env);
+        let had_engine = self.adblock_runtime.engine.borrow_mut().take().is_some();
+        if had_engine {
+            trim_process_memory();
+        }
+
+        if let Some(mut mgr) = self.adblock_list_manager.borrow_mut().take() {
+            mgr.stop();
+        }
+
+        let drained_windows = self.windows.borrow_mut().clear();
+        drop(drained_windows);
+        drop(last_active);
+        drop(windows);
+
+        let _ = UI_APP.try_with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+
+        wait_for_teardowns(deadline)
+    }
+
+    pub fn install_ready_update(&self) {
+        let auto = self.settings.borrow().auto_update;
+        if let Err(e) = self.updater.install(self.restart_for_update.get(), auto) {
+            memory::log_ram_line(&format!("[update] {e}"));
+        }
+    }
+}
+
+impl AppController {
+    pub fn mark_active(&self) {
+        self.shared.mark_window_active(self.window_id);
+    }
+
+    pub fn enqueue_ui(&self, cmd: UiCommand) {
+        self.shared.enqueue(AppEvent::Ui(self.window_id, cmd));
+    }
+
+    pub fn enqueue_shortcut(&self, action: ShortcutAction) {
+        self.shared
+            .enqueue(AppEvent::Shortcut(self.window_id, action));
+    }
+
+    pub fn enqueue_menu(&self, action: MenuAction) {
+        self.shared.enqueue(AppEvent::Menu(self.window_id, action));
+    }
+
+    pub fn enqueue_twitch(&self, event: TwitchEvent) {
+        self.shared.enqueue(AppEvent::Twitch {
+            window: Some(self.window_id),
+            event,
+        });
     }
 
     pub fn wire_native_links(self: &Rc<Self>, links: crate::NativeLinks<'_>) {
         let weak = Rc::downgrade(self);
         links.on_open(move |url, force_web, context_menu| {
             if let Some(ctrl) = weak.upgrade() {
-                ctrl.enqueue(AppEvent::Ui(UiCommand::NativeLink {
+                ctrl.enqueue_ui(UiCommand::NativeLink {
                     url: url.to_string(),
                     force_web,
                     context_menu,
-                }));
+                });
             }
         });
         let weak = Rc::downgrade(self);
@@ -954,7 +1792,7 @@ impl AppController {
             let weak = Rc::downgrade(self);
             self.popup.on_suggestion_activate(move |url| {
                 if let Some(ctrl) = weak.upgrade() {
-                    ctrl.enqueue(AppEvent::Ui(UiCommand::ActivateSuggestion(url)));
+                    ctrl.enqueue_ui(UiCommand::ActivateSuggestion(url));
                 }
             });
         }
@@ -962,7 +1800,7 @@ impl AppController {
             let weak = Rc::downgrade(self);
             self.popup.on_suggestion_delete(move |url| {
                 if let Some(ctrl) = weak.upgrade() {
-                    ctrl.enqueue(AppEvent::Ui(UiCommand::DeleteHistorySuggestion(url)));
+                    ctrl.enqueue_ui(UiCommand::DeleteHistorySuggestion(url));
                 }
             });
         }
@@ -970,7 +1808,7 @@ impl AppController {
             let weak = Rc::downgrade(self);
             self.popup.on_menu_action(move |action| {
                 if let Some(ctrl) = weak.upgrade() {
-                    ctrl.enqueue(AppEvent::Menu(action));
+                    ctrl.enqueue_menu(action);
                 }
             });
         }
@@ -986,7 +1824,7 @@ impl AppController {
             let weak = Rc::downgrade(self);
             self.popup.on_child_click(move || {
                 if let Some(ctrl) = weak.upgrade() {
-                    ctrl.enqueue(AppEvent::Ui(UiCommand::ChildViewClicked));
+                    ctrl.enqueue_ui(UiCommand::ChildViewClicked);
                 }
             });
         }
@@ -994,67 +1832,14 @@ impl AppController {
             let weak = Rc::downgrade(self);
             self.popup.on_child_side_button(move |forward| {
                 if let Some(ctrl) = weak.upgrade() {
-                    ctrl.enqueue(AppEvent::Ui(UiCommand::ChildSideButton(forward)));
+                    ctrl.enqueue_ui(UiCommand::ChildSideButton(forward));
                 }
             });
         }
-    }
-
-    pub fn start_adblock_background_updater(self: &Rc<Self>) {
-        if !self.shared.adblock_runtime.is_enabled() {
-            return;
-        }
-        if self.shared.adblock_list_manager.borrow().is_some() {
-            return;
-        }
-        let manager = AdblockListManager::start(adblock_data_dir(), |ready| {
-            let _ = slint::invoke_from_event_loop(move || {
-                let ctrl = UI_CONTROLLER.with(|slot| slot.borrow().as_ref().and_then(RcWeak::upgrade));
-                if let Some(ctrl) = ctrl {
-                    ctrl.on_adblock_cache_ready(ready);
-                }
-            });
-        });
-        *self.shared.adblock_list_manager.borrow_mut() = Some(manager);
-    }
-
-    fn on_adblock_cache_ready(&self, ready: ReadyCacheInfo) {
-        *self.shared.adblock_ready_cache.borrow_mut() = Some(ready.clone());
-
-        // Only load the engine into UI memory if at least one loaded web tab currently exists.
-        // When only native or unloaded restored tabs exist, keep RAM at baseline (~7 MB).
-        let has_web = !self.web_tabs.borrow().is_empty() || self.tabs.borrow().has_loaded_web_tabs();
-        if !has_web {
-            return;
-        }
-
-        let already_same = self
-            .shared.adblock_runtime
-            .engine()
-            .is_some_and(|e| e.cache_key() == ready.cache_key);
-        if already_same {
-            return;
-        }
-
-        self.load_adblock_engine(&ready);
     }
 
     fn load_adblock_engine(&self, ready: &ReadyCacheInfo) {
-        match AdblockEngine::load_from_cache(&ready.cache_path, ready.cache_key) {
-            Ok(engine) => {
-                self.shared.adblock_runtime.set_engine(Some(Rc::new(engine)));
-            }
-            Err(err) => {
-                memory::log_ram_line(&format!("[adblock] cache load failed: {err}"));
-                let _ = fs::remove_file(&ready.cache_path);
-                *self.shared.adblock_ready_cache.borrow_mut() = None;
-                if self.shared.adblock_failed_key.replace(Some(ready.cache_key)) != Some(ready.cache_key)
-                    && let Some(mgr) = self.shared.adblock_list_manager.borrow().as_ref()
-                {
-                    mgr.request_rebuild();
-                }
-            }
-        }
+        self.shared.load_adblock_engine(ready);
     }
 
     pub fn set_parent_hwnd(self: &Rc<Self>, hwnd: isize) {
@@ -1152,7 +1937,7 @@ impl AppController {
         }
 
         if !self.shared.script_queue.borrow().is_empty() {
-            self.schedule_script_step(Duration::from_millis(100));
+            self.shared.schedule_script_step(Duration::from_millis(100));
         }
 
         // Replay any IPC launches that arrived before `parent_hwnd` was ready.
@@ -1256,148 +2041,6 @@ impl AppController {
         self.twitch.in_theater()
     }
 
-    pub fn enqueue(self: &Rc<Self>, event: AppEvent) {
-        if self.shared.exiting.get() {
-            return;
-        }
-        self.shared.event_queue.borrow_mut().push_back(event);
-        if !self.shared.drain_scheduled.replace(true) {
-            // Weak: a timer still pending at exit must not be what keeps the controller alive.
-            let weak = Rc::downgrade(self);
-            Timer::single_shot(Duration::ZERO, move || {
-                if let Some(this) = weak.upgrade() {
-                    this.drain_events();
-                }
-            });
-        }
-    }
-
-    pub fn drain_events(self: &Rc<Self>) {
-        self.shared.drain_scheduled.set(false);
-        if self.shared.exiting.get() {
-            self.shared.event_queue.borrow_mut().clear();
-            return;
-        }
-        if self.shared.draining.replace(true) {
-            return;
-        }
-
-        loop {
-            if self.shared.exiting.get() {
-                self.shared.event_queue.borrow_mut().clear();
-                break;
-            }
-            let next = self.shared.event_queue.borrow_mut().pop_front();
-            let Some(ev) = next else {
-                break;
-            };
-            self.handle_event(ev);
-        }
-
-        self.shared.draining.set(false);
-        if !self.shared.exiting.get() {
-            self.shared.account.sync();
-            self.check_integrity_job();
-        }
-        if !self.shared.exiting.get()
-            && !self.shared.event_queue.borrow().is_empty()
-            && !self.shared.drain_scheduled.replace(true)
-        {
-            // Weak: a timer still pending at exit must not be what keeps the controller alive.
-            let weak = Rc::downgrade(self);
-            Timer::single_shot(Duration::ZERO, move || {
-                if let Some(this) = weak.upgrade() {
-                    this.drain_events();
-                }
-            });
-        }
-    }
-
-    fn handle_event(self: &Rc<Self>, event: AppEvent) {
-        if self.shared.exiting.get() {
-            return;
-        }
-        match event {
-            AppEvent::Ui(cmd) => self.handle_ui_command(cmd),
-            AppEvent::Web(ev) => self.handle_web_event(ev),
-            AppEvent::Twitch(ev) => {
-                let actions = self.twitch.handle_event(ev, self.parent_hwnd.get());
-                self.apply_twitch_actions(actions);
-            }
-            AppEvent::Account(ev) => {
-                let active = self.tabs.borrow().active_id();
-                let actions = self.shared.account.handle(ev, active);
-                self.apply_account_actions(actions);
-            }
-            AppEvent::Shortcut(action) => self.handle_shortcut(action),
-            AppEvent::Menu(action) => self.handle_menu_action(action),
-            AppEvent::ForwardedLaunch(launch) => self.handle_forwarded_launch(launch),
-            AppEvent::VideoLibraryReady(tab_id) => self.create_video_player(tab_id),
-            AppEvent::HistoryLoadFinished { load_gen, ok } => {
-                self.handle_history_load_finished(load_gen, ok);
-            }
-            AppEvent::DownloadSaveDialogDone {
-                pending_id,
-                chosen_path,
-            } => {
-                self.handle_download_save_dialog_done(pending_id, chosen_path);
-            }
-            AppEvent::DownloadDirPicked(result) => {
-                self.handle_download_dir_picked(result);
-            }
-            AppEvent::DownloadProgress {
-                download_id,
-                received,
-                total,
-            } => {
-                self.handle_download_progress(download_id, received, total);
-            }
-            AppEvent::DownloadStateChanged {
-                download_id,
-                state,
-                reason,
-                can_resume,
-                received,
-                total,
-            } => {
-                self.handle_download_state_changed(
-                    download_id,
-                    state,
-                    reason,
-                    can_resume,
-                    received,
-                    total,
-                );
-            }
-            AppEvent::WebClearDataFinished { message, cookies_cleared } => {
-                if cookies_cleared {
-                    self.twitch.renew_device_id();
-                }
-                self.handle_web_clear_data_finished(message);
-            }
-            AppEvent::TwitchCookiesCleared { result, temp } => {
-                self.handle_twitch_cookies_cleared(result, temp);
-            }
-            AppEvent::TwitchWebSessionRead {
-                epoch,
-                session,
-                temp,
-            } => {
-                self.release_cookie_view(temp);
-                self.enqueue(AppEvent::Account(AccountEvent::WebCookies { epoch, session }));
-            }
-            AppEvent::IntegrityPage { job, login } => self.open_integrity_page(job, &login),
-            AppEvent::IntegrityFound { job, integrity } => {
-                self.integrity_found(job, integrity);
-            }
-            AppEvent::IntegrityDone { ok } => {
-                let actions = self.twitch.integrity_done(ok);
-                self.apply_twitch_actions(actions);
-                self.enqueue(AppEvent::Account(AccountEvent::IntegrityDone { ok }));
-            }
-        }
-    }
-
     fn handle_forwarded_launch(self: &Rc<Self>, launch: ForwardedLaunch) {
         let Some(hwnd) = self.parent_hwnd.get() else {
             self.shared.pending_forwarded.borrow_mut().push(launch);
@@ -1430,19 +2073,23 @@ impl AppController {
             match action {
                 AccountAction::OpenLoginTab { url } => self.open_login_tab(url),
                 AccountAction::CloseLoginTab { tab_id, return_to } => {
-                    let was_active = self.tabs.borrow().active_id() == tab_id;
-                    if self.tabs.borrow().get(tab_id).is_some() {
-                        self.cmd_close_tab(tab_id);
-                    }
-                    // Only go back if the user was still looking at the login page.
-                    if was_active
-                        && let Some(id) = return_to
-                        && self.tabs.borrow().get(id).is_some()
-                    {
-                        self.cmd_activate_tab(id);
+                    if let Some(owner) = self.shared.window_owning_tab(tab_id) {
+                        let was_active = owner.tabs.borrow().active_id() == tab_id;
+                        owner.cmd_close_tab(tab_id);
+                        // Only go back if the user was still looking at the login page.
+                        if was_active
+                            && let Some(id) = return_to
+                            && let Some(ret_owner) = self.shared.window_owning_tab(id)
+                        {
+                            ret_owner.cmd_activate_tab(id);
+                        }
                     }
                 }
-                AccountAction::ActivateTab(id) => self.cmd_activate_tab(id),
+                AccountAction::ActivateTab(id) => {
+                    if let Some(owner) = self.shared.window_owning_tab(id) {
+                        owner.cmd_activate_tab(id);
+                    }
+                }
                 AccountAction::ClearTwitchCookies => self.clear_twitch_cookies(),
                 AccountAction::ReadWebSession { epoch } => self.read_twitch_web_session(epoch),
                 AccountAction::NeedIntegrity { login } => self.need_integrity(login, true),
@@ -1473,7 +2120,19 @@ impl AppController {
             .values()
             .next()
             .cloned()
-            .or_else(|| self.shared.parked_download_webviews.borrow().first().map(|(_, wv)| Rc::clone(wv)));
+            .or_else(|| {
+                self.shared
+                    .windows_snapshot()
+                    .into_iter()
+                    .find_map(|w| w.web_tabs.borrow().values().next().cloned())
+            })
+            .or_else(|| {
+                self.shared
+                    .parked_download_webviews
+                    .borrow()
+                    .first()
+                    .map(|(_, wv)| Rc::clone(wv))
+            });
         if let Some(wv) = existing {
             return Some((wv, None));
         }
@@ -1506,14 +2165,14 @@ impl AppController {
             self.shared.account.web_cookies_cleared(Err(()));
             return;
         };
-        let weak = Rc::downgrade(self);
+        let shared_weak = Rc::downgrade(&self.shared);
         let started = twitch_account::delete_twitch_cookies(&wv.core_webview(), move |result| {
-            if let Some(ctrl) = weak.upgrade() {
-                ctrl.enqueue(AppEvent::TwitchCookiesCleared { result, temp });
+            if let Some(shared) = shared_weak.upgrade() {
+                shared.enqueue(AppEvent::TwitchCookiesCleared { result, temp });
             }
         });
         if started.is_err() {
-            self.enqueue(AppEvent::TwitchCookiesCleared {
+            self.shared.enqueue(AppEvent::TwitchCookiesCleared {
                 result: Err(()),
                 temp,
             });
@@ -1523,16 +2182,19 @@ impl AppController {
     /// Reads the twitch.tv web session of the web profile for the account.
     fn read_twitch_web_session(self: &Rc<Self>, epoch: u64) {
         let Some((wv, temp)) = self.cookie_view() else {
-            self.enqueue(AppEvent::Account(AccountEvent::WebCookies {
-                epoch,
-                session: None,
-            }));
+            self.shared.enqueue(AppEvent::Account {
+                window: None,
+                event: AccountEvent::WebCookies {
+                    epoch,
+                    session: None,
+                },
+            });
             return;
         };
-        let weak = Rc::downgrade(self);
+        let shared_weak = Rc::downgrade(&self.shared);
         let started = twitch_account::read_web_session(&wv.core_webview(), move |session| {
-            if let Some(ctrl) = weak.upgrade() {
-                ctrl.enqueue(AppEvent::TwitchWebSessionRead {
+            if let Some(shared) = shared_weak.upgrade() {
+                shared.enqueue(AppEvent::TwitchWebSessionRead {
                     epoch,
                     session,
                     temp,
@@ -1540,7 +2202,7 @@ impl AppController {
             }
         });
         if started.is_err() {
-            self.enqueue(AppEvent::TwitchWebSessionRead {
+            self.shared.enqueue(AppEvent::TwitchWebSessionRead {
                 epoch,
                 session: None,
                 temp,
@@ -1560,10 +2222,10 @@ impl AppController {
         }
         let ready = self.twitch.has_integrity();
         let may_start = self.twitch.has_web_session()
-            && self.twitch.has_any_tabs()
+            && self.shared.any_window_has_twitch_tabs()
             && self.shared.integrity_gate.borrow().may_start(Instant::now(), clicked);
         if ready || !may_start {
-            self.enqueue(AppEvent::IntegrityDone { ok: ready });
+            self.shared.enqueue(AppEvent::IntegrityDone { ok: ready });
             return;
         }
         let id = self.shared.next_integrity_job.get();
@@ -1575,7 +2237,7 @@ impl AppController {
             web_epoch: self.twitch.web_epoch(),
         });
         // Queued: creating a view pumps messages, which the event queue allows for.
-        self.enqueue(AppEvent::IntegrityPage { job: id, login });
+        self.shared.enqueue(AppEvent::IntegrityPage { job: id, login });
     }
 
     fn is_integrity_job(&self, job: u64) -> bool {
@@ -1664,7 +2326,10 @@ impl AppController {
         if !self.is_integrity_job(job) {
             return;
         }
-        self.twitch.set_integrity(integrity);
+        *self.shared.cached_integrity.borrow_mut() = Some(integrity.clone());
+        for win in self.shared.windows_snapshot() {
+            win.twitch.set_integrity(integrity.clone());
+        }
         self.shared.integrity_gate.borrow_mut().succeeded();
         self.close_integrity_job();
         post_app_event_from_bg(|| AppEvent::IntegrityDone { ok: true });
@@ -1680,7 +2345,7 @@ impl AppController {
         else {
             return;
         };
-        if web_epoch != self.twitch.web_epoch() || !self.twitch.has_any_tabs() {
+        if web_epoch != self.twitch.web_epoch() || !self.shared.any_window_has_twitch_tabs() {
             self.end_integrity_job(false);
         } else if Instant::now() >= deadline {
             self.end_integrity_job(true);
@@ -1973,7 +2638,7 @@ impl AppController {
                 if let Some(hwnd) = self.parent_hwnd.get() {
                     window_ops::close(hwnd);
                 } else {
-                    self.shutdown();
+                    self.shared.shutdown();
                     let _ = slint::quit_event_loop();
                 }
             }
@@ -2638,7 +3303,7 @@ impl AppController {
                     total_bytes,
                 );
             }
-            WebEvent::GotFocus => {
+            WebEvent::GotFocus { .. } => {
                 // Drop any unsent address-bar edit, hide popups, and sync back to the committed URL.
                 *self.pending_suggest_query.borrow_mut() = None;
                 self.hide_popup();
@@ -2646,69 +3311,65 @@ impl AppController {
                 self.sync_ui(true);
                 self.maybe_unload_history();
             }
-            WebEvent::Shortcut(action) => self.handle_shortcut(action),
+            WebEvent::Shortcut { action, .. } => self.handle_shortcut(action),
+        }
+    }
+
+    fn handle_browser_process_failed_in_window(self: &Rc<Self>, message: &str) {
+        let affected: Vec<i32> = self.tabs.borrow().web_tab_ids();
+        let mut crashed_ids = Vec::new();
+        {
+            let mut tabs = self.tabs.borrow_mut();
+            for id in &affected {
+                // Never clobber unloaded restored tabs: they have no WebView2 process yet
+                // and must keep their kind/URL intact for lazy loading on activation.
+                if let Some(t) = tabs.get_mut(*id)
+                    && !t.unloaded
+                {
+                    t.kind = TabKind::Error;
+                    t.committed_url = None;
+                    t.last_good_url = None;
+                    t.error_in_history = false;
+                    t.web_can_go_back = false;
+                    t.web_can_go_forward = false;
+                    t.refresh_nav_flags();
+                    t.loading = false;
+                    t.audible = false;
+                    t.suspended = false;
+                    t.error_text = message.to_string();
+                    crashed_ids.push(*id);
+                }
+            }
+        }
+        for id in crashed_ids {
+            self.spa_visits.borrow_mut().cancel(id);
+            self.flush_and_remove_tab_title(id);
+        }
+        self.arm_spa_visit_timer();
+        let drained: Vec<Rc<WebTab>> = self
+            .web_tabs
+            .borrow_mut()
+            .drain()
+            .map(|(_, v)| v)
+            .collect();
+        self.hidden_since.borrow_mut().clear();
+        self.suspend_pending.borrow_mut().clear();
+        self.suspend_retry_after.borrow_mut().clear();
+        drop(drained);
+        let active_is_error = self
+            .tabs
+            .borrow()
+            .active_tab()
+            .is_some_and(|t| t.kind == TabKind::Error);
+        if active_is_error {
+            self.focus_host();
         }
     }
 
     fn handle_process_failed(self: &Rc<Self>, tab_id: i32, browser_exited: bool, message: String) {
         if browser_exited {
-            let affected: Vec<i32> = self.tabs.borrow().web_tab_ids();
-            let mut crashed_ids = Vec::new();
-            {
-                let mut tabs = self.tabs.borrow_mut();
-                for id in &affected {
-                    // Never clobber unloaded restored tabs: they have no WebView2 process yet
-                    // and must keep their kind/URL intact for lazy loading on activation.
-                    if let Some(t) = tabs.get_mut(*id)
-                        && !t.unloaded
-                    {
-                        t.kind = TabKind::Error;
-                        t.committed_url = None;
-                        t.last_good_url = None;
-                        t.error_in_history = false;
-                        t.web_can_go_back = false;
-                        t.web_can_go_forward = false;
-                        t.refresh_nav_flags();
-                        t.loading = false;
-                        t.audible = false;
-                        t.suspended = false;
-                        t.error_text = message.clone();
-                        crashed_ids.push(*id);
-                    }
-                }
-            }
-            for id in crashed_ids {
-                self.spa_visits.borrow_mut().cancel(id);
-                self.flush_and_remove_tab_title(id);
-            }
-            self.arm_spa_visit_timer();
-            let drained: Vec<Rc<WebTab>> = self
-                .web_tabs
-                .borrow_mut()
-                .drain()
-                .map(|(_, v)| v)
-                .collect();
-            let parked = std::mem::take(&mut *self.shared.parked_download_webviews.borrow_mut());
-            let temp_clear = self.shared.temp_clear_webview.borrow_mut().take();
-            let temp_cookies = std::mem::take(&mut *self.shared.temp_cookie_webviews.borrow_mut());
-            self.fail_all_active_downloads("WebView2-processen avslutades oväntat");
-            self.hidden_since.borrow_mut().clear();
-            self.suspend_pending.borrow_mut().clear();
-            self.suspend_retry_after.borrow_mut().clear();
-            drop(drained);
-            drop(parked);
-            drop(temp_clear);
-            drop(temp_cookies);
-            // Its page died with the process.
-            let integrity = self.shared.integrity_job.borrow_mut().take();
-            if integrity.is_some() {
-                drop(integrity);
-                self.shared.integrity_gate.borrow_mut().failed(Instant::now());
-                post_app_event_from_bg(|| AppEvent::IntegrityDone { ok: false });
-            }
-            let env = self.shared.web_env.borrow_mut().take();
-            drop(env);
-            self.drop_adblock_engine();
+            self.shared.handle_browser_process_failed(message);
+            return;
         } else {
             let exists = {
                 let mut tabs = self.tabs.borrow_mut();
@@ -2767,7 +3428,7 @@ impl AppController {
         self.focus_host();
         self.popup.show_context(entries, move |action| {
             if let Some(ctrl) = weak.upgrade() {
-                ctrl.enqueue(AppEvent::Ui(UiCommand::TabAction(id, action)));
+                ctrl.enqueue_ui(UiCommand::TabAction(id, action));
             }
         });
     }
@@ -2877,7 +3538,7 @@ impl AppController {
                 return;
             }
         }
-        self.enqueue(AppEvent::Shortcut(action));
+        self.enqueue_shortcut(action);
     }
 
     pub fn cmd_new_tab(self: &Rc<Self>) {
@@ -3383,15 +4044,7 @@ impl AppController {
             return;
         };
         let _ = self.shared.adblock_runtime.toggle_domain(&domain);
-        self.sync_shield_ui();
-        if self
-            .tabs
-            .borrow()
-            .active_tab()
-            .is_some_and(|t| t.kind == TabKind::Settings)
-        {
-            self.refresh_settings_page();
-        }
+        self.shared.broadcast_adblock_changed();
         self.cmd_reload();
     }
 
@@ -4043,7 +4696,7 @@ impl AppController {
         self.ensure_adblock_engine();
         let bounds = self.current_content_bounds();
         let on_event = self.make_web_event_cb();
-        let on_blocked_activity = self.make_blocked_activity_cb();
+        let on_blocked_activity = self.make_blocked_activity_cb(tab_id);
 
         // Sync UI immediately so tab strip shows loading before WebView2 creation pumps messages.
         self.sync_ui(true);
@@ -4267,7 +4920,7 @@ impl AppController {
 
         let bounds = self.current_content_bounds();
         let on_event = self.make_web_event_cb();
-        let on_blocked_activity = self.make_blocked_activity_cb();
+        let on_blocked_activity = self.make_blocked_activity_cb(new_id);
         self.ensure_adblock_engine();
 
         // Create WebView2 in the SAME environment with NO initial URL so WebView2 attaches
@@ -4579,14 +5232,13 @@ impl AppController {
     }
 
     fn release_env_if_no_web_tabs(&self) {
-        let should_release = self.web_tabs.borrow().is_empty()
+        let should_release = !self.shared.any_window_has_web_tabs()
             && self.shared.parked_download_webviews.borrow().is_empty()
             && self.shared.active_downloads.borrow().is_empty()
             && self.shared.pending_save_dialogs.borrow().is_empty()
             && self.shared.temp_clear_webview.borrow().is_none()
             && self.shared.temp_cookie_webviews.borrow().is_empty()
-            && self.shared.integrity_job.borrow().is_none()
-            && !self.tabs.borrow().has_loaded_web_tabs();
+            && self.shared.integrity_job.borrow().is_none();
         if should_release {
             let env = self.shared.web_env.borrow_mut().take();
             if env.is_some() {
@@ -4600,13 +5252,6 @@ impl AppController {
     fn destroy_video_tab(&self, tab_id: i32) {
         let removed = self.video_tabs.borrow_mut().remove(&tab_id);
         drop(removed);
-    }
-
-    pub fn install_ready_update(&self) {
-        let auto = self.shared.settings.borrow().auto_update;
-        if let Err(e) = self.shared.updater.install(self.shared.restart_for_update.get(), auto) {
-            memory::log_ram_line(&format!("[update] {e}"));
-        }
     }
 
     /// The line below the toolbar; empty hides it.
@@ -4627,64 +5272,8 @@ impl AppController {
     fn set_auto_update(&self, on: bool) {
         self.shared.settings.borrow_mut().auto_update = on;
         self.shared.updater.auto(on);
-        if let Some(ui) = self.ui.upgrade() {
-            ui.global::<crate::UpdateView>().set_automatic(on);
-        }
+        self.shared.broadcast_auto_update(on);
         self.save_settings_now();
-    }
-
-    pub fn on_periodic_tick(self: &Rc<Self>, tick: u64) {
-        for status in self.shared.updater.events.try_iter() {
-            if let Some(ui) = self.ui.upgrade() {
-                if let Some(notice) = crate::update::show_status(&ui, status) {
-                    self.show_update_notice(&notice);
-                }
-                self.popup.update_menu_state(self.current_menu_state());
-            }
-        }
-        if self.shared.exiting.get() {
-            return;
-        }
-        let minimized = self
-            .parent_hwnd
-            .get()
-            .is_some_and(window_ops::is_minimized);
-
-        if !minimized {
-            self.relayout(false, None);
-        }
-        self.check_suspend_candidates();
-
-        let video: Vec<Rc<MpvPlayer>> = self.video_tabs.borrow().values().cloned().collect();
-        for player in video {
-            player.pump_events();
-        }
-        reap_teardowns();
-
-        // Only runs when at least one download is active (zero work when idle).
-        if !self.shared.active_downloads.borrow().is_empty() {
-            self.reconcile_active_downloads();
-        }
-
-        let twitch_actions = self.twitch.on_periodic_tick(tick, self.parent_hwnd.get());
-        self.apply_twitch_actions(twitch_actions);
-        self.shared.account.sync();
-        self.check_integrity_job();
-
-        // Sample RAM every 5 s, and never while minimized, to avoid scanning all processes at 1 Hz.
-        if !minimized && tick.is_multiple_of(5) {
-            let snapshot = memory::sample();
-            self.apply_ram_snapshot(&snapshot);
-            memory::log_ram_line(&snapshot.format_log_line(tick));
-
-            let active_id = self.tabs.borrow().active_id();
-            let player = self.video_tabs.borrow().get(&active_id).cloned();
-            if let Some(player) = player
-                && let Some(diag) = player.diagnostics_summary()
-            {
-                memory::log_ram_line(&diag);
-            }
-        }
     }
 
     pub fn apply_ram_snapshot(&self, snapshot: &RamSnapshot) {
@@ -5105,107 +5694,44 @@ impl AppController {
         }
     }
 
-    fn make_blocked_activity_cb(self: &Rc<Self>) -> Rc<dyn Fn()> {
-        let this = Rc::clone(self);
+    fn make_blocked_activity_cb(&self, tab_id: i32) -> Rc<dyn Fn()> {
+        let shared_weak = Rc::downgrade(&self.shared);
         Rc::new(move || {
-            if !this.blocked_ui_timer_armed.replace(true) {
-                let target = Rc::clone(&this);
-                this.blocked_ui_timer.borrow().start(
+            let Some(shared) = shared_weak.upgrade() else {
+                return;
+            };
+            let Some(owner) = shared.window_owning_tab(tab_id) else {
+                return;
+            };
+            if !owner.blocked_ui_timer_armed.replace(true) {
+                let target = Rc::downgrade(&owner);
+                owner.blocked_ui_timer.borrow().start(
                     TimerMode::SingleShot,
                     SHIELD_COUNTER_THROTTLE,
                     move || {
-                        target.blocked_ui_timer_armed.set(false);
-                        target.sync_shield_ui();
+                        if let Some(target) = target.upgrade() {
+                            target.blocked_ui_timer_armed.set(false);
+                            target.sync_shield_ui();
+                        }
                     },
                 );
             }
         })
     }
 
-    /// Returns `false` if an mpv core was still being destroyed when the wait ran out. Safe to
-    /// call again; the wait is shared.
-    pub fn shutdown(&self) -> bool {
-        let deadline = self
-            .shared.shutdown_deadline
-            .get()
-            .unwrap_or_else(|| Instant::now() + MPV_SHUTDOWN_WAIT);
-        self.shared.shutdown_deadline.set(Some(deadline));
-        self.begin_exit();
-        // Cancel any active downloads and release all download COM pointers before tearing down WebView2.
-        self.cancel_all_active_downloads_for_shutdown();
-        // Flush pending SPA visits, coalesced title updates, settings, downloads, and latest session.
-        if !self.shared.cfg.read_only {
-            self.flush_pending_history_writes();
-            self.save_session_now();
-        }
-        self.shared.settings_writer.shutdown();
-        self.shared.download_store.borrow().shutdown();
-        self.shared.store.shutdown();
-        if self.shared.restore_guard_active.replace(false) && !self.shared.cfg.read_only {
-            let mut stable = RestoreGuardState::default();
-            mark_restore_stable(&mut stable);
-            save_restore_guard(&memory::app_data_dir(), &stable);
-        }
-        // The window disappears and sound stops before anything that can take time.
-        if let Some(hwnd) = self.parent_hwnd.get() {
-            window_ops::hide(hwnd);
-        }
-        let players: Vec<Rc<MpvPlayer>> = self
-            .video_tabs
-            .borrow_mut()
-            .drain()
-            .map(|(_, v)| v)
-            .collect();
-        drop(players);
-        self.twitch.shutdown();
-
-        // Drop all WebView2 instances before exiting with zero borrows held.
-        let web_views: Vec<Rc<WebTab>> = self
-            .web_tabs
-            .borrow_mut()
-            .drain()
-            .map(|(_, v)| v)
-            .collect();
-        let parked_views = std::mem::take(&mut *self.shared.parked_download_webviews.borrow_mut());
-        let temp_clear = self.shared.temp_clear_webview.borrow_mut().take();
-        let temp_cookies = std::mem::take(&mut *self.shared.temp_cookie_webviews.borrow_mut());
-        drop(web_views);
-        drop(parked_views);
-        drop(temp_clear);
-        drop(temp_cookies);
-        let integrity = self.shared.integrity_job.borrow_mut().take();
-        drop(integrity);
-        let env = self.shared.web_env.borrow_mut().take();
-        drop(env);
-        self.drop_adblock_engine();
-
-        if let Some(mut mgr) = self.shared.adblock_list_manager.borrow_mut().take() {
-            mgr.stop();
-        }
-        UI_CONTROLLER.with(|slot| {
-            *slot.borrow_mut() = None;
-        });
-
-        // Last: everything else is already closed and saved.
-        wait_for_teardowns(deadline)
-    }
-
-    fn make_web_event_cb(self: &Rc<Self>) -> crate::web::WebEventCallback {
-        let this = Rc::clone(self);
+    fn make_web_event_cb(&self) -> crate::web::WebEventCallback {
+        let shared_weak = Rc::downgrade(&self.shared);
         Rc::new(move |ev| {
-            this.enqueue(AppEvent::Web(ev));
+            if let Some(shared) = shared_weak.upgrade() {
+                shared.enqueue(AppEvent::Web(ev));
+            }
         })
     }
 
     // --- Test script automation (SIMPLEBROWSER_SCRIPT) ---
 
-    fn schedule_script_step(self: &Rc<Self>, delay: Duration) {
-        let this = Rc::clone(self);
-        self.shared.script_timer
-            .borrow()
-            .start(TimerMode::SingleShot, delay, move || {
-                this.run_next_script_step();
-            });
+    fn schedule_script_step(&self, delay: Duration) {
+        self.shared.schedule_script_step(delay);
     }
 
     fn run_next_script_step(self: &Rc<Self>) {
@@ -5215,7 +5741,7 @@ impl AppController {
         };
 
         // Drain any pending UI/Web events before running the next scripted step.
-        self.drain_events();
+        self.shared.drain_events();
 
         match cmd {
             ScriptCommand::Open(raw) => {
@@ -5600,7 +6126,7 @@ impl AppController {
             ScriptCommand::RequestClose => {
                 if self.handle_window_close_request() {
                     self.begin_exit();
-                    self.shutdown();
+                    self.shared.shutdown();
                     let _ = slint::quit_event_loop();
                 } else {
                     self.schedule_script_step(Duration::ZERO);
@@ -5682,7 +6208,10 @@ impl AppController {
                 self.schedule_script_step(Duration::ZERO);
             }
             ScriptCommand::TwitchAccount(command) => {
-                self.enqueue(AppEvent::Account(AccountEvent::Script(command)));
+                self.shared.enqueue(AppEvent::Account {
+                    window: Some(self.window_id),
+                    event: AccountEvent::Script(command),
+                });
                 self.schedule_script_step(Duration::ZERO);
             }
             ScriptCommand::Wait(secs) => {
@@ -5694,7 +6223,7 @@ impl AppController {
             }
             ScriptCommand::Quit => {
                 self.begin_exit();
-                self.shutdown();
+                self.shared.shutdown();
                 let _ = slint::quit_event_loop();
             }
         }
@@ -5933,17 +6462,26 @@ impl AppController {
         }
     }
 
-    fn maybe_unload_history(&self) {
+    fn needs_history(&self) -> bool {
         let address_focused = self
             .ui
             .upgrade()
             .is_some_and(|u| u.get_address_focused());
+        let on_history_page = self
+            .tabs
+            .borrow()
+            .active_tab()
+            .is_some_and(|t| t.kind == TabKind::History);
+        let suggestions_open = self.popup.mode() == Some(PopupMode::Suggestions);
+        address_focused || on_history_page || suggestions_open
+    }
+
+    fn maybe_unload_history(&self) {
         let active_kind = self.tabs.borrow().active_tab().map(|t| t.kind);
         let on_history_page = active_kind == Some(TabKind::History);
         let on_bookmarks_page = active_kind == Some(TabKind::Bookmarks);
         let on_downloads_page = active_kind == Some(TabKind::Downloads);
         let on_settings_page = active_kind == Some(TabKind::Settings);
-        let suggestions_open = self.popup.mode() == Some(PopupMode::Suggestions);
         if !on_history_page {
             self.clear_history_model();
         }
@@ -5956,7 +6494,7 @@ impl AppController {
         if !on_settings_page && self.adblock_paused_model.row_count() > 0 {
             self.adblock_paused_model.set_vec(Vec::new());
         }
-        if !address_focused && !on_history_page && !suggestions_open {
+        if !self.shared.any_window_needs_history() {
             self.shared.store.unload_history();
             self.history_load_in_flight.set(None);
         }
@@ -6023,11 +6561,13 @@ impl AppController {
             return;
         };
         let delay = next_deadline.saturating_duration_since(Instant::now());
-        let this = Rc::clone(self);
+        let weak = Rc::downgrade(self);
         self.title_flush_timer
             .borrow()
             .start(TimerMode::SingleShot, delay, move || {
-                this.flush_due_titles();
+                if let Some(this) = weak.upgrade() {
+                    this.flush_due_titles();
+                }
             });
     }
 
@@ -6066,11 +6606,13 @@ impl AppController {
             return;
         };
         let delay = next_deadline.saturating_duration_since(Instant::now());
-        let this = Rc::clone(self);
+        let weak = Rc::downgrade(self);
         self.spa_visit_timer
             .borrow()
             .start(TimerMode::SingleShot, delay, move || {
-                this.flush_due_spa_visits();
+                if let Some(this) = weak.upgrade() {
+                    this.flush_due_spa_visits();
+                }
             });
     }
 
@@ -6276,14 +6818,7 @@ impl AppController {
             self.shared.store.delete_url(url);
         }
         self.sync_popup_ui_flags();
-        if self
-            .tabs
-            .borrow()
-            .active_tab()
-            .is_some_and(|t| t.kind == TabKind::History)
-        {
-            self.refresh_history_page();
-        }
+        self.shared.broadcast_history_changed();
     }
 
     fn cmd_child_view_clicked(self: &Rc<Self>) {
@@ -6348,37 +6883,18 @@ impl AppController {
                 // Bookmark bar is off by default until the first bookmark is added.
                 self.shared.settings.borrow_mut().bookmark_bar = Some(true);
                 self.save_settings_now();
-                self.set_bookmark_bar_visible(true);
+                self.shared.broadcast_bookmark_bar_visible(true);
             }
         }
 
-        if self.bookmark_bar_visible.get() {
-            self.sync_bookmark_bar_items();
-        }
-        if self
-            .tabs
-            .borrow()
-            .active_tab()
-            .is_some_and(|t| t.kind == TabKind::Bookmarks)
-        {
-            self.refresh_bookmarks_page();
-        }
-        self.sync_ui(false);
+        self.shared.broadcast_bookmarks_changed();
     }
 
     fn cmd_toggle_bookmark_bar(self: &Rc<Self>) {
         let next = !self.bookmark_bar_visible.get();
         self.shared.settings.borrow_mut().bookmark_bar = Some(next);
         self.save_settings_now();
-        self.set_bookmark_bar_visible(next);
-        if self
-            .tabs
-            .borrow()
-            .active_tab()
-            .is_some_and(|t| t.kind == TabKind::Settings)
-        {
-            self.refresh_settings_page();
-        }
+        self.shared.broadcast_bookmark_bar_visible(next);
     }
 
     fn set_bookmark_bar_visible(self: &Rc<Self>, visible: bool) {
@@ -6521,7 +7037,7 @@ impl AppController {
             return;
         }
         self.shared.store.delete_url(url);
-        self.refresh_history_page();
+        self.shared.broadcast_history_changed();
     }
 
     fn cmd_history_clear(&self, range: HistoryClearRange) {
@@ -6531,11 +7047,13 @@ impl AppController {
         let now = now_unix_secs();
         let offset = local_utc_offset_secs();
         let since = clear_range_cutoff(range, now, offset);
-        if let Some(ui) = self.ui.upgrade() {
-            ui.set_storage_error(SharedString::default());
+        for win in self.shared.windows_snapshot() {
+            if let Some(ui) = win.ui.upgrade() {
+                ui.set_storage_error(SharedString::default());
+            }
         }
         self.shared.store.clear_since(since);
-        self.refresh_history_page();
+        self.shared.broadcast_history_changed();
     }
 
     fn refresh_bookmarks_page(&self) {
@@ -6560,10 +7078,7 @@ impl AppController {
             return;
         }
         if self.shared.store.rename_bookmark(id as u64, new_title) {
-            self.refresh_bookmarks_page();
-            if self.bookmark_bar_visible.get() {
-                self.sync_bookmark_bar_items();
-            }
+            self.shared.broadcast_bookmarks_changed();
         }
     }
 
@@ -6572,11 +7087,7 @@ impl AppController {
             return;
         }
         if self.shared.store.remove_bookmark(id as u64) {
-            self.refresh_bookmarks_page();
-            if self.bookmark_bar_visible.get() {
-                self.sync_bookmark_bar_items();
-            }
-            self.sync_ui(false);
+            self.shared.broadcast_bookmarks_changed();
         }
     }
 
@@ -6590,10 +7101,7 @@ impl AppController {
         };
         let target = (pos as isize + delta).clamp(0, list.len().saturating_sub(1) as isize) as usize;
         if target != pos && self.shared.store.move_bookmark(id as u64, target) {
-            self.refresh_bookmarks_page();
-            if self.bookmark_bar_visible.get() {
-                self.sync_bookmark_bar_items();
-            }
+            self.shared.broadcast_bookmarks_changed();
         }
     }
 
@@ -6800,12 +7308,14 @@ impl AppController {
             // Mark restore stable after 10 s alive so a later crash does not look like a restore crash.
             if !self.shared.cfg.read_only {
                 self.shared.restore_guard_active.set(true);
-                let this = Rc::clone(self);
+                let shared_weak = Rc::downgrade(&self.shared);
                 self.shared.restore_guard_timer.borrow().start(
                     TimerMode::SingleShot,
                     Duration::from_secs(RESTORE_STABLE_SECS),
                     move || {
-                        if this.shared.restore_guard_active.replace(false) {
+                        if let Some(shared) = shared_weak.upgrade()
+                            && shared.restore_guard_active.replace(false)
+                        {
                             let mut stable = RestoreGuardState::default();
                             mark_restore_stable(&mut stable);
                             save_restore_guard(&memory::app_data_dir(), &stable);
@@ -7514,7 +8024,7 @@ impl AppController {
         if let Some(hwnd) = self.parent_hwnd.get() {
             window_ops::close(hwnd);
         } else {
-            self.shutdown();
+            self.shared.shutdown();
             let _ = slint::quit_event_loop();
         }
     }
@@ -7812,10 +8322,10 @@ impl AppController {
                     old.op.detach();
                 }
                 let on_progress = {
-                    let weak = Rc::downgrade(self);
+                    let shared_weak = Rc::downgrade(&self.shared);
                     move |received: u64, total: Option<u64>| {
-                        if let Some(ctrl) = weak.upgrade() {
-                            ctrl.enqueue(AppEvent::DownloadProgress {
+                        if let Some(shared) = shared_weak.upgrade() {
+                            shared.enqueue(AppEvent::DownloadProgress {
                                 download_id: existing_id,
                                 received,
                                 total,
@@ -7824,14 +8334,14 @@ impl AppController {
                     }
                 };
                 let on_state = {
-                    let weak = Rc::downgrade(self);
+                    let shared_weak = Rc::downgrade(&self.shared);
                     move |state: COREWEBVIEW2_DOWNLOAD_STATE,
                           reason: COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON,
                           can_resume: bool,
                           received: u64,
                           total: Option<u64>| {
-                        if let Some(ctrl) = weak.upgrade() {
-                            ctrl.enqueue(AppEvent::DownloadStateChanged {
+                        if let Some(shared) = shared_weak.upgrade() {
+                            shared.enqueue(AppEvent::DownloadStateChanged {
                                 download_id: existing_id,
                                 state,
                                 reason,
@@ -7859,7 +8369,7 @@ impl AppController {
                     );
                 }
                 deferral.complete();
-                self.schedule_downloads_ui_refresh(true);
+                self.shared.broadcast_downloads_changed(true);
                 return;
             }
         }
@@ -8030,10 +8540,10 @@ impl AppController {
         );
 
         let on_progress = {
-            let weak = Rc::downgrade(self);
+            let shared_weak = Rc::downgrade(&self.shared);
             move |received: u64, total: Option<u64>| {
-                if let Some(ctrl) = weak.upgrade() {
-                    ctrl.enqueue(AppEvent::DownloadProgress {
+                if let Some(shared) = shared_weak.upgrade() {
+                    shared.enqueue(AppEvent::DownloadProgress {
                         download_id,
                         received,
                         total,
@@ -8042,14 +8552,14 @@ impl AppController {
             }
         };
         let on_state = {
-            let weak = Rc::downgrade(self);
+            let shared_weak = Rc::downgrade(&self.shared);
             move |state: COREWEBVIEW2_DOWNLOAD_STATE,
                   reason: COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON,
                   can_resume: bool,
                   received: u64,
                   total: Option<u64>| {
-                if let Some(ctrl) = weak.upgrade() {
-                    ctrl.enqueue(AppEvent::DownloadStateChanged {
+                if let Some(shared) = shared_weak.upgrade() {
+                    shared.enqueue(AppEvent::DownloadStateChanged {
                         download_id,
                         state,
                         reason,
@@ -8078,7 +8588,7 @@ impl AppController {
                     },
                 );
                 deferral.complete();
-                self.schedule_downloads_ui_refresh(true);
+                self.shared.broadcast_downloads_changed(true);
             }
             Err(err) => {
                 let _ = unsafe { args.SetCancel(true) };
@@ -8091,7 +8601,7 @@ impl AppController {
                     None,
                 );
                 self.cleanup_parked_download_webviews();
-                self.schedule_downloads_ui_refresh(true);
+                self.shared.broadcast_downloads_changed(true);
             }
         }
     }
@@ -8129,7 +8639,7 @@ impl AppController {
             });
         }
 
-        self.schedule_downloads_ui_refresh(false);
+        self.shared.broadcast_downloads_changed(false);
     }
 
     fn handle_download_state_changed(
@@ -8199,12 +8709,16 @@ impl AppController {
                 entry.op.cancel();
             }
             self.cleanup_parked_download_webviews();
-            if !self.has_active_downloads() && self.close_confirm_visible.get() {
-                self.show_close_confirm_bar(false);
+            if !self.has_active_downloads() {
+                for win in self.shared.windows_snapshot() {
+                    if win.close_confirm_visible.get() {
+                        win.show_close_confirm_bar(false);
+                    }
+                }
             }
         }
 
-        self.schedule_downloads_ui_refresh(true);
+        self.shared.broadcast_downloads_changed(true);
     }
 
     /// Safety net called only while `active_downloads` is non-empty: polls COM `State()` on
@@ -8297,14 +8811,16 @@ impl AppController {
                 .map(|p| now.duration_since(p))
                 .unwrap_or(Duration::ZERO);
             let wait = DOWNLOAD_UI_THROTTLE.saturating_sub(elapsed);
-            let this = Rc::clone(self);
+            let weak = Rc::downgrade(self);
             self.downloads_ui_timer
                 .borrow()
                 .start(TimerMode::SingleShot, wait, move || {
-                    this.downloads_ui_timer_armed.set(false);
-                    if !this.shared.exiting.get() {
-                        this.downloads_ui_last_push.set(Some(Instant::now()));
-                        this.push_downloads_ui();
+                    if let Some(this) = weak.upgrade() {
+                        this.downloads_ui_timer_armed.set(false);
+                        if !this.shared.exiting.get() {
+                            this.downloads_ui_last_push.set(Some(Instant::now()));
+                            this.push_downloads_ui();
+                        }
                     }
                 });
         }
@@ -8608,13 +9124,13 @@ impl AppController {
         }
         self.shared.download_store.borrow_mut().remove(id as u64);
         self.downloads_status.borrow_mut().clear();
-        self.refresh_downloads_page();
+        self.shared.broadcast_downloads_changed(true);
     }
 
     fn cmd_downloads_clear_finished(&self) {
         self.shared.download_store.borrow_mut().clear_finished();
         self.downloads_status.borrow_mut().clear();
-        self.refresh_downloads_page();
+        self.shared.broadcast_downloads_changed(true);
     }
 
     fn cmd_downloads_open_folder(&self) {
@@ -8692,7 +9208,7 @@ impl AppController {
                 String::new()
             };
             self.save_settings_now();
-            self.refresh_settings_page();
+            self.shared.broadcast_settings_changed();
         }
     }
 
@@ -8711,7 +9227,7 @@ impl AppController {
                 self.settings_feedback.borrow_mut().custom_search_error = err;
             }
         }
-        self.refresh_settings_page();
+        self.shared.broadcast_settings_changed();
     }
 
     fn cmd_settings_set_startup_mode(&self, mode: &str) {
@@ -8725,7 +9241,7 @@ impl AppController {
                 String::new()
             };
             self.save_settings_now();
-            self.refresh_settings_page();
+            self.shared.broadcast_settings_changed();
         }
     }
 
@@ -8744,7 +9260,7 @@ impl AppController {
                 self.settings_feedback.borrow_mut().startup_url_error = err;
             }
         }
-        self.refresh_settings_page();
+        self.shared.broadcast_settings_changed();
     }
 
     fn cmd_settings_set_new_tab_mode(&self, mode: &str) {
@@ -8758,7 +9274,7 @@ impl AppController {
                 String::new()
             };
             self.save_settings_now();
-            self.refresh_settings_page();
+            self.shared.broadcast_settings_changed();
         }
     }
 
@@ -8777,7 +9293,7 @@ impl AppController {
                 self.settings_feedback.borrow_mut().new_tab_url_error = err;
             }
         }
-        self.refresh_settings_page();
+        self.shared.broadcast_settings_changed();
     }
 
     fn cmd_settings_set_adblock_enabled(self: &Rc<Self>, enabled: bool) {
@@ -8788,31 +9304,26 @@ impl AppController {
         self.save_settings_now();
         self.shared.adblock_runtime.set_enabled(enabled);
         if enabled {
-            self.start_adblock_background_updater();
-            let has_web =
-                !self.web_tabs.borrow().is_empty() || self.tabs.borrow().has_loaded_web_tabs();
-            if has_web {
+            self.shared.start_adblock_background_updater();
+            if self.shared.any_window_has_web_tabs() {
                 self.ensure_adblock_engine();
             }
         } else {
             self.drop_adblock_engine();
         }
-        self.sync_shield_ui();
-        self.refresh_settings_page();
+        self.shared.broadcast_adblock_changed();
     }
 
     fn cmd_settings_remove_adblock_site(&self, site: &str) {
         if self.shared.adblock_runtime.remove_disabled_site(site) {
-            self.sync_shield_ui();
-            self.refresh_settings_page();
+            self.shared.broadcast_adblock_changed();
         }
     }
 
     fn cmd_settings_set_bookmark_bar_visible(self: &Rc<Self>, visible: bool) {
         self.shared.settings.borrow_mut().bookmark_bar = Some(visible);
         self.save_settings_now();
-        self.set_bookmark_bar_visible(visible);
-        self.refresh_settings_page();
+        self.shared.broadcast_bookmark_bar_visible(visible);
     }
 
     fn cmd_settings_pick_download_dir(&self) {
@@ -8830,43 +9341,40 @@ impl AppController {
         if let Ok(Some(dir)) = res {
             self.shared.settings.borrow_mut().download_dir = Some(dir.to_string_lossy().into_owned());
             self.save_settings_now();
-            self.refresh_settings_page();
-            if self
-                .tabs
-                .borrow()
-                .active_tab()
-                .is_some_and(|t| t.kind == TabKind::Downloads)
-            {
-                self.refresh_downloads_page();
-            }
+            self.shared.broadcast_settings_changed();
+            self.shared.broadcast_downloads_changed(true);
         }
     }
 
     fn cmd_settings_reset_download_dir(&self) {
         self.shared.settings.borrow_mut().download_dir = None;
         self.save_settings_now();
-        self.refresh_settings_page();
+        self.shared.broadcast_settings_changed();
     }
 
     fn cmd_settings_set_ask_where_to_save(&self, ask: bool) {
         self.shared.settings.borrow_mut().ask_where_to_save = ask;
         self.save_settings_now();
-        self.refresh_settings_page();
+        self.shared.broadcast_settings_changed();
     }
 
     fn cmd_settings_set_twitch_block_ads(self: &Rc<Self>, on: bool) {
         self.shared.settings.borrow_mut().twitch_block_ads = on;
-        self.twitch.set_block_ads(on);
+        for win in self.shared.windows_snapshot() {
+            win.twitch.set_block_ads(on);
+        }
         self.save_settings_now();
-        self.refresh_settings_page();
+        self.shared.broadcast_settings_changed();
     }
 
     fn cmd_settings_set_twitch_auto_claim(self: &Rc<Self>, on: bool) {
         self.shared.settings.borrow_mut().twitch_auto_claim = on;
-        let actions = self.twitch.set_auto_claim(on);
-        self.apply_twitch_actions(actions);
+        for win in self.shared.windows_snapshot() {
+            let actions = win.twitch.set_auto_claim(on);
+            win.apply_twitch_actions(actions);
+        }
         self.save_settings_now();
-        self.refresh_settings_page();
+        self.shared.broadcast_settings_changed();
     }
 
     fn cmd_settings_set_suspend_minutes(&self, minutes: i32) {
@@ -8878,7 +9386,7 @@ impl AppController {
         {
             self.shared.settings.borrow_mut().suspend_after_minutes = valid;
             self.save_settings_now();
-            self.refresh_settings_page();
+            self.shared.broadcast_settings_changed();
         }
     }
 
@@ -8886,7 +9394,7 @@ impl AppController {
         let clamped = percent.clamp(25, 500);
         self.shared.settings.borrow_mut().default_zoom_percent = clamped;
         self.save_settings_now();
-        self.refresh_settings_page();
+        self.shared.broadcast_settings_changed();
     }
 
     fn cmd_settings_open_data_dir(&self) {
@@ -8919,6 +9427,7 @@ impl AppController {
         let mut parts: Vec<&'static str> = Vec::new();
         if history {
             self.shared.store.clear_since(cutoff);
+            self.shared.broadcast_history_changed();
             parts.push("historik");
         }
         if cookies {
@@ -8952,15 +9461,18 @@ impl AppController {
         };
         *self.shared.temp_clear_webview.borrow_mut() = Some(Rc::clone(&temp));
 
-        let weak = Rc::downgrade(self);
+        let shared_weak = Rc::downgrade(&self.shared);
         let res = temp.clear_browsing_data(history, cookies, cache, cutoff, move |outcome| {
             let cookies_cleared = cookies && outcome.is_ok();
             let message = match outcome {
                 Ok(()) => done_msg,
                 Err(err) => format!("{failed_msg}: {err}"),
             };
-            if let Some(ctrl) = weak.upgrade() {
-                ctrl.enqueue(AppEvent::WebClearDataFinished { message, cookies_cleared });
+            if let Some(shared) = shared_weak.upgrade() {
+                shared.enqueue(AppEvent::WebClearDataFinished {
+                    message,
+                    cookies_cleared,
+                });
             }
         });
         if let Err(err) = res {
@@ -8972,22 +9484,22 @@ impl AppController {
         let temp = self.shared.temp_clear_webview.borrow_mut().take();
         drop(temp);
         self.release_env_if_no_web_tabs();
-        {
-            let mut fb = self.settings_feedback.borrow_mut();
+        for win in self.shared.windows_snapshot() {
+            let mut fb = win.settings_feedback.borrow_mut();
             fb.clear_data_busy = false;
-            fb.clear_data_status = message;
+            fb.clear_data_status = message.clone();
         }
-        self.refresh_settings_page();
+        self.shared.broadcast_settings_changed();
     }
 
     fn run_pending_cookie_logout(self: &Rc<Self>, wv: &Rc<WebTab>) {
         if !self.shared.pending_cookie_logout.take() {
             return;
         }
-        let weak = Rc::downgrade(self);
+        let shared_weak = Rc::downgrade(&self.shared);
         let _ = twitch_account::delete_twitch_cookies(&wv.core_webview(), move |result| {
-            if let Some(ctrl) = weak.upgrade() {
-                ctrl.enqueue(AppEvent::TwitchCookiesCleared {
+            if let Some(shared) = shared_weak.upgrade() {
+                shared.enqueue(AppEvent::TwitchCookiesCleared {
                     result,
                     temp: None,
                 });
@@ -9076,7 +9588,7 @@ impl AppController {
             "clear_data_status": fb.clear_data_status,
             "clear_data_busy": fb.clear_data_busy,
             "read_only": self.shared.cfg.read_only,
-            "twitch_account": self.shared.account.dump_json(),
+            "twitch_account": self.shared.account.dump_json(Some(self.window_id)),
         })
         .to_string()
     }
@@ -9624,5 +10136,51 @@ mod tests {
         // Verify UiCommand::ToggleTabMute carries the target tab id.
         let cmd = UiCommand::ToggleTabMute(42);
         assert!(matches!(cmd, UiCommand::ToggleTabMute(42)));
+    }
+
+    #[test]
+    fn window_registry_tracks_activation_order_and_tab_owner_lookup() {
+        let mut reg: WindowRegistry<Vec<i32>> = WindowRegistry::new();
+        let w1 = reg.alloc_id();
+        let w2 = reg.alloc_id();
+        let w3 = reg.alloc_id();
+        reg.insert(w1, vec![1, 2]);
+        reg.insert(w2, vec![3]);
+        reg.insert(w3, vec![4, 5]);
+        assert_eq!(reg.len(), 3);
+        assert_eq!(reg.last_active_id(), Some(w3));
+
+        reg.mark_active(w1);
+        assert_eq!(reg.last_active_id(), Some(w1));
+
+        // Tab lookup finds whichever window owns the tab now.
+        assert_eq!(reg.find_by(|tabs| tabs.contains(&3)), Some(&vec![3]));
+        assert_eq!(reg.find_by(|tabs| tabs.contains(&5)), Some(&vec![4, 5]));
+        assert_eq!(reg.find_by(|tabs| tabs.contains(&99)), None);
+
+        // Removing the active window falls back to the previous active window (w3, then w2).
+        assert_eq!(reg.remove(w1), Some(vec![1, 2]));
+        assert_eq!(reg.last_active_id(), Some(w3));
+        assert_eq!(reg.remove(w3), Some(vec![4, 5]));
+        assert_eq!(reg.last_active_id(), Some(w2));
+        assert_eq!(reg.remove(w2), Some(vec![3]));
+        assert_eq!(reg.last_active_id(), None);
+        assert_eq!(reg.len(), 0);
+    }
+
+    #[test]
+    fn web_and_twitch_events_expose_tab_id_for_registry_routing() {
+        let w_focus = WebEvent::GotFocus { tab_id: 11 };
+        let w_key = WebEvent::Shortcut {
+            tab_id: 12,
+            action: ShortcutAction::NewTab,
+        };
+        assert_eq!(w_focus.tab_id(), 11);
+        assert_eq!(w_key.tab_id(), 12);
+
+        let t_overlay = TwitchEvent::Overlay(7, crate::player_overlay::OverlayAction::ToggleMute);
+        let t_pause = TwitchEvent::TogglePause;
+        assert_eq!(t_overlay.tab_id(), Some(7));
+        assert_eq!(t_pause.tab_id(), None);
     }
 }

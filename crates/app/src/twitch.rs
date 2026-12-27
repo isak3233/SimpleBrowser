@@ -214,6 +214,49 @@ pub enum TwitchEvent {
     ImageReady(String),
 }
 
+impl TwitchEvent {
+    /// Tab that owns this event when it is tab-scoped; routed by current tab owner in SharedApp.
+    pub fn tab_id(&self) -> Option<i32> {
+        match self {
+            Self::Overlay(tab_id, _)
+            | Self::ChannelLoaded { tab_id, .. }
+            | Self::PlaybackLoaded { tab_id, .. }
+            | Self::PointsLoaded { tab_id, .. }
+            | Self::ClaimDone { tab_id, .. }
+            | Self::WatchReported { tab_id, .. }
+            | Self::BadgesLoaded { tab_id, .. }
+            | Self::EmotesLoaded { tab_id, .. }
+            | Self::HomeLoaded { tab_id, .. }
+            | Self::Chat { tab_id, .. } => Some(*tab_id),
+            Self::SelectQuality(_)
+            | Self::TogglePause
+            | Self::SetVolume(_)
+            | Self::ToggleMute
+            | Self::ToggleFullscreen
+            | Self::OpenAsWeb
+            | Self::Retry
+            | Self::LayoutChanged
+            | Self::ToggleChat
+            | Self::ToggleTheater
+            | Self::OpenGame
+            | Self::RequestEmotePreview(_)
+            | Self::Open(_)
+            | Self::HomeSearch(_)
+            | Self::HomeOpenChannel(_)
+            | Self::HomeRefresh
+            | Self::LoadMore
+            | Self::ImageWanted { .. }
+            | Self::CardSizesChanged
+            | Self::SidebarRowHovered { .. }
+            | Self::SidebarRowUnhovered { .. }
+            | Self::SidebarHoverClear
+            | Self::ClaimPoints
+            | Self::SidebarLoaded { .. }
+            | Self::ImageReady(_) => None,
+        }
+    }
+}
+
 /// What the account needs to know about the visible Twitch page.
 #[derive(Debug, PartialEq, Eq)]
 pub enum AccountView {
@@ -677,6 +720,7 @@ pub type EventPoster = Rc<dyn Fn(TwitchEvent)>;
 type RequestedSize = (u32, u32, ResizeMode);
 
 pub struct TwitchController {
+    window_id: u64,
     ui: Weak<MainWindow>,
     env_muted: bool,
     read_only: bool,
@@ -753,6 +797,7 @@ pub struct TwitchController {
 
 impl TwitchController {
     pub fn new(
+        window_id: u64,
         ui: Weak<MainWindow>,
         env_muted: bool,
         read_only: bool,
@@ -760,6 +805,7 @@ impl TwitchController {
         post_event: EventPoster,
     ) -> Rc<Self> {
         Rc::new(Self {
+            window_id,
             ui,
             env_muted,
             read_only,
@@ -897,11 +943,13 @@ impl TwitchController {
         if self.flush_running.replace(true) {
             return;
         }
-        let this = Rc::clone(self);
+        let weak = Rc::downgrade(self);
         self.flush_timer
             .borrow()
             .start(TimerMode::Repeated, CHAT_FLUSH_INTERVAL, move || {
-                this.on_flush_tick();
+                if let Some(this) = weak.upgrade() {
+                    this.on_flush_tick();
+                }
             });
     }
 
@@ -920,11 +968,13 @@ impl TwitchController {
             s.sanitize();
         }
         self.settings_dirty.set(true);
-        let this = Rc::clone(self);
+        let weak = Rc::downgrade(self);
         self.settings_timer
             .borrow()
             .start(TimerMode::SingleShot, SETTINGS_SAVE_DEBOUNCE, move || {
-                this.flush_settings_now();
+                if let Some(this) = weak.upgrade() {
+                    this.flush_settings_now();
+                }
             });
     }
 
@@ -941,8 +991,9 @@ impl TwitchController {
 
     /// Creates a `Send + Sync` closure forwarding events to the UI thread via `invoke_from_event_loop`.
     fn bg_sender(&self) -> impl Fn(TwitchEvent) + Send + Sync + 'static {
+        let window_id = self.window_id;
         move |ev| {
-            crate::app::post_twitch_event_from_bg(ev);
+            crate::app::post_twitch_event_from_bg(window_id, ev);
         }
     }
 
@@ -5190,7 +5241,8 @@ mod tests {
 
     #[test]
     fn read_only_device_id_is_reused_until_cookies_are_cleared() {
-        let ctrl = TwitchController::new(Weak::default(), false, true, Vec::new(), Rc::new(|_| {}));
+        let ctrl =
+            TwitchController::new(1, Weak::default(), false, true, Vec::new(), Rc::new(|_| {}));
         *ctrl.settings.borrow_mut() = Some(TwitchSettings::default());
         let first = ctrl.install_device_id(false);
         assert!(sb_twitch::is_valid_device_id(&first));
@@ -5203,7 +5255,8 @@ mod tests {
 
     #[test]
     fn per_tab_twitch_mute_only_affects_target_channel() {
-        let ctrl = TwitchController::new(Weak::default(), false, true, Vec::new(), Rc::new(|_| {}));
+        let ctrl =
+            TwitchController::new(1, Weak::default(), false, true, Vec::new(), Rc::new(|_| {}));
         {
             let mut channels = ctrl.channels.borrow_mut();
             let mut ch_a = ChannelTabState::new("channel_a".into(), 1);

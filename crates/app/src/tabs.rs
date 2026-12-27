@@ -1,5 +1,7 @@
+use std::cell::Cell;
 use std::collections::{HashSet, VecDeque};
 use std::hash::Hash;
+use std::rc::Rc;
 
 pub const MAX_CLOSED_HISTORY: usize = 10;
 pub const MAX_TAB_HISTORY: usize = 20;
@@ -371,7 +373,7 @@ pub struct CloseOutcome {
 
 #[derive(Debug)]
 pub struct TabStore {
-    next_id: i32,
+    next_id: Rc<Cell<i32>>,
     tabs: Vec<TabEntry>,
     active_id: i32,
     closed_history: VecDeque<ClosedTab>,
@@ -385,17 +387,22 @@ impl Default for TabStore {
 
 impl TabStore {
     pub fn new() -> Self {
+        Self::with_id_counter(Rc::new(Cell::new(1)))
+    }
+
+    pub fn with_id_counter(next_id: Rc<Cell<i32>>) -> Self {
+        let initial_id = alloc_tab_id(&next_id);
         let initial = TabEntry::new(
-            1,
+            initial_id,
             TabKind::NewTab,
             String::new(),
             "Ny flik".to_string(),
             None,
         );
         Self {
-            next_id: 2,
+            next_id,
             tabs: vec![initial],
-            active_id: 1,
+            active_id: initial_id,
             closed_history: VecDeque::with_capacity(MAX_CLOSED_HISTORY),
         }
     }
@@ -638,10 +645,14 @@ impl TabStore {
     }
 
     fn alloc_id(&mut self) -> i32 {
-        let id = self.next_id;
-        self.next_id = self.next_id.saturating_add(1);
-        id
+        alloc_tab_id(&self.next_id)
     }
+}
+
+fn alloc_tab_id(counter: &Cell<i32>) -> i32 {
+    let id = counter.get().max(1);
+    counter.set(id.saturating_add(1));
+    id
 }
 
 #[cfg(test)]
@@ -1000,5 +1011,26 @@ mod tests {
 
         store.get_mut(tab_a).unwrap().muted = false;
         assert!(!store.get(tab_a).unwrap().muted);
+    }
+
+    #[test]
+    fn shared_id_counter_keeps_tab_ids_unique_across_windows() {
+        let counter = Rc::new(Cell::new(1));
+        let mut w1 = TabStore::with_id_counter(Rc::clone(&counter));
+        let mut w2 = TabStore::with_id_counter(Rc::clone(&counter));
+
+        assert_eq!(w1.active_id(), 1);
+        assert_eq!(w2.active_id(), 2);
+
+        let t3 = w1.open_new_tab(OpenPosition::End, true);
+        let t4 = w2.open_new_tab(OpenPosition::End, true);
+        let out = w2.close_tab(2).unwrap();
+        let out_last = w2.close_tab(t4).unwrap();
+        assert_eq!(out.closed.id, 2);
+        let t5 = out_last.replacement_new_tab.unwrap();
+
+        let ids: HashSet<i32> = [1, 2, t3, t4, t5].into_iter().collect();
+        assert_eq!(ids.len(), 5);
+        assert_eq!((t3, t4, t5), (3, 4, 5));
     }
 }

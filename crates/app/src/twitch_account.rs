@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::rc::{Rc, Weak as RcWeak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -232,6 +232,7 @@ struct PickerEmote {
 }
 
 struct Picker {
+    window_id: u64,
     channel_id: String,
     third_party: EmoteMap,
     all: Vec<PickerEmote>,
@@ -240,6 +241,21 @@ struct Picker {
     query: String,
     visible: (i32, i32),
     with_image: HashSet<usize>,
+}
+
+/// Per-window UI tracking inside [`TwitchAccount`] (kept apart so multiple windows can view
+/// different Twitch pages or channels at the same time).
+#[derive(Default)]
+struct WindowUiState {
+    models_live: bool,
+    sidebar_version: u64,
+    shown: Option<(i32, String)>,
+}
+
+struct WindowTarget {
+    id: u64,
+    ui: Weak<MainWindow>,
+    twitch: RcWeak<TwitchController>,
 }
 
 /// A follow or unfollow that has been asked for.
@@ -266,8 +282,6 @@ struct Inner {
     /// `None` until read from disk.
     client_override: Option<Option<String>>,
     had_tabs: bool,
-    /// Whether the models hold images, which they do only while a Twitch page is visible.
-    models_live: bool,
     checking: bool,
     next_check: Instant,
 
@@ -278,7 +292,6 @@ struct Inner {
     next_followed: Option<Instant>,
     /// Bumped when what the sidebar and the Following view show changes.
     version: u64,
-    sidebar_version: u64,
 
     following: HashMap<String, (bool, Instant)>,
     following_busy: HashSet<String>,
@@ -287,8 +300,8 @@ struct Inner {
     /// Channel id and when.
     follow_failed: Option<(String, Instant)>,
 
-    /// The channel page the chat box belongs to: tab and channel id.
-    shown: Option<(i32, String)>,
+    /// Per-window live view / sidebar version / shown channel state.
+    window_ui: HashMap<u64, WindowUiState>,
     drafts: HashMap<String, Draft>,
     /// Channel id of the message being sent; one at a time.
     sending: Option<String>,
@@ -307,7 +320,6 @@ impl Inner {
             notice: String::new(),
             client_override: None,
             had_tabs: false,
-            models_live: false,
             checking: false,
             next_check: Instant::now(),
             followed: Vec::new(),
@@ -316,12 +328,11 @@ impl Inner {
             followed_error: String::new(),
             next_followed: None,
             version: 1,
-            sidebar_version: 0,
             following: HashMap::new(),
             following_busy: HashSet::new(),
             follow_jobs: HashMap::new(),
             follow_failed: None,
-            shown: None,
+            window_ui: HashMap::new(),
             drafts: HashMap::new(),
             sending: None,
             picker: None,
@@ -346,8 +357,7 @@ impl Inner {
 }
 
 pub struct TwitchAccount {
-    ui: Weak<MainWindow>,
-    twitch: Rc<TwitchController>,
+    windows: RefCell<Vec<WindowTarget>>,
     data_dir: PathBuf,
     file: PathBuf,
     web_file: PathBuf,
@@ -505,9 +515,9 @@ pub fn take_redirect(tab_id: i32, url: &mut String) -> bool {
 }
 
 /// The callbacks of the Twitch UI and the settings page that belong to the account.
-pub fn wire_ui(ui: &MainWindow) {
+pub fn wire_ui(ui: &MainWindow, window_id: u64) {
     use AccountEvent as E;
-    let post = crate::app::post_account_event_from_bg;
+    let post = move |ev| crate::app::post_account_event_from_ui(window_id, ev);
 
     let shell = ui.global::<TwitchShell>();
     shell.on_login(move || post(E::Login));
@@ -536,12 +546,7 @@ pub fn wire_ui(ui: &MainWindow) {
 impl TwitchAccount {
     /// Reads nothing: the saved login is loaded when the first Twitch tab (or the settings
     /// page) is opened.
-    pub fn new(
-        ui: Weak<MainWindow>,
-        twitch: Rc<TwitchController>,
-        data_dir: PathBuf,
-        read_only: bool,
-    ) -> Rc<Self> {
+    pub fn new(data_dir: PathBuf, read_only: bool) -> Rc<Self> {
         let test = std::env::var(TEST_SERVER_VAR)
             .ok()
             .and_then(|origin| Endpoints::loopback(origin.trim()));
@@ -555,12 +560,8 @@ impl TwitchAccount {
         } else {
             "twitch_web.bin"
         });
-        twitch.set_account_image_sink(Box::new(|| {
-            crate::app::post_account_event_from_bg(AccountEvent::ImagesReady);
-        }));
         Rc::new(Self {
-            ui,
-            twitch,
+            windows: RefCell::new(Vec::new()),
             data_dir,
             file,
             web_file,
@@ -570,6 +571,80 @@ impl TwitchAccount {
             sidebar: Rc::new(VecModel::default()),
             emotes: Rc::new(VecModel::default()),
         })
+    }
+
+    pub fn register_window(
+        &self,
+        id: u64,
+        ui: Weak<MainWindow>,
+        twitch: RcWeak<TwitchController>,
+    ) {
+        if let Some(t) = twitch.upgrade() {
+            t.set_account_image_sink(Box::new(|| {
+                crate::app::post_account_event_from_bg(AccountEvent::ImagesReady);
+            }));
+            let web_auth = self.inner.borrow().web.as_ref().map(|w| {
+                let device_id = w.device_id.as_ref().map(|d| d.expose().to_string());
+                (w.token.clone(), w.user_id.clone(), device_id)
+            });
+            if web_auth.is_some() {
+                t.set_web_auth(web_auth);
+            }
+        }
+        self.windows.borrow_mut().push(WindowTarget {
+            id,
+            ui: ui.clone(),
+            twitch,
+        });
+        if let Some(ui) = ui.upgrade() {
+            self.show_settings_state_for(&ui);
+        }
+    }
+
+    pub fn unregister_window(&self, id: u64) {
+        self.windows.borrow_mut().retain(|w| w.id != id);
+        let close_picker = {
+            let mut i = self.inner.borrow_mut();
+            i.window_ui.remove(&id);
+            i.picker.as_ref().is_some_and(|p| p.window_id == id)
+        };
+        if close_picker {
+            self.close_picker();
+        }
+    }
+
+    fn live_windows(&self) -> Vec<(u64, MainWindow, Rc<TwitchController>)> {
+        self.windows
+            .borrow()
+            .iter()
+            .filter_map(|w| Some((w.id, w.ui.upgrade()?, w.twitch.upgrade()?)))
+            .collect()
+    }
+
+    fn live_window(&self, window_id: Option<u64>) -> Option<(u64, MainWindow, Rc<TwitchController>)> {
+        let mut windows = self.live_windows();
+        if let Some(id) = window_id
+            && let Some(pos) = windows.iter().position(|(wid, _, _)| *wid == id)
+        {
+            return Some(windows.swap_remove(pos));
+        }
+        windows.into_iter().next()
+    }
+
+    fn any_live_models(&self) -> bool {
+        self.inner.borrow().window_ui.values().any(|s| s.models_live)
+    }
+
+    fn has_any_integrity(&self) -> bool {
+        self.live_windows()
+            .into_iter()
+            .any(|(_, _, t)| t.has_integrity())
+    }
+
+    fn any_client(&self) -> Option<sb_twitch::TwitchClient> {
+        self.live_windows()
+            .into_iter()
+            .find_map(|(_, _, t)| t.client())
     }
 
     fn client_id_file(&self) -> PathBuf {
@@ -593,21 +668,26 @@ impl TwitchAccount {
     // Events
     // -----------------------------------------------------------------------
 
-    /// `active_tab` is the id of the tab the user is looking at.
-    pub fn handle(&self, event: AccountEvent, active_tab: i32) -> Vec<AccountAction> {
+    /// `active_tab` is the id of the tab the user is looking at in `window_id`.
+    pub fn handle(
+        &self,
+        event: AccountEvent,
+        window_id: Option<u64>,
+        active_tab: i32,
+    ) -> Vec<AccountAction> {
         use AccountEvent as E;
         let mut actions = Vec::new();
         match event {
-            E::Login => actions = self.login(active_tab, false),
+            E::Login => actions = self.login(window_id, active_tab, false),
             E::ConnectWeb => self.connect_web(&mut actions),
             E::WebCookies { epoch, session } => {
-                self.web_cookies(epoch, session, active_tab, &mut actions)
+                self.web_cookies(epoch, session, window_id, active_tab, &mut actions)
             }
             E::WebChecked { epoch, result } => {
-                self.web_checked(epoch, result, active_tab, &mut actions)
+                self.web_checked(epoch, result, window_id, active_tab, &mut actions)
             }
             E::WebAuthRejected => self.web_rejected(),
-            E::ToggleFollowing => self.toggle_following(&mut actions),
+            E::ToggleFollowing => self.toggle_following(window_id, &mut actions),
             E::IntegrityDone { ok } => self.integrity_done(ok),
             E::FollowDone {
                 epoch,
@@ -631,10 +711,10 @@ impl TwitchAccount {
                 actions.push(AccountAction::ClearTwitchCookies);
             }
             E::SaveClientId(raw) => self.save_client_id(&raw),
-            E::SendChat(text) => self.send_chat(text),
-            E::BeginReply(id) => self.begin_reply(&id),
-            E::CancelReply => self.cancel_reply(),
-            E::EmotePicker(true) => self.open_picker(),
+            E::SendChat(text) => self.send_chat(window_id, text),
+            E::BeginReply(id) => self.begin_reply(window_id, &id),
+            E::CancelReply => self.cancel_reply(window_id),
+            E::EmotePicker(true) => self.open_picker(window_id),
             E::EmotePicker(false) => self.close_picker(),
             E::EmoteSearch(query) => self.search_emotes(query),
             E::EmotesVisible(first, last) => {
@@ -643,7 +723,7 @@ impl TwitchAccount {
                 }
                 self.load_emote_images();
             }
-            E::Script(command) => actions = self.script(&command, active_tab),
+            E::Script(command) => actions = self.script(&command, window_id, active_tab),
             E::Redirect => self.redirect(&mut actions),
             E::LoginTabGone(tab_id) => self.login_tab_gone(tab_id),
             E::ImagesReady => self.load_images(),
@@ -683,7 +763,8 @@ impl TwitchAccount {
     /// changed; called after events and once a second.
     pub fn sync(&self) {
         self.expire_old_flow();
-        let has_tabs = self.twitch.has_any_tabs();
+        let windows = self.live_windows();
+        let has_tabs = windows.iter().any(|(_, _, t)| t.has_any_tabs());
         let had_tabs = std::mem::replace(&mut self.inner.borrow_mut().had_tabs, has_tabs);
         if !has_tabs {
             if had_tabs {
@@ -698,12 +779,21 @@ impl TwitchAccount {
                 _ => self.inner.borrow_mut().next_check = Instant::now(),
             }
         }
-        let view = self.twitch.account_view();
-        self.refresh_if_due(&view);
-        self.apply(&view);
+        let views: Vec<(u64, MainWindow, Rc<TwitchController>, AccountView)> = windows
+            .into_iter()
+            .map(|(id, ui, t)| {
+                let view = t.account_view();
+                (id, ui, t, view)
+            })
+            .collect();
+        let any_visible = views.iter().any(|(_, _, _, v)| *v != AccountView::None);
+        self.refresh_if_due(any_visible);
+        for (id, ui, twitch, view) in &views {
+            self.apply(*id, ui, twitch, view);
+        }
     }
 
-    fn refresh_if_due(&self, view: &AccountView) {
+    fn refresh_if_due(&self, any_visible: bool) {
         let now = Instant::now();
         let check = {
             let i = self.inner.borrow();
@@ -712,7 +802,7 @@ impl TwitchAccount {
         if check {
             self.check();
         }
-        if *view == AccountView::None {
+        if !any_visible {
             return;
         }
         let fetch = {
@@ -862,7 +952,11 @@ impl TwitchAccount {
         self.delete_file();
         self.forget_web();
         self.close_picker();
-        if self.twitch.account_view() != AccountView::None {
+        if self
+            .live_windows()
+            .iter()
+            .any(|(_, _, t)| t.account_view() != AccountView::None)
+        {
             self.panel(TwitchLoginState::Error, MSG_EXPIRED);
         }
         self.set_notice(MSG_EXPIRED);
@@ -910,10 +1004,12 @@ impl TwitchAccount {
             i.follow_jobs.clear();
             i.follow_failed = None;
         }
-        self.twitch.set_web_auth(web.as_ref().map(|w| {
-            let device_id = w.device_id.as_ref().map(|d| d.expose().to_string());
-            (w.token.clone(), w.user_id.clone(), device_id)
-        }));
+        for (_, _, twitch) in self.live_windows() {
+            twitch.set_web_auth(web.as_ref().map(|w| {
+                let device_id = w.device_id.as_ref().map(|d| d.expose().to_string());
+                (w.token.clone(), w.user_id.clone(), device_id)
+            }));
+        }
         self.inner.borrow_mut().web = web;
         self.show_settings_state();
     }
@@ -955,6 +1051,7 @@ impl TwitchAccount {
         &self,
         epoch: u64,
         cookies: Option<WebCookies>,
+        window_id: Option<u64>,
         active_tab: i32,
         actions: &mut Vec<AccountAction>,
     ) {
@@ -973,7 +1070,7 @@ impl TwitchAccount {
                     result: check_web_session(&endpoints, cookies, &user_id),
                 });
             }
-            None => self.no_web_session(active_tab, actions),
+            None => self.no_web_session(window_id, active_tab, actions),
         }
     }
 
@@ -981,6 +1078,7 @@ impl TwitchAccount {
         &self,
         epoch: u64,
         result: Result<WebSaved, WebRefused>,
+        window_id: Option<u64>,
         active_tab: i32,
         actions: &mut Vec<AccountAction>,
     ) {
@@ -1006,7 +1104,7 @@ impl TwitchAccount {
                     self.set_notice("");
                 }
             }
-            Err(WebRefused::Invalid) => self.no_web_session(active_tab, actions),
+            Err(WebRefused::Invalid) => self.no_web_session(window_id, active_tab, actions),
             Err(refused) => {
                 self.inner.borrow_mut().web_connect = false;
                 self.set_notice(match refused {
@@ -1018,9 +1116,14 @@ impl TwitchAccount {
     }
 
     /// twitch.tv is not logged in. If the user asked for the connection, logging in makes it so.
-    fn no_web_session(&self, active_tab: i32, actions: &mut Vec<AccountAction>) {
+    fn no_web_session(
+        &self,
+        window_id: Option<u64>,
+        active_tab: i32,
+        actions: &mut Vec<AccountAction>,
+    ) {
         if std::mem::take(&mut self.inner.borrow_mut().web_connect) {
-            actions.extend(self.login(active_tab, true));
+            actions.extend(self.login(window_id, active_tab, true));
         } else {
             self.set_notice(MSG_WEB_MISSING);
         }
@@ -1054,15 +1157,13 @@ impl TwitchAccount {
             i.follow_failed = None;
             i.drafts = HashMap::new();
             i.picker = None;
-            i.shown = None;
+            i.window_ui.clear();
             i.version += 1;
-            i.sidebar_version = 0;
-            i.models_live = false;
         }
         self.sidebar.set_vec(Vec::new());
         self.emotes.set_vec(Vec::new());
-        self.twitch.set_account_images(HashSet::new());
-        if let Some(ui) = self.ui.upgrade() {
+        for (_, ui, twitch) in self.live_windows() {
+            twitch.set_account_images(HashSet::new());
             let shell = ui.global::<TwitchShell>();
             shell.set_user_avatar(Image::default());
             shell.set_has_user_avatar(false);
@@ -1080,7 +1181,7 @@ impl TwitchAccount {
     // -----------------------------------------------------------------------
 
     /// `relink`: go through the login although logged in, to get twitch.tv logged in too.
-    fn login(&self, origin: i32, relink: bool) -> Vec<AccountAction> {
+    fn login(&self, window_id: Option<u64>, origin: i32, relink: bool) -> Vec<AccountAction> {
         {
             let i = self.inner.borrow();
             if i.session.is_some() && !relink {
@@ -1098,7 +1199,9 @@ impl TwitchAccount {
                 }
             }
         }
-        let from_twitch = self.twitch.account_view() != AccountView::None;
+        let from_twitch = self
+            .live_window(window_id)
+            .is_some_and(|(_, _, t)| t.account_view() != AccountView::None);
         let Some(state) = twitch_login::random_state() else {
             self.fail(from_twitch, "Windows kunde inte ge slumptal för inloggningen.");
             return Vec::new();
@@ -1308,19 +1411,16 @@ impl TwitchAccount {
     pub fn show_settings(&self) {
         self.read();
         let id = self.client_override().unwrap_or_default();
-        if let Some(ui) = self.ui.upgrade() {
+        for (_, ui, _) in self.live_windows() {
             ui.set_twitch_section_visible(true);
             if ui.get_twitch_client_id().is_empty() {
-                ui.set_twitch_client_id(id.into());
+                ui.set_twitch_client_id(id.as_str().into());
             }
         }
         self.show_settings_state();
     }
 
-    fn show_settings_state(&self) {
-        let Some(ui) = self.ui.upgrade() else {
-            return;
-        };
+    fn show_settings_state_for(&self, ui: &MainWindow) {
         let i = self.inner.borrow();
         let user = i
             .session
@@ -1329,6 +1429,12 @@ impl TwitchAccount {
         ui.set_twitch_user(user.into());
         ui.set_twitch_web(i.web.is_some());
         ui.set_twitch_status(i.notice.as_str().into());
+    }
+
+    fn show_settings_state(&self) {
+        for (_, ui, _) in self.live_windows() {
+            self.show_settings_state_for(&ui);
+        }
     }
 
     fn set_notice(&self, notice: &str) {
@@ -1360,7 +1466,7 @@ impl TwitchAccount {
                 return;
             }
         }
-        if let Some(ui) = self.ui.upgrade() {
+        for (_, ui, _) in self.live_windows() {
             ui.set_twitch_client_id(new.clone().unwrap_or_default().into());
         }
         let notice = if new.is_some() {
@@ -1387,17 +1493,14 @@ impl TwitchAccount {
     // -----------------------------------------------------------------------
 
     fn panel(&self, state: TwitchLoginState, message: &str) {
-        if let Some(ui) = self.ui.upgrade() {
+        for (_, ui, _) in self.live_windows() {
             let login = ui.global::<TwitchLogin>();
             login.set_message(message.into());
             login.set_state(state);
         }
     }
 
-    fn apply(&self, view: &AccountView) {
-        let Some(ui) = self.ui.upgrade() else {
-            return;
-        };
+    fn apply(&self, window_id: u64, ui: &MainWindow, twitch: &TwitchController, view: &AccountView) {
         let shell = ui.global::<TwitchShell>();
         let (name, logged_in) = {
             let i = self.inner.borrow();
@@ -1413,24 +1516,34 @@ impl TwitchAccount {
         }
 
         let visible = *view != AccountView::None;
-        let was_live = std::mem::replace(&mut self.inner.borrow_mut().models_live, visible);
+        let was_live = {
+            let mut i = self.inner.borrow_mut();
+            let ws = i.window_ui.entry(window_id).or_default();
+            std::mem::replace(&mut ws.models_live, visible)
+        };
         if !visible {
             if was_live {
                 // Hidden Twitch tabs hold no images.
-                self.switch_channel(&ui, None);
-                self.inner.borrow_mut().sidebar_version = 0;
-                self.sidebar.set_vec(Vec::new());
+                self.switch_channel(window_id, ui, None);
+                if let Some(ws) = self.inner.borrow_mut().window_ui.get_mut(&window_id) {
+                    ws.sidebar_version = 0;
+                }
+                if !self.any_live_models() {
+                    self.sidebar.set_vec(Vec::new());
+                }
                 shell.set_has_user_avatar(false);
                 shell.set_user_avatar(Image::default());
-                self.twitch.set_account_images(HashSet::new());
+                twitch.set_account_images(HashSet::new());
             }
             return;
         }
 
         let rebuild = {
             let mut i = self.inner.borrow_mut();
-            let changed = i.sidebar_version != i.version;
-            i.sidebar_version = i.version;
+            let version = i.version;
+            let ws = i.window_ui.entry(window_id).or_default();
+            let changed = ws.sidebar_version != version;
+            ws.sidebar_version = version;
             changed
         };
         if rebuild || !was_live {
@@ -1450,7 +1563,7 @@ impl TwitchAccount {
                         i.next_followed = None;
                     }
                 }
-                self.feed_following(version);
+                self.feed_following(twitch, version);
             }
         }
 
@@ -1460,15 +1573,21 @@ impl TwitchAccount {
             }
             _ => None,
         };
-        if self.inner.borrow().shown != channel {
-            self.switch_channel(&ui, channel.clone());
+        let prev_shown = self
+            .inner
+            .borrow()
+            .window_ui
+            .get(&window_id)
+            .and_then(|ws| ws.shown.clone());
+        if prev_shown != channel {
+            self.switch_channel(window_id, ui, channel.clone());
         }
         let chat = ui.global::<TwitchChannel>();
         chat.set_chat_can_send(logged_in && channel.is_some());
-        self.show_following(&chat, channel.map(|(_, id)| id));
+        self.show_following(window_id, &chat, channel.map(|(_, id)| id));
     }
 
-    fn feed_following(&self, version: u64) {
+    fn feed_following(&self, twitch: &TwitchController, version: u64) {
         let (cards, loading, message) = {
             let i = self.inner.borrow();
             match &i.session {
@@ -1488,7 +1607,7 @@ impl TwitchAccount {
                 None => (Vec::new(), i.stored != Stored::Read, String::new()),
             }
         };
-        self.twitch.feed_following(&cards, loading, &message, version);
+        twitch.feed_following(&cards, loading, &message, version);
     }
 
     fn rebuild_sidebar(&self, shell: &TwitchShell<'_>) {
@@ -1531,10 +1650,21 @@ impl TwitchAccount {
 
     /// Asks for the images that are still missing, and tells the image cache what to keep.
     fn load_images(&self) {
-        if !self.inner.borrow().models_live {
+        if !self.any_live_models() {
             return;
         }
-        let Some(ui) = self.ui.upgrade() else {
+        let windows: Vec<(u64, MainWindow, Rc<TwitchController>)> = self
+            .live_windows()
+            .into_iter()
+            .filter(|(id, _, _)| {
+                self.inner
+                    .borrow()
+                    .window_ui
+                    .get(id)
+                    .is_some_and(|ws| ws.models_live)
+            })
+            .collect();
+        let Some((_, _, first_twitch)) = windows.first() else {
             return;
         };
         let (avatars, user_avatar) = {
@@ -1555,20 +1685,22 @@ impl TwitchAccount {
                 continue;
             };
             if !row.has_avatar
-                && let Some(image) = self.twitch.sidebar_avatar_image(url)
+                && let Some(image) = first_twitch.sidebar_avatar_image(url)
             {
                 row.avatar = image;
                 row.has_avatar = true;
                 self.sidebar.set_row_data(idx, row);
             }
         }
-        let shell = ui.global::<TwitchShell>();
-        if !shell.get_has_user_avatar()
-            && let Some(url) = user_avatar
-            && let Some(image) = self.twitch.sidebar_avatar_image(&url)
-        {
-            shell.set_user_avatar(image);
-            shell.set_has_user_avatar(true);
+        for (_, ui, twitch) in &windows {
+            let shell = ui.global::<TwitchShell>();
+            if !shell.get_has_user_avatar()
+                && let Some(url) = &user_avatar
+                && let Some(image) = twitch.sidebar_avatar_image(url)
+            {
+                shell.set_user_avatar(image);
+                shell.set_has_user_avatar(true);
+            }
         }
         self.load_emote_images();
     }
@@ -1591,7 +1723,15 @@ impl TwitchAccount {
             );
         }
         drop(i);
-        self.twitch.set_account_images(keep);
+        for (id, _, twitch) in self.live_windows() {
+            let live = self
+                .inner
+                .borrow()
+                .window_ui
+                .get(&id)
+                .is_some_and(|ws| ws.models_live);
+            twitch.set_account_images(if live { keep.clone() } else { HashSet::new() });
+        }
     }
 
     fn followed(&self, epoch: u64, result: Result<Vec<StreamCard>, HelixError>) {
@@ -1631,7 +1771,12 @@ impl TwitchAccount {
         }
     }
 
-    fn show_following(&self, chat: &TwitchChannel<'_>, channel_id: Option<String>) {
+    fn show_following(
+        &self,
+        window_id: u64,
+        chat: &TwitchChannel<'_>,
+        channel_id: Option<String>,
+    ) {
         let (known, toggle, busy, failed, job) = {
             let mut i = self.inner.borrow_mut();
             let Some(channel_id) = channel_id else {
@@ -1643,11 +1788,15 @@ impl TwitchAccount {
                 chat.set_follow_error(SharedString::default());
                 return;
             };
+            let models_live = i
+                .window_ui
+                .get(&window_id)
+                .is_some_and(|ws| ws.models_live);
             let known = i.following.get(&channel_id).copied();
             let due = known.is_none_or(|(_, at)| at.elapsed() >= FOLLOWING_EVERY)
                 && !i.following_busy.contains(&channel_id);
             let job = match &i.session {
-                Some(s) if due && i.models_live => {
+                Some(s) if due && models_live => {
                     let helix = s.helix.clone();
                     let epoch = i.epoch;
                     i.following_busy.insert(channel_id.clone());
@@ -1655,7 +1804,10 @@ impl TwitchAccount {
                 }
                 _ => None,
             };
-            let shown = i.shown.as_ref().map(|(_, id)| id.clone());
+            let shown = i
+                .window_ui
+                .get(&window_id)
+                .and_then(|ws| ws.shown.as_ref().map(|(_, id)| id.clone()));
             let toggle = known.is_some() && i.web.is_some();
             let busy = shown.as_ref().is_some_and(|id| i.follow_jobs.contains_key(id));
             let failed = i.follow_failed.as_ref().is_some_and(|(id, at)| {
@@ -1681,11 +1833,20 @@ impl TwitchAccount {
     // Following as the web session
     // -----------------------------------------------------------------------
 
-    fn toggle_following(&self, actions: &mut Vec<AccountAction>) {
-        let Some((tab_id, channel_id)) = self.inner.borrow().shown.clone() else {
+    fn toggle_following(&self, window_id: Option<u64>, actions: &mut Vec<AccountAction>) {
+        let Some((wid, _, twitch)) = self.live_window(window_id) else {
             return;
         };
-        let Some(login) = self.twitch.channel_login(tab_id) else {
+        let Some((tab_id, channel_id)) = self
+            .inner
+            .borrow()
+            .window_ui
+            .get(&wid)
+            .and_then(|ws| ws.shown.clone())
+        else {
+            return;
+        };
+        let Some(login) = twitch.channel_login(tab_id) else {
             return;
         };
         {
@@ -1707,8 +1868,10 @@ impl TwitchAccount {
                 },
             );
         }
-        self.twitch.set_following_busy(&channel_id, true);
-        if self.twitch.has_integrity() {
+        for (_, _, t) in self.live_windows() {
+            t.set_following_busy(&channel_id, true);
+        }
+        if self.has_any_integrity() {
             self.send_follow(&channel_id);
         } else {
             self.ask_integrity(&channel_id, actions);
@@ -1724,7 +1887,7 @@ impl TwitchAccount {
     }
 
     fn send_follow(&self, channel_id: &str) {
-        let client = self.twitch.client();
+        let client = self.any_client();
         let job = {
             let mut i = self.inner.borrow_mut();
             let epoch = i.epoch;
@@ -1758,7 +1921,7 @@ impl TwitchAccount {
             .map(|(id, _)| id.clone())
             .collect();
         for channel_id in waiting {
-            if ok && self.twitch.has_integrity() {
+            if ok && self.has_any_integrity() {
                 if let Some(job) = self.inner.borrow_mut().follow_jobs.get_mut(&channel_id) {
                     job.fresh = true;
                 }
@@ -1785,7 +1948,9 @@ impl TwitchAccount {
                 i.follow_failed = Some((channel_id.to_string(), Instant::now()));
             }
         }
-        self.twitch.set_following_busy(channel_id, false);
+        for (_, _, t) in self.live_windows() {
+            t.set_following_busy(channel_id, false);
+        }
     }
 
     fn follow_done(
@@ -1809,7 +1974,9 @@ impl TwitchAccount {
                 self.web_rejected();
             }
             Err(WebError::IntegrityRequired) => {
-                self.twitch.forget_integrity();
+                for (_, _, t) in self.live_windows() {
+                    t.forget_integrity();
+                }
                 if fresh {
                     self.end_follow(&channel_id, false);
                 } else {
@@ -1853,18 +2020,32 @@ impl TwitchAccount {
     // -----------------------------------------------------------------------
 
     /// Puts the chat box of the previous channel away and brings out the new one's.
-    fn switch_channel(&self, ui: &MainWindow, to: Option<(i32, String)>) {
+    fn switch_channel(&self, window_id: u64, ui: &MainWindow, to: Option<(i32, String)>) {
         let chat = ui.global::<TwitchChannel>();
-        self.close_picker();
+        if self
+            .inner
+            .borrow()
+            .picker
+            .as_ref()
+            .is_some_and(|p| p.window_id == window_id)
+        {
+            self.close_picker();
+        }
         let mut i = self.inner.borrow_mut();
-        if let Some((_, old)) = i.shown.take() {
+        let old = i
+            .window_ui
+            .entry(window_id)
+            .or_default()
+            .shown
+            .take();
+        if let Some((_, old)) = old {
             let input = chat.get_chat_input().to_string();
             let error = chat.get_chat_error().to_string();
             let draft = i.drafts.entry(old).or_default();
             draft.input = input;
             draft.error = error;
         }
-        i.shown = to.clone();
+        i.window_ui.entry(window_id).or_default().shown = to.clone();
         let (input, reply, error, sending) = match &to {
             Some((_, id)) => {
                 let draft = i.drafts.entry(id.clone()).or_default();
@@ -1882,10 +2063,17 @@ impl TwitchAccount {
         chat.set_reply_text(text.into());
     }
 
-    fn send_chat(&self, text: String) {
+    fn send_chat(&self, window_id: Option<u64>, text: String) {
+        let Some((wid, ui, _)) = self.live_window(window_id) else {
+            return;
+        };
         let job = {
             let mut i = self.inner.borrow_mut();
-            let Some((_, channel_id)) = i.shown.clone() else {
+            let Some((_, channel_id)) = i
+                .window_ui
+                .get(&wid)
+                .and_then(|ws| ws.shown.clone())
+            else {
                 return;
             };
             if i.sending.is_some() || text.trim().is_empty() {
@@ -1901,11 +2089,9 @@ impl TwitchAccount {
             i.sending = Some(channel_id.clone());
             (helix, i.epoch, channel_id, reply)
         };
-        if let Some(ui) = self.ui.upgrade() {
-            let chat = ui.global::<TwitchChannel>();
-            chat.set_chat_error(SharedString::default());
-            chat.set_chat_sending(true);
-        }
+        let chat = ui.global::<TwitchChannel>();
+        chat.set_chat_error(SharedString::default());
+        chat.set_chat_sending(true);
         let (helix, epoch, channel_id, reply) = job;
         spawn_worker(move || AccountEvent::Sent {
             epoch,
@@ -1916,21 +2102,19 @@ impl TwitchAccount {
     }
 
     fn sent(&self, epoch: u64, channel_id: &str, text: &str, result: Result<(), SendError>) {
-        let current = {
+        let affected_windows: Vec<u64> = {
             let mut i = self.inner.borrow_mut();
             if epoch != i.epoch {
                 return;
             }
             i.sending = None;
-            i.shown.as_ref().is_some_and(|(_, id)| id == channel_id)
+            i.window_ui
+                .iter()
+                .filter(|(_, ws)| ws.shown.as_ref().is_some_and(|(_, id)| id == channel_id))
+                .map(|(&wid, _)| wid)
+                .collect()
         };
         let expired = matches!(result, Err(SendError::Helix(HelixError::LoginRequired)));
-        let ui = self.ui.upgrade();
-        let chat = ui.as_ref().map(|ui| ui.global::<TwitchChannel>());
-        // The message itself comes back through the anonymous chat connection.
-        if current && let Some(chat) = &chat {
-            chat.set_chat_sending(false);
-        }
         {
             let mut i = self.inner.borrow_mut();
             let draft = i.drafts.entry(channel_id.to_string()).or_default();
@@ -1945,7 +2129,13 @@ impl TwitchAccount {
                 Err(err) => draft.error = err.user_message_sv(),
             }
         }
-        if current && let Some(chat) = &chat {
+        // The message itself comes back through the anonymous chat connection.
+        for (wid, ui, _) in self.live_windows() {
+            if !affected_windows.contains(&wid) {
+                continue;
+            }
+            let chat = ui.global::<TwitchChannel>();
+            chat.set_chat_sending(false);
             match &result {
                 Ok(()) => {
                     if chat.get_chat_input().as_str() == text {
@@ -1962,18 +2152,25 @@ impl TwitchAccount {
         }
     }
 
-    fn begin_reply(&self, message_id: &str) {
-        let Some((tab_id, channel_id)) = self.inner.borrow().shown.clone() else {
+    fn begin_reply(&self, window_id: Option<u64>, message_id: &str) {
+        let Some((wid, ui, twitch)) = self.live_window(window_id) else {
             return;
         };
-        let Some((name, text)) = self.twitch.reply_preview(tab_id, message_id) else {
+        let Some((tab_id, channel_id)) = self
+            .inner
+            .borrow()
+            .window_ui
+            .get(&wid)
+            .and_then(|ws| ws.shown.clone())
+        else {
             return;
         };
-        if let Some(ui) = self.ui.upgrade() {
-            let chat = ui.global::<TwitchChannel>();
-            chat.set_reply_name(name.as_str().into());
-            chat.set_reply_text(text.as_str().into());
-        }
+        let Some((name, text)) = twitch.reply_preview(tab_id, message_id) else {
+            return;
+        };
+        let chat = ui.global::<TwitchChannel>();
+        chat.set_reply_name(name.as_str().into());
+        chat.set_reply_text(text.as_str().into());
         self.inner
             .borrow_mut()
             .drafts
@@ -1982,38 +2179,59 @@ impl TwitchAccount {
             .reply = Some((message_id.to_string(), name, text));
     }
 
-    fn cancel_reply(&self) {
+    fn cancel_reply(&self, window_id: Option<u64>) {
+        let Some((wid, ui, _)) = self.live_window(window_id) else {
+            return;
+        };
         {
             let mut i = self.inner.borrow_mut();
-            if let Some((_, channel_id)) = i.shown.clone() {
+            if let Some((_, channel_id)) = i
+                .window_ui
+                .get(&wid)
+                .and_then(|ws| ws.shown.clone())
+            {
                 i.drafts.entry(channel_id).or_default().reply = None;
             }
         }
-        if let Some(ui) = self.ui.upgrade() {
-            let chat = ui.global::<TwitchChannel>();
-            chat.set_reply_name(SharedString::default());
-            chat.set_reply_text(SharedString::default());
-        }
+        let chat = ui.global::<TwitchChannel>();
+        chat.set_reply_name(SharedString::default());
+        chat.set_reply_text(SharedString::default());
     }
 
     // -----------------------------------------------------------------------
     // Emote picker
     // -----------------------------------------------------------------------
 
-    fn open_picker(&self) {
-        let Some(ui) = self.ui.upgrade() else {
+    fn open_picker(&self, window_id: Option<u64>) {
+        let Some((wid, ui, twitch)) = self.live_window(window_id) else {
             return;
         };
-        let Some((tab_id, channel_id)) = self.inner.borrow().shown.clone() else {
+        let Some((tab_id, channel_id)) = self
+            .inner
+            .borrow()
+            .window_ui
+            .get(&wid)
+            .and_then(|ws| ws.shown.clone())
+        else {
             return;
         };
-        let third_party = self.twitch.third_party_emotes(tab_id);
+        if self
+            .inner
+            .borrow()
+            .picker
+            .as_ref()
+            .is_some_and(|p| p.window_id != wid)
+        {
+            self.close_picker();
+        }
+        let third_party = twitch.third_party_emotes(tab_id);
         let (helix, epoch) = {
             let mut i = self.inner.borrow_mut();
             let Some(helix) = i.session.as_ref().map(|s| s.helix.clone()) else {
                 return;
             };
             i.picker = Some(Picker {
+                window_id: wid,
                 channel_id: channel_id.clone(),
                 all: picker_list(&channel_id, &[], &third_party),
                 third_party,
@@ -2036,14 +2254,16 @@ impl TwitchAccount {
     }
 
     fn close_picker(&self) {
-        let was_open = self.inner.borrow_mut().picker.take().is_some();
-        if let Some(ui) = self.ui.upgrade() {
+        let picker = self.inner.borrow_mut().picker.take();
+        for (_, ui, _) in self.live_windows() {
             ui.global::<TwitchChannel>().set_emote_picker_open(false);
         }
-        if was_open {
+        if picker.is_some() {
             self.emotes.set_vec(Vec::new());
             self.keep_images();
-            self.twitch.drop_unused_images();
+            for (_, _, twitch) in self.live_windows() {
+                twitch.drop_unused_images();
+            }
         }
     }
 
@@ -2070,7 +2290,8 @@ impl TwitchAccount {
             }
             Err(HelixError::LoginRequired) => self.expire(),
             Err(err) => {
-                if let Some(ui) = self.ui.upgrade() {
+                let wid = self.inner.borrow().picker.as_ref().map(|p| p.window_id);
+                if let Some((_, ui, _)) = self.live_window(wid) {
                     ui.global::<TwitchChannel>()
                         .set_chat_error(err.user_message_sv().into());
                 }
@@ -2087,7 +2308,8 @@ impl TwitchAccount {
 
     /// The model rows for the current search and group, without images yet.
     fn fill_picker(&self) {
-        let Some(ui) = self.ui.upgrade() else {
+        let wid = self.inner.borrow().picker.as_ref().map(|p| p.window_id);
+        let Some((_, ui, _)) = self.live_window(wid) else {
             return;
         };
         let group = ui.global::<TwitchChannel>().get_emote_group();
@@ -2113,7 +2335,7 @@ impl TwitchAccount {
 
     /// Images only for the tiles that can be seen; the others are let go.
     fn load_emote_images(&self) {
-        let (drop_rows, want) = {
+        let (wid, drop_rows, want) = {
             let mut i = self.inner.borrow_mut();
             let Some(p) = i.picker.as_mut() else {
                 return;
@@ -2139,7 +2361,10 @@ impl TwitchAccount {
                 .filter(|row| !p.with_image.contains(row))
                 .filter_map(|row| Some((row, p.all[*p.shown.get(row)?].url.clone())))
                 .collect();
-            (drop_rows, want)
+            (p.window_id, drop_rows, want)
+        };
+        let Some((_, _, twitch)) = self.live_window(Some(wid)) else {
+            return;
         };
         for row in drop_rows {
             if let Some(mut item) = self.emotes.row_data(row) {
@@ -2150,7 +2375,7 @@ impl TwitchAccount {
         }
         let mut got = Vec::new();
         for (row, url) in want {
-            if let Some(image) = self.twitch.account_image(&url, EMOTE_DIM)
+            if let Some(image) = twitch.account_image(&url, EMOTE_DIM)
                 && let Some(mut item) = self.emotes.row_data(row)
             {
                 item.image = image;
@@ -2172,11 +2397,11 @@ impl TwitchAccount {
     // -----------------------------------------------------------------------
 
     /// `twitch-account <verb> [argument]` of `SIMPLEBROWSER_SCRIPT`.
-    fn script(&self, command: &str, active_tab: i32) -> Vec<AccountAction> {
+    fn script(&self, command: &str, window_id: Option<u64>, active_tab: i32) -> Vec<AccountAction> {
         use AccountEvent as E;
         let (verb, arg) = command.split_once(' ').unwrap_or((command, ""));
-        let chat = self.ui.upgrade();
-        let chat = chat.as_ref().map(|ui| ui.global::<TwitchChannel>());
+        let live = self.live_window(window_id);
+        let chat = live.as_ref().map(|(_, ui, _)| ui.global::<TwitchChannel>());
         let event = match verb {
             "login" => E::Login,
             "cancel" => E::CancelLogin,
@@ -2194,7 +2419,10 @@ impl TwitchAccount {
             }
             "reply" => {
                 let back = arg.parse().unwrap_or(0);
-                match self.twitch.recent_message_id(active_tab, back) {
+                let Some((_, _, twitch)) = live.as_ref() else {
+                    return Vec::new();
+                };
+                match twitch.recent_message_id(active_tab, back) {
                     Some(id) => E::BeginReply(id),
                     None => return Vec::new(),
                 }
@@ -2220,14 +2448,15 @@ impl TwitchAccount {
             }
             _ => return Vec::new(),
         };
-        self.handle(event, active_tab)
+        self.handle(event, window_id, active_tab)
     }
 
     /// State for `dump`. No token, no addresses.
-    pub fn dump_json(&self) -> serde_json::Value {
-        let ui = self.ui.upgrade();
-        let chat = ui.as_ref().map(|ui| ui.global::<TwitchChannel>());
-        let panel = ui.as_ref().map(|ui| ui.global::<TwitchLogin>());
+    pub fn dump_json(&self, window_id: Option<u64>) -> serde_json::Value {
+        let live = self.live_window(window_id);
+        let ui = live.as_ref().map(|(_, ui, _)| ui);
+        let chat = ui.map(|ui| ui.global::<TwitchChannel>());
+        let panel = ui.map(|ui| ui.global::<TwitchLogin>());
         let i = self.inner.borrow();
         serde_json::json!({
             "stored": format!("{:?}", i.stored),
