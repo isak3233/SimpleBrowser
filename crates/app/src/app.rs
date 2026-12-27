@@ -102,6 +102,9 @@ const ZOOM_LEVELS: &[f64] = &[
 
 pub type WindowId = u64;
 
+/// Position and client size of a window to open; `None` leaves it to the system.
+type WindowPlacement = (Option<(i32, i32)>, Option<(u32, u32)>);
+
 /// Process-wide registry of open browser windows. Owns the sole strong `Rc<AppController>` for
 /// every live window and tracks activation order so the last active window is always known.
 pub(crate) struct WindowRegistry<T> {
@@ -307,6 +310,8 @@ pub enum UiCommand {
     ChildSideButton(bool),
     TabMenu(i32),
     TabAction(i32, ContextAction),
+    /// Tab menu: move the tab to another window.
+    MoveTabToWindow(i32, WindowId),
     ToggleBookmark,
     ToggleMenu,
     OpenUrl(String),
@@ -2750,6 +2755,9 @@ impl AppController {
             UiCommand::DeleteHistorySuggestion(url) => self.cmd_delete_history_suggestion(&url),
             UiCommand::TabMenu(id) => self.show_tab_menu(id),
             UiCommand::TabAction(id, action) => self.tab_menu_action(id, action),
+            UiCommand::MoveTabToWindow(id, window) => {
+                self.shared.move_tab(id, window, usize::MAX);
+            }
             UiCommand::ChildViewClicked => self.cmd_child_view_clicked(),
             UiCommand::ChildSideButton(forward) => self.child_side_button(forward),
             UiCommand::ToggleBookmark => self.cmd_toggle_bookmark(),
@@ -2770,7 +2778,7 @@ impl AppController {
                         crate::popup::link_menu_entries(crate::router::is_twitch_domain(&url));
                     let weak = Rc::downgrade(self);
                     self.focus_host();
-                    self.popup.show_context(entries, move |action| {
+                    self.popup.show_context(entries, move |action, _| {
                         if let Some(ctrl) = weak.upgrade() {
                             if action == ContextAction::CopyLink {
                                 ctrl.popup.copy_link(&url);
@@ -3650,13 +3658,33 @@ impl AppController {
             let Some(index) = tabs.index_of(id) else {
                 return;
             };
-            crate::popup::tab_menu_entries(tabs.tabs()[index].muted, index, tabs.tabs().len())
+            let others: Vec<(i32, String)> = self
+                .shared
+                .windows_snapshot()
+                .into_iter()
+                .filter(|w| w.window_id != self.window_id)
+                .filter_map(|w| {
+                    let title = w.tabs.borrow().active_tab()?.title.clone();
+                    Some((i32::try_from(w.window_id).ok()?, title))
+                })
+                .collect();
+            crate::popup::tab_menu_entries(
+                tabs.tabs()[index].muted,
+                index,
+                tabs.tabs().len(),
+                &others,
+            )
         };
         let weak = Rc::downgrade(self);
         self.focus_host();
-        self.popup.show_context(entries, move |action| {
+        self.popup.show_context(entries, move |action, window| {
             if let Some(ctrl) = weak.upgrade() {
-                ctrl.enqueue_ui(UiCommand::TabAction(id, action));
+                ctrl.enqueue_ui(match action {
+                    ContextAction::MoveToWindow => {
+                        UiCommand::MoveTabToWindow(id, window as WindowId)
+                    }
+                    _ => UiCommand::TabAction(id, action),
+                });
             }
         });
     }
@@ -3666,6 +3694,9 @@ impl AppController {
             ContextAction::Reload => self.reload_tab(id),
             ContextAction::Mute => self.cmd_toggle_tab_mute(id),
             ContextAction::Close => self.cmd_close_tab(id),
+            ContextAction::MoveToNewWindow => {
+                self.shared.move_tab_to_new_window(id, None);
+            }
             ContextAction::Duplicate => {
                 let mut tabs = self.tabs.borrow_mut();
                 let Some(source) = tabs.get(id) else { return };
@@ -3770,7 +3801,7 @@ impl AppController {
     }
 
     /// Position and size of a window opened from this one.
-    fn new_window_placement(&self) -> (Option<(i32, i32)>, Option<(u32, u32)>) {
+    fn new_window_placement(&self) -> WindowPlacement {
         match self
             .parent_hwnd
             .get()

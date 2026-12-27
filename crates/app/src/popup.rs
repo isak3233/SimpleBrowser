@@ -126,9 +126,15 @@ fn entry(id: ContextAction, label: &str, enabled: bool, separator_before: bool) 
     }
 }
 
-pub fn tab_menu_entries(muted: bool, index: usize, count: usize) -> Vec<ContextEntry> {
+/// `others` are the other open windows: id and the title of the tab shown there.
+pub fn tab_menu_entries(
+    muted: bool,
+    index: usize,
+    count: usize,
+    others: &[(i32, String)],
+) -> Vec<ContextEntry> {
     use ContextAction::*;
-    vec![
+    let mut entries = vec![
         entry(Reload, "Ladda om", true, false),
         entry(Duplicate, "Duplicera flik", true, false),
         entry(
@@ -142,6 +148,18 @@ pub fn tab_menu_entries(muted: bool, index: usize, count: usize) -> Vec<ContextE
             false,
         ),
         // Window-management actions belong above the close group.
+        entry(MoveToNewWindow, "Flytta till nytt fönster", count > 1, false),
+    ];
+    entries.extend(others.iter().map(|(window, title)| ContextEntry {
+        window: *window,
+        ..entry(
+            MoveToWindow,
+            &format!("Flytta till fönster: {title}"),
+            true,
+            false,
+        )
+    }));
+    entries.extend([
         entry(Close, "Stäng flik", true, true),
         entry(CloseOthers, "Stäng andra flikar", count > 1, false),
         entry(
@@ -150,7 +168,8 @@ pub fn tab_menu_entries(muted: bool, index: usize, count: usize) -> Vec<ContextE
             index + 1 < count,
             false,
         ),
-    ]
+    ]);
+    entries
 }
 
 pub fn link_menu_entries(twitch: bool) -> Vec<ContextEntry> {
@@ -201,7 +220,8 @@ struct PendingCreateParams {
 type SuggestionClickCb = Rc<dyn Fn(String)>;
 type SuggestionDeleteCb = Rc<dyn Fn(String)>;
 type ChildSideButtonCb = Rc<dyn Fn(bool)>;
-type ContextActionCb = Rc<dyn Fn(ContextAction)>;
+/// The chosen row's action and window (0 unless it names one).
+type ContextActionCb = Rc<dyn Fn(ContextAction, i32)>;
 type MenuActionCb = Rc<dyn Fn(MenuAction)>;
 type CreatedCb = Rc<dyn Fn(&PopupWindow)>;
 type VisibilityCb = Rc<dyn Fn(bool)>;
@@ -777,7 +797,7 @@ impl PopupController {
         self.show_menu_rows(anchor, size, state, Vec::new(), None);
     }
 
-    pub fn show_context(&self, entries: Vec<ContextEntry>, cb: impl Fn(ContextAction) + 'static) {
+    pub fn show_context(&self, entries: Vec<ContextEntry>, cb: impl Fn(ContextAction, i32) + 'static) {
         let (owner, point) = {
             let inner = self.inner.borrow();
             (HWND(inner.owner_hwnd as *mut _), inner.context_point)
@@ -911,7 +931,7 @@ impl PopupController {
         drop(inner);
         if let Some(entry) = entry.filter(|e| e.enabled) {
             self.hide();
-            cb(entry.id);
+            cb(entry.id, entry.window);
         }
     }
 
@@ -2098,9 +2118,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tab_menu_offers_the_moves_that_exist() {
+        let new_window = |entries: &[ContextEntry]| {
+            entries
+                .iter()
+                .find(|e| e.id == ContextAction::MoveToNewWindow)
+                .map(|e| e.enabled)
+        };
+        let alone = tab_menu_entries(false, 0, 1, &[]);
+        assert_eq!(new_window(&alone), Some(false));
+        assert!(alone.iter().all(|e| e.id != ContextAction::MoveToWindow));
+
+        let two = tab_menu_entries(false, 0, 2, &[(2, "A".into()), (5, "B".into())]);
+        assert_eq!(new_window(&two), Some(true));
+        let targets: Vec<(i32, String)> = two
+            .iter()
+            .filter(|e| e.id == ContextAction::MoveToWindow)
+            .map(|e| (e.window, e.label.to_string()))
+            .collect();
+        assert_eq!(
+            targets,
+            [
+                (2, "Flytta till fönster: A".to_string()),
+                (5, "Flytta till fönster: B".to_string())
+            ]
+        );
+    }
+
+    #[test]
     fn tab_menu_disables_entries_with_nothing_to_close() {
         let ids = |muted, index, count| -> Vec<_> {
-            tab_menu_entries(muted, index, count)
+            tab_menu_entries(muted, index, count, &[])
                 .into_iter()
                 .filter(|e| !e.enabled)
                 .map(|e| e.id)
@@ -2108,12 +2156,16 @@ mod tests {
         };
         assert_eq!(
             ids(false, 0, 1),
-            [ContextAction::CloseOthers, ContextAction::CloseRight]
+            [
+                ContextAction::MoveToNewWindow,
+                ContextAction::CloseOthers,
+                ContextAction::CloseRight
+            ]
         );
         assert_eq!(ids(false, 1, 2), [ContextAction::CloseRight]);
         assert!(ids(false, 0, 2).is_empty());
         assert_eq!(
-            tab_menu_entries(true, 0, 1)[2].label,
+            tab_menu_entries(true, 0, 1, &[])[2].label,
             "Slå på ljudet för fliken"
         );
     }
@@ -2131,12 +2183,13 @@ mod tests {
 
     #[test]
     fn arrow_keys_skip_disabled_entries_and_wrap() {
-        let entries = tab_menu_entries(false, 0, 1);
-        // Last two entries are disabled.
+        let entries = tab_menu_entries(false, 0, 1, &[]);
+        // The move row and the last two entries are disabled.
         assert_eq!(next_enabled(&entries, -1, true), Some(0));
-        assert_eq!(next_enabled(&entries, -1, false), Some(3));
-        assert_eq!(next_enabled(&entries, 3, true), Some(0));
-        assert_eq!(next_enabled(&entries, 0, false), Some(3));
+        assert_eq!(next_enabled(&entries, -1, false), Some(4));
+        assert_eq!(next_enabled(&entries, 2, true), Some(4));
+        assert_eq!(next_enabled(&entries, 4, true), Some(0));
+        assert_eq!(next_enabled(&entries, 0, false), Some(4));
         assert_eq!(next_enabled(&[], -1, true), None);
     }
 

@@ -27,6 +27,7 @@ export struct SuggestionItem {
 export enum ContextAction {
     reload, duplicate, mute, close, close-others, close-right,
     open-background, open-foreground, open-web, copy-link,
+    move-to-new-window, move-to-window,
 }
 
 export struct ContextEntry {
@@ -35,6 +36,8 @@ export struct ContextEntry {
     enabled: bool,
     separator-before: bool,
     icon: image,
+    // The window of a move-to-window row.
+    window: int,
 }
 
 export struct MenuState {
