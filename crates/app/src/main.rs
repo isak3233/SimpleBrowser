@@ -27,6 +27,7 @@ mod twitch_util;
 mod twitch_vault;
 mod update;
 mod web;
+mod window_place;
 
 use std::cell::Cell;
 use std::env;
