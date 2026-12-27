@@ -73,11 +73,12 @@ pub mod window_ops {
     use std::path::Path;
 
     use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute, DwmSetWindowAttribute};
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+    use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
     use windows::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
         DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST,
-        MONITORINFO, MonitorFromWindow, ReleaseDC, SRCCOPY, SelectObject,
+        MONITORINFO, MonitorFromWindow, ReleaseDC, SelectObject,
     };
     use windows::Win32::Foundation::POINT;
     use windows::Win32::Graphics::Gdi::ClientToScreen;
@@ -483,24 +484,12 @@ pub mod window_ops {
         }
     }
 
-    /// Captures the composited window image from the desktop DC at the window's screen rect
-    /// (captures both Slint UI and hardware D3D11 mpv child windows without stealing focus).
+    /// Has the window draw itself, D3D11 video and web page children included: whatever covers
+    /// it on the screen is not in the picture.
     pub fn capture_window_screenshot(hwnd: isize, out_path: &Path) -> Result<(), String> {
         let h = HWND(hwnd as *mut c_void);
         let mut rect = RECT::default();
-        let got_dwm = unsafe {
-            DwmGetWindowAttribute(
-                h,
-                DWMWA_EXTENDED_FRAME_BOUNDS,
-                (&raw mut rect).cast::<c_void>(),
-                size_of::<RECT>() as u32,
-            )
-        }
-        .is_ok();
-        if !got_dwm {
-            unsafe { GetWindowRect(h, &mut rect) }
-                .map_err(|e| format!("GetWindowRect failed: {e}"))?;
-        }
+        unsafe { GetWindowRect(h, &mut rect) }.map_err(|e| format!("GetWindowRect failed: {e}"))?;
         let width = (rect.right - rect.left).max(1) as u32;
         let height = (rect.bottom - rect.top).max(1) as u32;
 
@@ -544,20 +533,8 @@ pub mod window_ops {
         };
 
         let old_obj = unsafe { SelectObject(mem_dc, hbm.into()) };
-        let ok = unsafe {
-            BitBlt(
-                mem_dc,
-                0,
-                0,
-                width as i32,
-                height as i32,
-                Some(screen_dc),
-                rect.left,
-                rect.top,
-                SRCCOPY,
-            )
-        }
-        .is_ok();
+        // PW_RENDERFULLCONTENT: without it DirectComposition content comes out black.
+        let ok = unsafe { PrintWindow(h, mem_dc, PRINT_WINDOW_FLAGS(2)) }.as_bool();
 
         let pixel_count = (width as usize) * (height as usize);
         let mut rgba = vec![0u8; pixel_count * 4];
@@ -580,7 +557,7 @@ pub mod window_ops {
         }
 
         if !ok {
-            return Err("BitBlt failed".into());
+            return Err("PrintWindow failed".into());
         }
 
         if let Some(parent) = out_path.parent()
