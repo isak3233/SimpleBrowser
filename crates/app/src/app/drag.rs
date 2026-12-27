@@ -3,14 +3,16 @@
 
 use super::*;
 use crate::drag_preview::{self, Preview};
-use crate::tab_drag::{self, Action, Drag, Outcome, Point, Rect, Strip};
+use crate::tab_drag::{self, Action, Drag, Outcome, Phase, Point, Rect, Strip};
 
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetCapture, VK_LBUTTON, VK_RBUTTON,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetSystemMetrics, SM_SWAPBUTTON};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GA_ROOT, GetAncestor, GetCursorPos, GetSystemMetrics, SM_SWAPBUTTON, WindowFromPoint,
+};
 
 /// `tab-drag-state` in `tab_strip.slint`.
 const STRIP_NORMAL: i32 = 0;
@@ -238,6 +240,27 @@ impl SharedApp {
         }
     }
 
+    /// The strip of another window of ours that is under `at`, with nothing on top of it there.
+    fn strip_under(&self, at: Point, source: WindowId) -> Option<Strip> {
+        // SAFETY: plain queries; a point over no window gives a null handle.
+        let top = unsafe {
+            let hit = WindowFromPoint(POINT { x: at.x, y: at.y });
+            GetAncestor(hit, GA_ROOT)
+        };
+        let window = self.windows_snapshot().into_iter().find(|w| {
+            w.window_id != source
+                && !w.closing.get()
+                && w.parent_hwnd.get() == Some(top.0 as isize)
+        })?;
+        window.strip().filter(|s| s.rect.contains_within(at, 0))
+    }
+
+    fn set_drop_marker(&self, window: WindowId, index: i32) {
+        if let Some(ui) = self.window_by_id(window).and_then(|w| w.ui.upgrade()) {
+            ui.set_drop_marker_index(index);
+        }
+    }
+
     fn drag_move(self: &Rc<Self>, at: Point) {
         let Some((source, _)) = self.drag_source() else {
             self.cancel_drag();
@@ -247,7 +270,7 @@ impl SharedApp {
             self.cancel_drag();
             return;
         };
-        let other: Option<Strip> = None;
+        let other = self.strip_under(at, source.window_id);
         let actions = match self.drag.borrow_mut().as_mut() {
             Some(session) if session.drag.last() != at => {
                 session.drag.pointer(at, &strip, other.as_ref())
@@ -299,7 +322,10 @@ impl SharedApp {
                     preview.move_to(at);
                 }
             }
-            Action::Mark { .. } | Action::Unmark { .. } => {}
+            Action::Mark { window, index } => {
+                self.set_drop_marker(window, i32::try_from(index).unwrap_or(-1));
+            }
+            Action::Unmark { window } => self.set_drop_marker(window, -1),
         }
     }
 
@@ -315,6 +341,9 @@ impl SharedApp {
         let strip = source.strip();
         let session = self.drag.borrow_mut().take()?;
         let outcome = strip.map_or(Outcome::Nothing, |strip| session.drag.release(&strip));
+        if let Phase::Over { window, .. } = session.drag.phase() {
+            self.set_drop_marker(window, -1);
+        }
         if session.drag.is_loose()
             && let Some(ui) = source.ui.upgrade()
         {
@@ -348,10 +377,14 @@ impl SharedApp {
         };
         let source = self.window_by_id(session.source);
         for action in session.drag.cancel() {
-            if let Action::Attach = action
-                && let Some(source) = &source
-            {
-                source.reset_strip_drag(STRIP_CALLED_OFF);
+            match action {
+                Action::Unmark { window } => self.set_drop_marker(window, -1),
+                Action::Attach => {
+                    if let Some(source) = &source {
+                        source.reset_strip_drag(STRIP_CALLED_OFF);
+                    }
+                }
+                _ => {}
             }
         }
         // A button still held must not reorder when it comes up.

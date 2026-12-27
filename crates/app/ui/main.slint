@@ -143,6 +143,7 @@ export component MainWindow inherits Window {
     out property <length> tab-slot-width: strip.tab-slot-width;
     in-out property <int> tab-drag-state <=> strip.drag-state;
     in property <int> loose-tab-id: -1;
+    in property <int> drop-marker-index: -1;
     callback tab-pressed(int);
     out property <length> window-buttons-left: strip.window-buttons-left;
     out property <length> window-buttons-right: strip.window-buttons-right;
@@ -295,6 +296,7 @@ export component MainWindow inherits Window {
             move-tab(id, idx) => { root.move-tab(id, idx); }
             tab-pressed(id) => { root.tab-pressed(id); }
             loose-tab-id: root.loose-tab-id;
+            drop-marker-index: root.drop-marker-index;
             window-minimize => { root.window-minimize(); }
             window-toggle-maximize => { root.window-toggle-maximize(); }
             window-close => { root.window-close(); }

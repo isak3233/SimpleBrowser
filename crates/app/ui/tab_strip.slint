@@ -110,6 +110,8 @@ export component TabStrip inherits Rectangle {
     // the strip then neither marks a drop nor reorders.
     in-out property <int> drag-state: 0;
     in property <int> loose-tab-id: -1;
+    // Where a tab held over this strip from another window would go.
+    in property <int> drop-marker-index: -1;
     property <int> drop-target-index: root.is-dragging && root.drag-state == 0 && root.tab-count > 0
         ? clamp(floor(((root.drag-from-index * root.tab-width) + (root.tab-width / 2) + root.drag-delta-x) / root.tab-width), 0, root.tab-count - 1)
         : -1;
@@ -455,6 +457,15 @@ export component TabStrip inherits Rectangle {
                 0px,
                 max(0px, parent.width - 2px)
             );
+            y: root.tab-top-offset + 4px;
+            width: 2px;
+            height: root.tab-height - 8px;
+            border-radius: 1px;
+            background: Theme.accent;
+        }
+
+        if root.drop-marker-index >= 0 : Rectangle {
+            x: clamp(root.drop-marker-index * root.tab-width - 1px, 0px, max(0px, parent.width - 2px));
             y: root.tab-top-offset + 4px;
             width: 2px;
             height: root.tab-height - 8px;
