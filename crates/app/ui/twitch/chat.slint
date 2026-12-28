@@ -80,10 +80,10 @@ component ChatRow inherits Rectangle {
     callback emote-clicked(string, string, string, image, length, length, length, length, length, length);
     callback badge-hover-changed(bool, string, string, length, length, length, length);
 
-    property <bool> is-emphasized: (root.line.is-system && !root.line.is-notice) || root.line.is-highlight;
+    property <bool> is-emphasized: (root.line.is-system && !root.line.is-notice) || root.line.is-highlight || root.line.is-announcement;
     property <bool> can-reply-row: TwitchChannel.chat-can-send && root.line.can-reply;
-    property <length> h-pad-left: 10px;
-    property <length> h-pad-right: 10px;
+    property <length> h-pad-left: root.line.is-announcement ? 12px : 10px;
+    property <length> h-pad-right: root.line.is-announcement ? 12px : 10px;
     property <length> inner-width: max(40px, root.viewport-width - root.h-pad-left - root.h-pad-right);
     property <bool> has-body: root.line.name != "" || root.line.deleted || root.line.tokens.length > 0;
 
@@ -100,12 +100,29 @@ component ChatRow inherits Rectangle {
     }
 
     // Purple left edge on system notices (subs, raids, gifts) & highlighted messages
-    if root.is-emphasized : Rectangle {
+    if root.is-emphasized && !root.line.is-announcement : Rectangle {
         x: 0px;
         y: 0px;
         width: 4px;
         height: parent.height;
         background: TwitchTheme.accent;
+    }
+
+    // Colored left & right gradient borders on /announce messages
+    if root.line.is-announcement : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 4px;
+        height: parent.height;
+        background: @linear-gradient(180deg, root.line.announcement-color 0%, root.line.announcement-color-end 100%);
+    }
+
+    if root.line.is-announcement : Rectangle {
+        x: parent.width - 4px;
+        y: 0px;
+        width: 4px;
+        height: parent.height;
+        background: @linear-gradient(180deg, root.line.announcement-color 0%, root.line.announcement-color-end 100%);
     }
 
     content := VerticalLayout {
@@ -117,6 +134,30 @@ component ChatRow inherits Rectangle {
         padding-top: root.is-emphasized ? 7px : 5px;
         padding-bottom: root.is-emphasized ? 7px : 5px;
         spacing: 3px;
+
+        // Announcement header line ("Meddelande" + megaphone icon)
+        if root.line.is-announcement : HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+
+            Image {
+                width: 14px;
+                height: 14px;
+                y: (parent.height - self.height) / 2;
+                source: @image-url("icons/announcement.svg");
+                colorize: TwitchTheme.text-alt;
+                image-fit: contain;
+            }
+
+            Text {
+                text: "Meddelande";
+                color: TwitchTheme.text-alt;
+                font-family: TwitchTheme.font-family;
+                font-size: 12.5px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+        }
 
         // Reply indicator line above message
         if root.line.reply-to != "" : HorizontalLayout {

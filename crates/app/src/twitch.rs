@@ -22,9 +22,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use sb_twitch::{
-    BadgeMap, Category, ChannelInfo, ChannelPoints, ChatConnection, ChatEvent, ChatMessage,
-    EmoteMap, FollowAge, Fragment, ImageLoader, Playback, Quality, ResizeMode, RoomState,
-    StreamCard, TwitchClient, TwitchError, TwitchRoute, WebError, apply_third_party,
+    AnnouncementColor, BadgeMap, Category, ChannelInfo, ChannelPoints, ChatConnection, ChatEvent,
+    ChatMessage, EmoteMap, FollowAge, Fragment, ImageLoader, Playback, Quality, ResizeMode,
+    RoomState, StreamCard, TwitchClient, TwitchError, TwitchRoute, WebError, apply_third_party,
     emote_large_url, emote_provider_from_url, extract_chat_link, notice_text_sv, parse_irc_event,
     twitch_emote_url,
 };
@@ -3539,6 +3539,7 @@ impl TwitchController {
                         is_action: false,
                         reply_to: None,
                         system_text: Some(sv),
+                        announcement: None,
                     },
                     is_notice: true,
                     deleted: false,
@@ -4480,12 +4481,19 @@ impl TwitchController {
         }
 
         // A sub or raid notice without a message of its own has no "Name:" line.
-        let bodyless = (stored.is_notice || msg.system_text.is_some()) && !has_body(&msg.fragments);
+        // Announcements always show the sender's badges, name and body.
+        let bodyless = (stored.is_notice || msg.system_text.is_some())
+            && msg.announcement.is_none()
+            && !has_body(&msg.fragments);
         let name = if bodyless {
             ""
         } else {
             msg.display_name.as_str()
         };
+        let (announcement_color, announcement_color_end) = msg
+            .announcement
+            .map(announcement_gradient_colors)
+            .unwrap_or((Color::default(), Color::default()));
         let line = ChatLine {
             id: SharedString::from(msg.id.as_str()),
             name: SharedString::from(name),
@@ -4500,9 +4508,13 @@ impl TwitchController {
             deleted: stored.deleted && !bodyless,
             login: SharedString::from(msg.login.as_str()),
             is_highlight: false,
+            is_announcement: msg.announcement.is_some(),
+            announcement_color,
+            announcement_color_end,
             can_reply: !stored.deleted
                 && !stored.is_notice
                 && msg.system_text.is_none()
+                && msg.announcement.is_none()
                 && !msg.id.is_empty(),
         };
 
@@ -5322,6 +5334,31 @@ enum ChatBatchOp {
     StatusAndModes,
     Appended { trimmed: usize },
     Deleted,
+}
+
+fn announcement_gradient_colors(color: AnnouncementColor) -> (Color, Color) {
+    match color {
+        AnnouncementColor::Primary => (
+            Color::from_rgb_u8(0xde, 0xde, 0xe3),
+            Color::from_rgb_u8(0xad, 0xad, 0xb8),
+        ),
+        AnnouncementColor::Blue => (
+            Color::from_rgb_u8(0x00, 0xd6, 0xd6),
+            Color::from_rgb_u8(0x91, 0x46, 0xff),
+        ),
+        AnnouncementColor::Green => (
+            Color::from_rgb_u8(0x00, 0xdb, 0x84),
+            Color::from_rgb_u8(0x57, 0xbe, 0xe6),
+        ),
+        AnnouncementColor::Orange => (
+            Color::from_rgb_u8(0xff, 0xb3, 0x1a),
+            Color::from_rgb_u8(0xe0, 0xe0, 0x00),
+        ),
+        AnnouncementColor::Purple => (
+            Color::from_rgb_u8(0x91, 0x46, 0xff),
+            Color::from_rgb_u8(0xff, 0x75, 0xe6),
+        ),
+    }
 }
 
 fn now_unix_secs() -> i64 {

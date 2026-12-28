@@ -234,6 +234,28 @@ pub enum ChatEvent {
     Disconnected { retry_in_secs: u64 },
 }
 
+/// Accent stripe color for a Twitch `/announce` message (`msg-param-color`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnnouncementColor {
+    Primary,
+    Blue,
+    Green,
+    Orange,
+    Purple,
+}
+
+impl AnnouncementColor {
+    pub fn from_tag(raw: &str) -> Self {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "BLUE" => Self::Blue,
+            "GREEN" => Self::Green,
+            "ORANGE" => Self::Orange,
+            "PURPLE" => Self::Purple,
+            _ => Self::Primary,
+        }
+    }
+}
+
 /// A parsed Twitch chat or system message (`PRIVMSG` / `USERNOTICE`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMessage {
@@ -246,6 +268,7 @@ pub struct ChatMessage {
     pub is_action: bool,
     pub reply_to: Option<String>,
     pub system_text: Option<String>,
+    pub announcement: Option<AnnouncementColor>,
 }
 
 /// A single rendered segment within a [`ChatMessage`].
@@ -1176,13 +1199,24 @@ pub(crate) fn irc_to_chat_event(line: &IrcLine) -> Option<ChatEvent> {
                 is_action,
                 reply_to,
                 system_text: None,
+                announcement: None,
             }))
         }
         "USERNOTICE" => {
+            let announcement = (non_empty_tag(&line.tags, "msg-id") == Some("announcement")).then(
+                || {
+                    let raw = line
+                        .tags
+                        .get("msg-param-color")
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    AnnouncementColor::from_tag(raw)
+                },
+            );
             let system_text = non_empty_tag(&line.tags, "system-msg").map(str::to_string);
             let raw_text = line.trailing.as_deref().unwrap_or("");
             let (text, is_action) = unwrap_ctcp_action(raw_text);
-            if system_text.is_none() && text.is_empty() {
+            if system_text.is_none() && announcement.is_none() && text.is_empty() {
                 return None;
             }
             let login = non_empty_tag(&line.tags, "login")
@@ -1216,6 +1250,7 @@ pub(crate) fn irc_to_chat_event(line: &IrcLine) -> Option<ChatEvent> {
                 is_action,
                 reply_to: None,
                 system_text,
+                announcement,
             }))
         }
         "CLEARCHAT" => match line.trailing.as_deref().filter(|s| !s.is_empty()) {
@@ -1505,6 +1540,56 @@ mod tests {
     }
 
     #[test]
+    fn parses_announcement_usernotice_colors_badges_and_emotes() {
+        for (raw_color, expected) in [
+            ("PRIMARY", AnnouncementColor::Primary),
+            ("BLUE", AnnouncementColor::Blue),
+            ("GREEN", AnnouncementColor::Green),
+            ("ORANGE", AnnouncementColor::Orange),
+            ("PURPLE", AnnouncementColor::Purple),
+            ("purple", AnnouncementColor::Purple),
+            ("UNKNOWN", AnnouncementColor::Primary),
+        ] {
+            let line = format!(
+                "@badges=moderator/1;color=#1E90FF;display-name=ModName;emotes=25:6-10;id=ann-1;msg-id=announcement;msg-param-color={raw_color} :tmi.twitch.tv USERNOTICE #test :Hello Kappa!"
+            );
+            let ev = parse_irc_event(&line).expect("announcement parsed");
+            match ev {
+                ChatEvent::Message(msg) => {
+                    assert_eq!(msg.announcement, Some(expected));
+                    assert_eq!(msg.display_name, "ModName");
+                    assert_eq!(msg.id, "ann-1");
+                    assert_eq!(msg.badges, vec![("moderator".into(), "1".into())]);
+                    assert!(msg.fragments.iter().any(|f| matches!(
+                        f,
+                        Fragment::Emote { id, name } if id == "25" && name == "Kappa"
+                    )));
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+
+        // Missing msg-param-color defaults to Primary.
+        let no_color = "@msg-id=announcement;display-name=Mod :tmi.twitch.tv USERNOTICE #test :Notice";
+        match parse_irc_event(no_color) {
+            Some(ChatEvent::Message(msg)) => {
+                assert_eq!(msg.announcement, Some(AnnouncementColor::Primary));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // Non-announcement USERNOTICE keeps announcement as None.
+        let sub = "@msg-id=sub;display-name=Sub;system-msg=Sub\\sjust\\ssubscribed :tmi.twitch.tv USERNOTICE #test :yay";
+        match parse_irc_event(sub) {
+            Some(ChatEvent::Message(msg)) => {
+                assert_eq!(msg.announcement, None);
+                assert_eq!(msg.system_text.as_deref(), Some("Sub just subscribed"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
     fn emote_parser_never_panics_on_overlapping_or_invalid_ranges() {
         let frags = split_twitch_emotes(
             "héllo world",
@@ -1551,6 +1636,7 @@ mod tests {
             is_action: false,
             reply_to: None,
             system_text: None,
+            announcement: None,
         };
 
         apply_third_party(&mut msg, &map);

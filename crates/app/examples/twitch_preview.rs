@@ -1168,6 +1168,9 @@ fn build_chat_line(seq: usize, emotes: &EmoteSet, seq_prefix: bool) -> ChatLine 
                 deleted: false,
                 login: SharedString::default(),
                 is_highlight: false,
+                is_announcement: false,
+                announcement_color: Color::default(),
+                announcement_color_end: Color::default(),
                 can_reply: false,
             };
         }
@@ -1187,6 +1190,9 @@ fn build_chat_line(seq: usize, emotes: &EmoteSet, seq_prefix: bool) -> ChatLine 
                 deleted: false,
                 login: SharedString::default(),
                 is_highlight: false,
+                is_announcement: false,
+                announcement_color: Color::default(),
+                announcement_color_end: Color::default(),
                 can_reply: false,
             };
         }
@@ -1223,6 +1229,9 @@ fn build_chat_line(seq: usize, emotes: &EmoteSet, seq_prefix: bool) -> ChatLine 
         deleted,
         login: login.into(),
         is_highlight,
+        is_announcement: false,
+        announcement_color: Color::default(),
+        announcement_color_end: Color::default(),
         can_reply,
     }
 }
@@ -2156,6 +2165,9 @@ fn main() {
                     deleted: false,
                     login: "svensktittare".into(),
                     is_highlight: false,
+                    is_announcement: false,
+                    announcement_color: Color::default(),
+                    announcement_color_end: Color::default(),
                     can_reply: true,
                 });
                 ch.set_chat_input("".into());
