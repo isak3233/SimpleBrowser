@@ -513,7 +513,7 @@ impl BookmarkCache {
                 continue;
             }
             b.url = clean_url;
-            b.title = sanitize_title(&b.title, &b.url);
+            b.title = sanitize_optional_title(&b.title);
             if b.id == 0 {
                 max_id += 1;
                 b.id = max_id;
@@ -1581,13 +1581,18 @@ impl Store {
                     } else {
                         SuggestionKind::History
                     };
+                    let title = if is_bm && item.entry.title.is_empty() {
+                        bookmark_fallback_title(&item.entry.url)
+                    } else {
+                        item.entry.title.clone()
+                    };
                     insert_top_k(
                         &mut top,
                         max_nav,
                         Suggestion {
                             kind,
                             url: item.entry.url.clone(),
-                            title: item.entry.title.clone(),
+                            title,
                             score: total,
                         },
                     );
@@ -1620,7 +1625,11 @@ impl Store {
                     Suggestion {
                         kind: SuggestionKind::Bookmark,
                         url: bm.url.clone(),
-                        title: bm.title.clone(),
+                        title: if bm.title.is_empty() {
+                            bookmark_fallback_title(&bm.url)
+                        } else {
+                            bm.title.clone()
+                        },
                         score: total,
                     },
                 );
@@ -1785,7 +1794,7 @@ impl Store {
             let Some(bm) = cache.items.iter_mut().find(|b| b.id == id) else {
                 return false;
             };
-            let cleaned = sanitize_title(new_title, &bm.url);
+            let cleaned = sanitize_optional_title(new_title);
             if bm.title == cleaned {
                 return true;
             }
@@ -2273,18 +2282,32 @@ fn unicode_host(host: &str) -> String {
         .join(".")
 }
 
-fn sanitize_title(raw: &str, fallback_url: &str) -> String {
+fn sanitize_optional_title(raw: &str) -> String {
     let cleaned: String = raw
         .trim()
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.is_empty() {
+    truncate_chars(&collapsed, MAX_TITLE_CHARS)
+}
+
+fn sanitize_title(raw: &str, fallback_url: &str) -> String {
+    let cleaned = sanitize_optional_title(raw);
+    if cleaned.is_empty() {
         let host = unicode_host(split_url(fallback_url).0);
         truncate_chars(&host, MAX_TITLE_CHARS)
     } else {
-        truncate_chars(&collapsed, MAX_TITLE_CHARS)
+        cleaned
+    }
+}
+
+fn bookmark_fallback_title(url: &str) -> String {
+    let host = unicode_host(split_url(url).0);
+    if host.is_empty() {
+        truncate_chars(url, MAX_TITLE_CHARS)
+    } else {
+        truncate_chars(&host, MAX_TITLE_CHARS)
     }
 }
 
@@ -2992,6 +3015,39 @@ mod tests {
         assert_eq!(list[1].title, "B Renamed");
         assert!(!store2.is_bookmarked("https://a.example.com"));
         assert!(store2.is_bookmarked("https://b.example.com"));
+    }
+
+    #[test]
+    fn bookmarks_keep_empty_title_after_rename_and_reload() {
+        let tmp = TempDir::new("bookmarks_empty_title");
+        let store = Store::with_timings(
+            tmp.0.clone(),
+            Duration::from_millis(80),
+            Duration::from_millis(50),
+        );
+
+        let a = store.add_bookmark("Keep Me", "https://keep.example.com").unwrap();
+        let b = store.add_bookmark("Clear Me", "https://clear.example.com").unwrap();
+        let c = store.add_bookmark("Whitespace", "https://space.example.com").unwrap();
+
+        assert!(store.rename_bookmark(b.id, ""));
+        assert!(store.rename_bookmark(c.id, "   \t  "));
+        store.flush();
+
+        let store2 = Store::new(tmp.0.clone());
+        let list = store2.bookmarks();
+        assert_eq!(list.len(), 3);
+        assert_eq!(list.iter().find(|bm| bm.id == a.id).unwrap().title, "Keep Me");
+        assert_eq!(list.iter().find(|bm| bm.id == b.id).unwrap().title, "");
+        assert_eq!(list.iter().find(|bm| bm.id == c.id).unwrap().title, "");
+
+        let suggestions = store2.suggest_at("clear.example", 5, 1_700_000_000);
+        let hit = suggestions
+            .iter()
+            .find(|s| s.url == b.url)
+            .expect("unnamed bookmark should remain searchable");
+        assert_eq!(hit.kind, SuggestionKind::Bookmark);
+        assert_eq!(hit.title, "clear.example.com");
     }
 
     #[test]

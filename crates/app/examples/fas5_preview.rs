@@ -1147,6 +1147,8 @@ fn run_pages_preview(screenshot_dir: PathBuf, store: Rc<Store>, now: i64) {
             title: b.title.into(),
             display_url: display_url(&b.url).into(),
             url: b.url.into(),
+            favicon: slint::Image::default(),
+            has_favicon: false,
         })
         .collect();
     ui.set_bar_bookmarks(Rc::new(VecModel::from(bm_items.clone())).into());

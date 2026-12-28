@@ -117,6 +117,21 @@ export component MainWindow inherits Window {
     in property <bool> window-maximized: false;
     in property <bool> fullscreen: false;
     in property <bool> bookmark-bar-visible: false;
+    property <bool> bm-tip-visible: false;
+    property <string> bm-tip-text: "";
+    property <length> bm-tip-x: 0px;
+    property <length> bm-tip-w: 0px;
+
+    changed bookmark-bar-visible => {
+        if (!self.bookmark-bar-visible) {
+            self.bm-tip-visible = false;
+        }
+    }
+    changed fullscreen => {
+        if (self.fullscreen) {
+            self.bm-tip-visible = false;
+        }
+    }
     in property <bool> close-confirm-visible: false;
     in property <int> close-confirm-count: 0;
     out property <length> chrome-height: root.fullscreen
@@ -347,6 +362,16 @@ export component MainWindow inherits Window {
             bookmarks: root.bookmark-bar-items;
             open-url(u) => { root.open-url(u); }
             open-all-bookmarks => { root.open-bookmarks-page(); }
+            tooltip-changed(show, text, ax, aw) => {
+                if (show) {
+                    root.bm-tip-text = text;
+                    root.bm-tip-x = ax;
+                    root.bm-tip-w = aw;
+                    root.bm-tip-visible = true;
+                } else if (root.bm-tip-text == text) {
+                    root.bm-tip-visible = false;
+                }
+            }
         }
 
         if !root.fullscreen && UpdateView.notice != "" : UpdateNotice {}
@@ -548,6 +573,31 @@ export component MainWindow inherits Window {
                 clear-finished => { root.downloads-clear-finished(); }
                 open-download-folder => { root.downloads-open-folder(); }
             }
+        }
+    }
+
+    // Bookmark bar URL tooltip rendered inside Slint chrome above the bar so native views never cover it.
+    if !root.fullscreen && root.bookmark-bar-visible && root.bm-tip-visible && root.bm-tip-text != "" : Rectangle {
+        y: max(4px, Theme.tab-strip-height + Theme.toolbar-height - self.height - 2px);
+        width: min(min(460px, max(120px, root.width - 12px)), bm-tip-lbl.preferred-width + 16px);
+        height: 24px;
+        x: clamp(root.bm-tip-x + root.bm-tip-w / 2 - self.width / 2, 6px, max(6px, root.width - self.width - 6px));
+        border-radius: 5px;
+        background: #181a1f;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+
+        bm-tip-lbl := Text {
+            x: 8px;
+            y: 0px;
+            width: parent.width - 16px;
+            height: parent.height;
+            text: root.bm-tip-text;
+            color: Theme.text-primary;
+            font-family: Theme.font-family;
+            font-size: 11.5px;
+            vertical-alignment: center;
+            overflow: elide;
         }
     }
 }

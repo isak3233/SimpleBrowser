@@ -6,6 +6,7 @@ use std::rc::{Rc, Weak as RcWeak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use slint::{
     ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, Timer,
     TimerMode, VecModel, Weak,
@@ -912,6 +913,10 @@ pub struct SharedApp {
     /// The restored window that the next `create_window` is for.
     next_window: RefCell<Option<session::RestoreWindow>>,
     windows_to_restore: RefCell<Vec<session::RestoreWindow>>,
+    /// Per-host cached bookmark icons (`None` = checked disk and missing).
+    bookmark_favicons: RefCell<HashMap<String, Option<Image>>>,
+    /// Built-in Twitch logo SVG loaded lazily for Twitch bookmarks.
+    twitch_bookmark_icon: RefCell<Option<Image>>,
 }
 
 impl SharedApp {
@@ -994,6 +999,8 @@ impl SharedApp {
             layout_save_timer: RefCell::new(Timer::default()),
             next_window: RefCell::new(None),
             windows_to_restore: RefCell::new(Vec::new()),
+            bookmark_favicons: RefCell::new(HashMap::new()),
+            twitch_bookmark_icon: RefCell::new(None),
         });
         UI_APP.with(|slot| {
             *slot.borrow_mut() = Some(Rc::downgrade(&shared));
@@ -1319,8 +1326,10 @@ impl SharedApp {
     }
 
     fn broadcast_bookmarks_changed(&self) {
+        let mut any_visible = false;
         for win in self.windows_snapshot() {
             if win.bookmark_bar_visible.get() {
+                any_visible = true;
                 win.sync_bookmark_bar_items();
             }
             if win
@@ -1329,9 +1338,102 @@ impl SharedApp {
                 .active_tab()
                 .is_some_and(|t| t.kind == TabKind::Bookmarks)
             {
+                any_visible = true;
                 win.refresh_bookmarks_page();
             }
             win.sync_ui(false);
+        }
+        if !any_visible {
+            self.bookmark_favicons.borrow_mut().clear();
+        }
+    }
+
+    fn resolve_bookmark_favicon(&self, url: &str) -> (Image, bool) {
+        if sb_twitch::parse_route(url).is_some() {
+            let mut slot = self.twitch_bookmark_icon.borrow_mut();
+            if slot.is_none() {
+                *slot = Image::load_from_svg_data(include_bytes!(
+                    "../ui/twitch/icons/twitch-logo.svg"
+                ))
+                .ok();
+            }
+            return match slot.clone() {
+                Some(img) => (img, true),
+                None => (Image::default(), false),
+            };
+        }
+        let Some(host) = bookmark_favicon_host(url) else {
+            return (Image::default(), false);
+        };
+        if let Some(cached) = self.bookmark_favicons.borrow().get(&host).cloned() {
+            return match cached {
+                Some(img) => (img, true),
+                None => (Image::default(), false),
+            };
+        }
+        let path = favicon_cache_path(&memory::app_data_dir(), &host);
+        let loaded = load_png_as_slint_image(&path);
+        self.bookmark_favicons
+            .borrow_mut()
+            .insert(host, loaded.clone());
+        match loaded {
+            Some(img) => (img, true),
+            None => (Image::default(), false),
+        }
+    }
+
+    fn store_bookmark_favicon(&self, url: &str, img: &Image) {
+        if sb_twitch::parse_route(url).is_some() {
+            return;
+        }
+        let Some(host) = bookmark_favicon_host(url) else {
+            return;
+        };
+        if !self.cfg.read_only {
+            let path = favicon_cache_path(&memory::app_data_dir(), &host);
+            let _ = save_slint_image_as_png(&path, img);
+        }
+        self.bookmark_favicons
+            .borrow_mut()
+            .insert(host, Some(img.clone()));
+    }
+
+    fn prune_bookmark_favicon_if_unused(&self, removed_url: &str) {
+        if sb_twitch::parse_route(removed_url).is_some() {
+            return;
+        }
+        let Some(host) = bookmark_favicon_host(removed_url) else {
+            return;
+        };
+        let still_used = self
+            .store
+            .bookmarks()
+            .iter()
+            .any(|b| bookmark_favicon_host(&b.url).as_deref() == Some(host.as_str()));
+        if still_used {
+            return;
+        }
+        self.bookmark_favicons.borrow_mut().remove(&host);
+        if !self.cfg.read_only {
+            let path = favicon_cache_path(&memory::app_data_dir(), &host);
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    fn any_bookmark_ui_visible(&self) -> bool {
+        self.windows_snapshot().into_iter().any(|win| {
+            win.bookmark_bar_visible.get()
+                || win
+                    .tabs
+                    .borrow()
+                    .active_tab()
+                    .is_some_and(|t| t.kind == TabKind::Bookmarks)
+        })
+    }
+
+    fn prune_unused_bookmark_favicons(&self) {
+        if !self.any_bookmark_ui_visible() {
+            self.bookmark_favicons.borrow_mut().clear();
         }
     }
 
@@ -3483,17 +3585,18 @@ impl AppController {
                 self.handle_new_window_request(opener_tab_id, uri, env, args, deferral);
             }
             WebEvent::FaviconChanged { tab_id, favicon } => {
-                let exists = self
-                    .tabs
-                    .borrow()
-                    .get(tab_id)
-                    .is_some_and(|t| t.kind == TabKind::Web);
-                if !exists {
-                    return;
-                }
+                let tab_url = {
+                    let tabs = self.tabs.borrow();
+                    match tabs.get(tab_id) {
+                        Some(t) if t.kind == TabKind::Web => t.url.clone(),
+                        _ => return,
+                    }
+                };
+                let mut saved_img = None;
                 let has = if let Some(decoded) = favicon {
                     if let Some(img) = decoded_favicon_to_slint_image(decoded) {
-                        self.favicons.borrow_mut().insert(tab_id, img);
+                        self.favicons.borrow_mut().insert(tab_id, img.clone());
+                        saved_img = Some(img);
                         true
                     } else {
                         self.favicons.borrow_mut().remove(&tab_id);
@@ -3505,6 +3608,16 @@ impl AppController {
                 };
                 if let Some(t) = self.tabs.borrow_mut().get_mut(tab_id) {
                     t.has_favicon = has;
+                }
+                if let Some(img) = saved_img
+                    && self.shared.any_bookmark_ui_visible()
+                    && let Some(host) = bookmark_favicon_host(&tab_url)
+                    && self.shared.store.bookmarks().iter().any(|b| {
+                        bookmark_favicon_host(&b.url).as_deref() == Some(host.as_str())
+                    })
+                {
+                    self.shared.store_bookmark_favicon(&tab_url, &img);
+                    self.shared.broadcast_bookmarks_changed();
                 }
                 self.sync_ui(false);
             }
@@ -7295,14 +7408,18 @@ impl AppController {
             .tabs
             .borrow()
             .active_tab()
-            .and_then(is_bookmarkable_tab);
-        let Some((url, title)) = target else {
+            .and_then(|t| is_bookmarkable_tab(t).map(|(url, title)| (t.id, url, title)));
+        let Some((tab_id, url, title)) = target else {
             return;
         };
 
         if self.shared.store.is_bookmarked(&url) {
             self.shared.store.remove_bookmark_by_url(&url);
+            self.shared.prune_bookmark_favicon_if_unused(&url);
         } else {
+            if let Some(img) = self.favicons.borrow().get(&tab_id).cloned() {
+                self.shared.store_bookmark_favicon(&url, &img);
+            }
             if self.shared.store.add_bookmark(&title, &url).is_some()
                 && self.shared.settings.borrow().bookmark_bar.is_none()
             {
@@ -7332,6 +7449,8 @@ impl AppController {
         }
         if visible {
             self.sync_bookmark_bar_items();
+        } else {
+            self.shared.prune_unused_bookmark_favicons();
         }
         if self.popup.mode() == Some(PopupMode::Menu) {
             self.popup.update_menu_state(self.current_menu_state());
@@ -7354,7 +7473,9 @@ impl AppController {
         if !self.bookmark_bar_attached.replace(true) {
             ui.set_bookmark_bar_items(ModelRc::from(Rc::clone(&self.bookmark_bar_model)));
         }
-        let items = build_bookmark_items(&self.shared.store.bookmarks(), "");
+        let items = build_bookmark_items(&self.shared.store.bookmarks(), "", |url| {
+            self.shared.resolve_bookmark_favicon(url)
+        });
         self.bookmark_bar_model.set_vec(items);
     }
 
@@ -7490,7 +7611,9 @@ impl AppController {
             ui.set_bookmarks_page_items(ModelRc::from(Rc::clone(&self.bookmarks_page_model)));
         }
         let query = self.bookmarks_query.borrow().clone();
-        let items = build_bookmark_items(&self.shared.store.bookmarks(), &query);
+        let items = build_bookmark_items(&self.shared.store.bookmarks(), &query, |url| {
+            self.shared.resolve_bookmark_favicon(url)
+        });
         self.bookmarks_page_model.set_vec(items);
     }
 
@@ -7512,7 +7635,17 @@ impl AppController {
         if self.shared.cfg.read_only || id <= 0 {
             return;
         }
+        let removed_url = self
+            .shared
+            .store
+            .bookmarks()
+            .into_iter()
+            .find(|b| b.id == id as u64)
+            .map(|b| b.url);
         if self.shared.store.remove_bookmark(id as u64) {
+            if let Some(url) = removed_url {
+                self.shared.prune_bookmark_favicon_if_unused(&url);
+            }
             self.shared.broadcast_bookmarks_changed();
         }
     }
@@ -8265,7 +8398,116 @@ fn build_history_rows(
     rows
 }
 
-fn build_bookmark_items(bookmarks: &[Bookmark], query: &str) -> Vec<BookmarkItem> {
+const MAX_BOOKMARK_FAVICON_DIM: u32 = 64;
+const MAX_BOOKMARK_FAVICON_FILE_BYTES: u64 = 64 * 1024;
+
+fn bookmark_favicon_host(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host.is_empty() { None } else { Some(host) }
+}
+
+fn favicon_cache_path(data_dir: &Path, host: &str) -> PathBuf {
+    let digest = Sha256::digest(host.as_bytes());
+    let mut name = String::with_capacity(36);
+    for b in &digest[..16] {
+        use std::fmt::Write;
+        let _ = write!(name, "{b:02x}");
+    }
+    name.push_str(".png");
+    data_dir.join("favicons").join(name)
+}
+
+fn save_slint_image_as_png(path: &Path, img: &Image) -> Option<()> {
+    let buf = img.to_rgba8()?;
+    let (w, h) = (buf.width(), buf.height());
+    if w == 0 || h == 0 || w > MAX_BOOKMARK_FAVICON_DIM || h > MAX_BOOKMARK_FAVICON_DIM {
+        return None;
+    }
+    let parent = path.parent()?;
+    fs::create_dir_all(parent).ok()?;
+    let mut encoded = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut encoded, w, h);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().ok()?;
+        writer.write_image_data(buf.as_bytes()).ok()?;
+    }
+    if encoded.len() as u64 > MAX_BOOKMARK_FAVICON_FILE_BYTES {
+        return None;
+    }
+    let tmp = path.with_extension(format!("png.tmp.{}", std::process::id()));
+    fs::write(&tmp, &encoded).ok()?;
+    if fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return None;
+    }
+    Some(())
+}
+
+fn load_png_as_slint_image(path: &Path) -> Option<Image> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_BOOKMARK_FAVICON_FILE_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(&bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let info = reader.info();
+    if info.width == 0
+        || info.height == 0
+        || info.width > MAX_BOOKMARK_FAVICON_DIM
+        || info.height > MAX_BOOKMARK_FAVICON_DIM
+    {
+        return None;
+    }
+    let out_len = reader.output_buffer_size()?;
+    let mut buf = vec![0u8; out_len];
+    let frame = reader.next_frame(&mut buf).ok()?;
+    let data = &buf[..frame.buffer_size()];
+    let rgba = match frame.color_type {
+        png::ColorType::Rgba => data.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity((frame.width * frame.height * 4) as usize);
+            for chunk in data.chunks_exact(3) {
+                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut out = Vec::with_capacity((frame.width * frame.height * 4) as usize);
+            for chunk in data.chunks_exact(2) {
+                out.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let mut out = Vec::with_capacity((frame.width * frame.height * 4) as usize);
+            for &g in data {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        png::ColorType::Indexed => return None,
+    };
+    let expected = (frame.width * frame.height * 4) as usize;
+    if rgba.len() != expected {
+        return None;
+    }
+    let pixels = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba, frame.width, frame.height);
+    Some(Image::from_rgba8(pixels))
+}
+
+fn build_bookmark_items(
+    bookmarks: &[Bookmark],
+    query: &str,
+    mut resolve_favicon: impl FnMut(&str) -> (Image, bool),
+) -> Vec<BookmarkItem> {
     let tokens: Vec<String> = query
         .split_whitespace()
         .map(str::to_lowercase)
@@ -8283,11 +8525,16 @@ fn build_bookmark_items(bookmarks: &[Bookmark], query: &str) -> Vec<BookmarkItem
                 .iter()
                 .all(|tok| t_low.contains(tok.as_str()) || u_low.contains(tok.as_str()))
         })
-        .map(|b| BookmarkItem {
-            id: b.id.min(i32::MAX as u64) as i32,
-            title: b.title.as_str().into(),
-            url: b.url.as_str().into(),
-            display_url: short_display_url(&b.url).into(),
+        .map(|b| {
+            let (favicon, has_favicon) = resolve_favicon(&b.url);
+            BookmarkItem {
+                id: b.id.min(i32::MAX as u64) as i32,
+                title: b.title.as_str().into(),
+                url: b.url.as_str().into(),
+                display_url: short_display_url(&b.url).into(),
+                favicon,
+                has_favicon,
+            }
         })
         .collect()
 }
@@ -10546,5 +10793,54 @@ mod tests {
         assert!(should_block_window_close(1, true, false));
         assert!(!should_block_window_close(1, false, false));
         assert!(!should_block_window_close(1, true, true));
+    }
+
+    #[test]
+    fn bookmark_favicon_host_cache_roundtrip_and_empty_titles() {
+        assert_eq!(
+            bookmark_favicon_host("https://Example.COM/path?q=1"),
+            Some("example.com".to_string())
+        );
+        assert_eq!(bookmark_favicon_host("simple://bokmarken"), None);
+        assert_eq!(bookmark_favicon_host("not a url"), None);
+
+        let dir = std::env::temp_dir().join(format!(
+            "sb_bm_fav_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = favicon_cache_path(&dir, "example.com");
+        assert!(path.starts_with(dir.join("favicons")));
+
+        let rgba = vec![255u8, 0, 128, 255, 0, 255, 128, 255, 10, 20, 30, 255, 200, 210, 220, 255];
+        let src = Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba, 2, 2));
+        save_slint_image_as_png(&path, &src).expect("save favicon png");
+        let loaded = load_png_as_slint_image(&path).expect("load favicon png");
+        let buf = loaded.to_rgba8().unwrap();
+        assert_eq!((buf.width(), buf.height()), (2, 2));
+        assert_eq!(buf.as_bytes(), rgba.as_slice());
+
+        // Oversized file guard rejects > 64 KB payloads.
+        fs::write(&path, vec![0u8; (MAX_BOOKMARK_FAVICON_FILE_BYTES + 1) as usize]).unwrap();
+        assert!(load_png_as_slint_image(&path).is_none());
+        let _ = fs::remove_dir_all(&dir);
+
+        let bookmarks = vec![
+            Bookmark {
+                id: 1,
+                title: String::new(),
+                url: "https://example.com/abc".into(),
+            },
+            Bookmark {
+                id: 2,
+                title: "Docs".into(),
+                url: "https://docs.example.org/".into(),
+            },
+        ];
+        let items = build_bookmark_items(&bookmarks, "example.com", |_| (Image::default(), false));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "");
+        assert_eq!(items[0].url, "https://example.com/abc");
+        assert!(!items[0].has_favicon);
     }
 }

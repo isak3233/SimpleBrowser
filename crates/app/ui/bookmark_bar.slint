@@ -8,10 +8,12 @@ import { BookmarksPage, BookmarkItem } from "bookmarks_page.slint";
 component BookmarkBarChip inherits Rectangle {
     in property <BookmarkItem> item;
     callback open-url(string);
+    callback tooltip-changed(bool, string, length, length);
 
+    property <bool> icon-only: root.item.title == "";
 
     height: 22px;
-    width: min(160px, chip-row.preferred-width);
+    width: root.icon-only ? 26px : min(160px, chip-row.preferred-width);
     horizontal-stretch: 0;
     border-radius: 5px;
     background: touch.pressed
@@ -19,22 +21,31 @@ component BookmarkBarChip inherits Rectangle {
         : (touch.has-hover ? Theme.bg-surface-hover : transparent);
 
     chip-row := HorizontalLayout {
-        padding-left: 7px;
-        padding-right: 8px;
-        spacing: 5px;
-        alignment: start;
+        padding-left: root.icon-only ? 6px : 7px;
+        padding-right: root.icon-only ? 6px : 8px;
+        spacing: root.icon-only ? 0px : 5px;
+        alignment: root.icon-only ? center : start;
 
-        Image {
+        if root.item.has-favicon : Image {
             y: (parent.height - self.height) / 2;
-            width: 12px;
-            height: 12px;
+            width: 14px;
+            height: 14px;
             horizontal-stretch: 0;
-            source: @image-url("icons/star-filled.svg");
-            colorize: touch.has-hover ? Theme.accent : Theme.text-muted;
+            source: root.item.favicon;
             image-fit: contain;
         }
 
-        Text {
+        if !root.item.has-favicon : Image {
+            y: (parent.height - self.height) / 2;
+            width: 14px;
+            height: 14px;
+            horizontal-stretch: 0;
+            source: @image-url("icons/globe.svg");
+            colorize: touch.has-hover ? Theme.text-primary : Theme.text-secondary;
+            image-fit: contain;
+        }
+
+        if !root.icon-only : Text {
             text: root.item.title;
             color: touch.has-hover ? Theme.text-primary : Theme.text-secondary;
             font-family: Theme.font-family;
@@ -49,7 +60,15 @@ component BookmarkBarChip inherits Rectangle {
         destination: root.item.url;
         mouse-cursor: pointer;
         accessible-role: button;
-        accessible-label: root.item.title;
+        accessible-label: root.icon-only ? root.item.url : root.item.title;
+        changed has-hover => {
+            root.tooltip-changed(
+                self.has-hover,
+                root.item.url,
+                root.absolute-position.x,
+                root.width
+            );
+        }
         activate => { root.open-url(root.item.url); }
     }
 }
@@ -61,6 +80,7 @@ export component BookmarkBar inherits Rectangle {
 
     callback open-url(string);
     callback open-all-bookmarks();
+    callback tooltip-changed(bool, string, length, length);
 
     height: 30px;
     background: Theme.bg-surface;
@@ -85,6 +105,9 @@ export component BookmarkBar inherits Rectangle {
             for item in root.bookmarks : BookmarkBarChip {
                 item: item;
                 open-url(u) => { root.open-url(u); }
+                tooltip-changed(show, text, ax, aw) => {
+                    root.tooltip-changed(show, text, ax, aw);
+                }
             }
         }
     }
