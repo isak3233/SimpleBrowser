@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod adblock;
+mod adblock_scriptlets;
 mod address;
 mod app;
 mod chrome;

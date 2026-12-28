@@ -60,7 +60,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2WebResourceRequestedEventArgs2,
 };
 use webview2_com::{
-    AcceleratorKeyPressedEventHandler, BytesReceivedChangedEventHandler,
+    AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
+    BytesReceivedChangedEventHandler,
     ClearBrowsingDataCompletedHandler, ContainsFullScreenElementChangedEventHandler,
     ContentLoadingEventHandler, DOMContentLoadedEventHandler,
     DevToolsProtocolEventReceivedEventHandler, DocumentTitleChangedEventHandler,
@@ -83,6 +84,7 @@ use wry::{
     WebViewExtWindows,
 };
 
+use crate::adblock_scriptlets::wrap_scriptlet_for_host;
 use crate::adblock::{
     AdblockRuntime, COSMETIC_BINDING_NAME, COSMETIC_OBSERVER_JS, COSMETIC_WORLD_NAME,
     NetworkDecision, build_hide_css, cdp_covers_frame, is_main_document_request,
@@ -740,6 +742,77 @@ pub struct WebTabCreateParams {
     pub on_blocked_activity: Rc<dyn Fn()>,
 }
 
+#[derive(Default)]
+struct TabScriptletState {
+    generation: u64,
+    registered_id: Option<String>,
+    registered_key: Option<(String, [u8; 32])>,
+}
+
+fn sync_scriptlet_for_url(
+    core: &ICoreWebView2,
+    adblock: &AdblockRuntime,
+    adblock_env_disabled: bool,
+    state: &Rc<RefCell<TabScriptletState>>,
+    url: &str,
+) {
+    let desired = if adblock_env_disabled || !adblock.is_site_active(url) {
+        None
+    } else {
+        adblock
+            .engine()
+            .and_then(|e| e.scriptlet_for_url(url))
+            .and_then(|s| wrap_scriptlet_for_host(url, &s))
+    };
+    let desired_key = desired.as_ref().map(|(h, _, hash)| (h.clone(), *hash));
+
+    let (old_id, generation) = {
+        let mut st = state.borrow_mut();
+        if st.registered_key == desired_key {
+            return;
+        }
+        st.generation = st.generation.wrapping_add(1);
+        st.registered_key = desired_key;
+        (st.registered_id.take(), st.generation)
+    };
+
+    if let Some(id) = old_id {
+        let _ = unsafe { core.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id)) };
+    }
+
+    if let Some((_, wrapped_js, _)) = desired {
+        let core_cb = core.clone();
+        let state_cb = Rc::clone(state);
+        let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
+            move |hr, id_pw| {
+                if hr.is_ok() {
+                    let id = id_pw.to_string();
+                    if !id.is_empty() {
+                        let stale = {
+                            let mut st = state_cb.borrow_mut();
+                            if st.generation == generation {
+                                st.registered_id = Some(id.clone());
+                                false
+                            } else {
+                                true
+                            }
+                        };
+                        if stale {
+                            let _ = unsafe {
+                                core_cb.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id))
+                            };
+                        }
+                    }
+                }
+                Ok(())
+            },
+        ));
+        let _ = unsafe {
+            core.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(wrapped_js), &handler)
+        };
+    }
+}
+
 pub struct WebTab {
     webview: WebView,
     /// Set when the tab is gone and only its download keeps this view alive.
@@ -748,6 +821,9 @@ pub struct WebTab {
     twitch_force_web: Rc<Cell<bool>>,
     /// The fullscreen flag of the window that holds the tab; swapped when the tab moves.
     fullscreen_flag: Rc<RefCell<Rc<Cell<bool>>>>,
+    adblock: Rc<AdblockRuntime>,
+    adblock_env_disabled: bool,
+    scriptlet_state: Rc<RefCell<TabScriptletState>>,
 }
 
 impl WebTab {
@@ -805,6 +881,9 @@ impl WebTab {
             })),
             twitch_force_web: Rc::new(Cell::new(params.twitch_force_web)),
             fullscreen_flag: Rc::new(RefCell::new(params.is_fullscreen)),
+            adblock: Rc::clone(&params.adblock),
+            adblock_env_disabled: params.adblock_env_disabled,
+            scriptlet_state: Rc::new(RefCell::new(TabScriptletState::default())),
         };
 
         if params.muted {
@@ -817,6 +896,7 @@ impl WebTab {
             Rc::clone(&tab.twitch_force_web),
             params.adblock,
             params.adblock_env_disabled,
+            Rc::clone(&tab.scriptlet_state),
             on_event,
             params.on_blocked_activity,
         )?;
@@ -880,6 +960,13 @@ impl WebTab {
     }
 
     pub fn navigate(&self, url: &str) -> Result<(), String> {
+        sync_scriptlet_for_url(
+            &self.core_webview(),
+            &self.adblock,
+            self.adblock_env_disabled,
+            &self.scriptlet_state,
+            url,
+        );
         self.webview
             .load_url(url)
             .map_err(|e| format!("Kunde inte öppna {url}: {e}"))
@@ -896,6 +983,24 @@ impl WebTab {
     }
 
     pub fn reload(&self) {
+        let url = {
+            let nav = self.nav.borrow();
+            let committed = nav.committed();
+            if !committed.is_empty() {
+                committed.to_string()
+            } else {
+                nav.pending_url().to_string()
+            }
+        };
+        if !url.is_empty() {
+            sync_scriptlet_for_url(
+                &self.core_webview(),
+                &self.adblock,
+                self.adblock_env_disabled,
+                &self.scriptlet_state,
+                &url,
+            );
+        }
         self.nav.borrow_mut().request_traversal(Instant::now());
         let _ = self.webview.reload();
     }
@@ -1112,6 +1217,7 @@ impl WebTab {
         twitch_force_web: Rc<Cell<bool>>,
         adblock: Rc<AdblockRuntime>,
         adblock_env_disabled: bool,
+        scriptlet_state: Rc<RefCell<TabScriptletState>>,
         on_event: WebEventCallback,
         on_blocked_activity: Rc<dyn Fn()>,
     ) -> Result<(), String> {
@@ -1206,9 +1312,11 @@ impl WebTab {
             let nav = Rc::clone(&nav);
             let download_started = Rc::clone(&download_started);
             let twitch_force_web = Rc::clone(&twitch_force_web);
+            let adblock = Rc::clone(&adblock);
+            let scriptlet_state = Rc::clone(&scriptlet_state);
             unsafe {
                 core.add_NavigationStarting(
-                    &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                    &NavigationStartingEventHandler::create(Box::new(move |wv, args| {
                         let Some(args) = args else { return Ok(()) };
                         let mut pwstr = PWSTR::null();
                         let mut url = if args.Uri(&mut pwstr).is_ok() {
@@ -1261,6 +1369,17 @@ impl WebTab {
                         latest_nav_id.set(nav_id);
                         download_started.set(false);
                         nav.borrow_mut().navigation_starting(nav_id, &url);
+                        if !adblock_env_disabled
+                            && let Some(wv) = wv
+                        {
+                            sync_scriptlet_for_url(
+                                &wv,
+                                &adblock,
+                                adblock_env_disabled,
+                                &scriptlet_state,
+                                &url,
+                            );
+                        }
                         on_event(WebEvent::NavigationStarting { tab_id });
                         Ok(())
                     })),

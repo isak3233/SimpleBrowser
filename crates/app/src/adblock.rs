@@ -47,6 +47,7 @@ use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows_core::{HSTRING, PCWSTR, w};
 
+use crate::adblock_scriptlets::{TRUSTED_SCRIPTLET_PERMISSION, builtin_scriptlet_resources};
 use crate::memory;
 
 /// Embedded site-polish filter list for Swedish news sites (Expressen / Aftonbladet).
@@ -55,7 +56,7 @@ pub const SIMPLEBROWSER_FILTERS: &str = include_str!("../assets/simplebrowser-fi
 /// Included in the serialized cache key so upgrading `adblock` invalidates old caches cleanly.
 const ADBLOCK_CRATE_VERSION: &str = "0.14.0";
 const CACHE_MAGIC: &[u8; 4] = b"SBAC";
-const CACHE_FORMAT_VERSION: u32 = 1;
+const CACHE_FORMAT_VERSION: u32 = 2;
 const CACHE_HEADER_LEN: usize = 4 + 4 + 32;
 /// Position and size of the crate-version field in `adblock`'s own serialized header
 /// (magic 4, format 1, padding 3, checksum 8, version 16; see its `data_format` module).
@@ -98,6 +99,7 @@ pub struct FilterListSpec {
     pub url: &'static str,
     pub min_rules: usize,
     pub default_expires_secs: u64,
+    pub trusted_scriptlets: bool,
 }
 
 /// Official upstream HTTPS filter lists (fetched at runtime into `<data_dir>/adblock/lists/`).
@@ -108,6 +110,7 @@ pub const FILTER_LISTS: &[FilterListSpec] = &[
         url: "https://easylist.to/easylist/easylist.txt",
         min_rules: 5_000,
         default_expires_secs: 4 * MIN_EXPIRES_SECS,
+        trusted_scriptlets: false,
     },
     FilterListSpec {
         id: "easyprivacy",
@@ -115,6 +118,7 @@ pub const FILTER_LISTS: &[FilterListSpec] = &[
         url: "https://easylist.to/easylist/easyprivacy.txt",
         min_rules: 5_000,
         default_expires_secs: 4 * MIN_EXPIRES_SECS,
+        trusted_scriptlets: false,
     },
     FilterListSpec {
         id: "frellwit-swedish",
@@ -122,6 +126,7 @@ pub const FILTER_LISTS: &[FilterListSpec] = &[
         url: "https://raw.githubusercontent.com/lassekongo83/Frellwits-filter-lists/master/Frellwits-Swedish-Filter.txt",
         min_rules: 300,
         default_expires_secs: 4 * MIN_EXPIRES_SECS,
+        trusted_scriptlets: false,
     },
     FilterListSpec {
         id: "ublock-filters",
@@ -129,6 +134,7 @@ pub const FILTER_LISTS: &[FilterListSpec] = &[
         url: "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt",
         min_rules: 1_000,
         default_expires_secs: 5 * MIN_EXPIRES_SECS,
+        trusted_scriptlets: true,
     },
     FilterListSpec {
         id: "ublock-unbreak",
@@ -136,6 +142,7 @@ pub const FILTER_LISTS: &[FilterListSpec] = &[
         url: "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/unbreak.txt",
         min_rules: 200,
         default_expires_secs: 5 * MIN_EXPIRES_SECS,
+        trusted_scriptlets: true,
     },
     FilterListSpec {
         id: "ublock-quick-fixes",
@@ -143,6 +150,7 @@ pub const FILTER_LISTS: &[FilterListSpec] = &[
         url: "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/quick-fixes.txt",
         min_rules: 20,
         default_expires_secs: MIN_EXPIRES_SECS,
+        trusted_scriptlets: true,
     },
 ];
 
@@ -623,7 +631,23 @@ impl AdblockEngine {
         let mut set = FilterSet::new(false);
         set.add_filter_list(text.to_string(), ParseOptions::default());
         let mut engine = Engine::new_with_filter_set(set);
-        engine.use_resources(builtin_redirect_resources());
+        engine.use_resources(builtin_resources());
+        Self {
+            engine,
+            cache_key: [0u8; 32],
+        }
+    }
+
+    #[cfg(test)]
+    pub fn from_trusted_filter_list_text(text: &str) -> Self {
+        let mut set = FilterSet::new(false);
+        let opts = ParseOptions {
+            permissions: TRUSTED_SCRIPTLET_PERMISSION,
+            ..Default::default()
+        };
+        set.add_filter_list(text.to_string(), opts);
+        let mut engine = Engine::new_with_filter_set(set);
+        engine.use_resources(builtin_resources());
         Self {
             engine,
             cache_key: [0u8; 32],
@@ -688,7 +712,8 @@ impl AdblockEngine {
     }
 
     /// Computes site-specific hide selectors, exceptions, and `generichide` flag for `url`.
-    /// Note: Scriptlets (`injected_script`) are intentionally not executed; see README.md.
+    /// Note: Scriptlets (`injected_script`) are retrieved separately via [`Self::scriptlet_for_url`]
+    /// for main-world pre-page execution.
     pub fn cosmetic_for_url(&self, url: &str) -> PageCosmeticState {
         if !url.starts_with("http://") && !url.starts_with("https://") {
             return PageCosmeticState::default();
@@ -704,6 +729,19 @@ impl AdblockEngine {
             hide_selectors,
             exceptions: res.exceptions,
             generichide: res.generichide,
+        }
+    }
+
+    /// Returns the expanded scriptlet bundle for `url`, or `None` when no scriptlet rules match.
+    pub fn scriptlet_for_url(&self, url: &str) -> Option<String> {
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            return None;
+        }
+        let script = self.engine.url_cosmetic_resources(url).injected_script;
+        if script.trim().is_empty() {
+            None
+        } else {
+            Some(script)
         }
     }
 
@@ -770,6 +808,13 @@ fn is_safe_css_selector(s: &str) -> bool {
         }
     }
     quote.is_none() && closers.is_empty()
+}
+
+/// Combines clean-room `$redirect` placeholders with SimpleBrowser's MIT scriptlets.
+fn builtin_resources() -> Vec<Resource> {
+    let mut resources = builtin_redirect_resources();
+    resources.extend(builtin_scriptlet_resources());
+    resources
 }
 
 /// Clean-room minimal `$redirect` placeholder resources (empty/noop JS, CSS, HTML, text, JSON,
@@ -1177,7 +1222,7 @@ pub fn deserialize_engine_cache(
     engine
         .deserialize(payload)
         .map_err(|e| format!("Korrupt eller inkompatibel adblock-cache: {e:?}"))?;
-    engine.use_resources(builtin_redirect_resources());
+    engine.use_resources(builtin_resources());
     Ok(engine)
 }
 
@@ -1598,12 +1643,26 @@ fn build_cache_from_disk_lists(lists_dir: &Path, cache_path: &Path) -> Option<Re
             {
                 let hash = sha256(text.as_bytes());
                 key_inputs.push((spec.id, hash));
-                filter_set.add_filter_list(text, ParseOptions::default());
+                let opts = ParseOptions {
+                    permissions: if spec.trusted_scriptlets {
+                        TRUSTED_SCRIPTLET_PERMISSION
+                    } else {
+                        PermissionMask::default()
+                    },
+                    ..Default::default()
+                };
+                filter_set.add_filter_list(text, opts);
             }
         }
 
         // Always include SimpleBrowser's own small embedded rules for Swedish news sites.
-        filter_set.add_filter_list(SIMPLEBROWSER_FILTERS.to_string(), ParseOptions::default());
+        filter_set.add_filter_list(
+            SIMPLEBROWSER_FILTERS.to_string(),
+            ParseOptions {
+                permissions: TRUSTED_SCRIPTLET_PERMISSION,
+                ..Default::default()
+            },
+        );
 
         let cache_key = compute_cache_key(&key_inputs);
         let list_count = key_inputs.len();
@@ -2451,5 +2510,26 @@ example.com##.ad
             "",
             "http://example.com/",
         ));
+    }
+
+    #[test]
+    fn scriptlet_for_url_respects_domain_and_trust_permission() {
+        let rules = "www.youtube.com##+js(set, ytInitialPlayerResponse.adPlacements, undefined)\n\
+                     www.youtube.com##+js(trusted-rpfr, '\"adSlots\"', '\"no_ads\"', player?)\n";
+        let trusted = AdblockEngine::from_trusted_filter_list_text(rules);
+        let yt = trusted
+            .scriptlet_for_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+            .expect("youtube scriptlet should expand");
+        assert!(yt.contains("sbSetConstant("));
+        assert!(yt.contains("sbTrustedReplaceFetch("));
+        assert!(trusted.scriptlet_for_url("https://example.com/").is_none());
+        assert!(trusted.scriptlet_for_url("simple://newtab").is_none());
+
+        let untrusted = AdblockEngine::from_filter_list_text(rules);
+        let yt_u = untrusted
+            .scriptlet_for_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+            .expect("untrusted set-constant should expand");
+        assert!(yt_u.contains("sbSetConstant("));
+        assert!(!yt_u.contains("sbTrustedReplaceFetch("));
     }
 }
