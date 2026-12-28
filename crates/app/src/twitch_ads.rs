@@ -32,6 +32,8 @@ const HANDOFF_TIMEOUT: Duration = Duration::from_secs(6);
 const COVER_TIME: Duration = Duration::from_millis(300);
 /// How long the old, muted player stays below the new one.
 const RETIRE_TIME: Duration = Duration::from_millis(300);
+/// How long after parking to release free heap a second time, once background teardown settles.
+const IDLE_SETTLE_RELEASE: Duration = Duration::from_secs(12);
 /// How long an idle second player is kept for reuse after the last switch.
 const IDLE_KEEP_TIME: Duration = Duration::from_secs(5 * 60);
 const LOG_NAME: &str = "twitch-annonser.log";
@@ -85,12 +87,47 @@ struct Standby {
     covered: Option<Instant>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct IdlePolicy {
+    released_on_idle: bool,
+    released_after_settle: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IdleStep {
+    release_heap: bool,
+    drop_player: bool,
+}
+
+impl IdlePolicy {
+    fn step(&mut self, elapsed: Duration, is_idle: bool) -> IdleStep {
+        if elapsed >= IDLE_KEEP_TIME {
+            return IdleStep {
+                release_heap: false,
+                drop_player: true,
+            };
+        }
+        let mut release_heap = false;
+        if is_idle && !self.released_on_idle {
+            self.released_on_idle = true;
+            release_heap = true;
+        }
+        if is_idle && elapsed >= IDLE_SETTLE_RELEASE && !self.released_after_settle {
+            self.released_after_settle = true;
+            release_heap = true;
+        }
+        IdleStep {
+            release_heap,
+            drop_player: false,
+        }
+    }
+}
+
 /// A retired player stopped and kept hidden so the next switch reuses its core.
 struct IdlePlayer {
     player: Rc<MpvPlayer>,
     since: Instant,
-    /// Set once `idle-active` confirms `stop` freed its buffers and free heap was returned.
-    heap_released: bool,
+    policy: IdlePolicy,
 }
 
 struct AdTab {
@@ -287,7 +324,7 @@ impl AdTab {
         let prev = self.idle.replace(IdlePlayer {
             player,
             since: Instant::now(),
-            heap_released: false,
+            policy: IdlePolicy::default(),
         });
         dropped.extend(prev.map(|i| i.player));
     }
@@ -447,13 +484,12 @@ impl AdTab {
             self.park(standby.player, dropped);
         }
         if let Some(idle) = &mut self.idle {
-            if !idle.heap_released && idle.player.is_idle() {
-                idle.heap_released = true;
+            let is_idle = idle.player.is_idle();
+            let step = idle.policy.step(idle.since.elapsed(), is_idle);
+            if step.release_heap {
                 *release_heap = true;
-            } else {
-                idle.player.pump_events();
             }
-            if idle.since.elapsed() >= IDLE_KEEP_TIME {
+            if step.drop_player {
                 dropped.extend(self.idle.take().map(|i| i.player));
             }
         }
@@ -1075,5 +1111,58 @@ mod tests {
         assert!(is_ad(fake.apply(live, Some(Duration::from_secs(5)), now)));
         assert_eq!(fake.apply(Poll::Ended, None, now), Poll::Ended);
         assert_eq!(Fake::default().apply(live, None, now), live);
+    }
+
+    #[test]
+    fn idle_policy_releases_heap_at_idle_and_settle_then_drops_after_keep_time() {
+        let mut p = IdlePolicy::default();
+        // Still stopping: do nothing.
+        assert_eq!(
+            p.step(Duration::from_millis(100), false),
+            IdleStep {
+                release_heap: false,
+                drop_player: false,
+            }
+        );
+        // Becomes idle: release heap once.
+        assert_eq!(
+            p.step(Duration::from_millis(250), true),
+            IdleStep {
+                release_heap: true,
+                drop_player: false,
+            }
+        );
+        // Subsequent ticks before settle: no repeat release.
+        assert_eq!(
+            p.step(Duration::from_secs(5), true),
+            IdleStep {
+                release_heap: false,
+                drop_player: false,
+            }
+        );
+        // Settle point reached: release heap once more.
+        assert_eq!(
+            p.step(IDLE_SETTLE_RELEASE, true),
+            IdleStep {
+                release_heap: true,
+                drop_player: false,
+            }
+        );
+        // After settle and before keep limit: quiet.
+        assert_eq!(
+            p.step(IDLE_KEEP_TIME - Duration::from_secs(1), true),
+            IdleStep {
+                release_heap: false,
+                drop_player: false,
+            }
+        );
+        // Keep limit reached: drop the idle core.
+        assert_eq!(
+            p.step(IDLE_KEEP_TIME, true),
+            IdleStep {
+                release_heap: false,
+                drop_player: true,
+            }
+        );
     }
 }

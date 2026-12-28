@@ -2,6 +2,18 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Opts into Windows 10/11's Segment Heap so transient video-player bursts do not leave
+/// fragmented 16 MiB legacy NT heap segments pinned in commit and working set.
+const APP_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
+  <application>
+    <windowsSettings>
+      <heapType xmlns="http://schemas.microsoft.com/SMI/2020/WindowsSettings">SegmentHeap</heapType>
+    </windowsSettings>
+  </application>
+</assembly>
+"#;
+
 fn main() {
     slint_build::compile("ui/main.slint").expect("Failed to compile Slint UI");
 
@@ -48,6 +60,7 @@ fn main() {
             .set("ProductVersion", &version)
             .set_version_info(winresource::VersionInfo::FILEVERSION, number)
             .set_version_info(winresource::VersionInfo::PRODUCTVERSION, number)
+            .set_manifest(APP_MANIFEST)
             .compile()
             .expect("Failed to compile Windows icon/version resources");
     }
