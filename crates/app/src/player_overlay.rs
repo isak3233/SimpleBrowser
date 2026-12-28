@@ -324,26 +324,29 @@ impl OverlayLayout {
 
             let avail_slider = left_limit - left_cursor;
             let want_slider = px(slider_logical_w);
-            if volume_expanded && want_slider > 0.0 && avail_slider >= px(36.0) {
+            let can_show_slider = want_slider > 0.0 && avail_slider >= px(36.0);
+            if can_show_slider {
                 let sw = want_slider.min(avail_slider);
                 let slider_hit = Rect::new(left_cursor, bar_y, sw, btn_size);
-                let track_pad = px(6.0).min(sw * 0.2);
-                let track_h = px(4.0).max(2.0);
-                let track_w = (sw - track_pad * 2.0).max(4.0);
-                let track_y = bar_y + ((btn_size - track_h) * 0.5).round();
-                layout.volume_slider_hit = Some(slider_hit);
-                layout.volume_slider_track = Some(Rect::new(
-                    left_cursor + track_pad,
-                    track_y,
-                    track_w,
-                    track_h,
-                ));
                 layout.volume_hover_zone = Some(Rect::new(
                     vol_btn.x,
                     bar_y,
                     slider_hit.right() - vol_btn.x,
                     btn_size,
                 ));
+                if volume_expanded {
+                    let track_pad = px(6.0).min(sw * 0.2);
+                    let track_h = px(4.0).max(2.0);
+                    let track_w = (sw - track_pad * 2.0).max(4.0);
+                    let track_y = bar_y + ((btn_size - track_h) * 0.5).round();
+                    layout.volume_slider_hit = Some(slider_hit);
+                    layout.volume_slider_track = Some(Rect::new(
+                        left_cursor + track_pad,
+                        track_y,
+                        track_w,
+                        track_h,
+                    ));
+                }
             } else {
                 layout.volume_hover_zone = Some(vol_btn);
             }
@@ -948,11 +951,26 @@ impl OverlayController {
         self.cursor_hidden = false;
 
         // If controls were already visible, hit-test against them; if hidden, still allow CenterPlay.
-        let layout = if was_visible {
+        let mut layout = if was_visible {
             self.layout()
         } else {
             OverlayLayout::compute(self.viewport, &self.state, false, false, false)
         };
+        if was_visible
+            && !self.volume_expanded
+            && layout.is_in_volume_hover_zone(px, py)
+            && !matches!(
+                layout.hit_test(px, py),
+                Some(
+                    HitTarget::QualityItem(_)
+                        | HitTarget::QualityMenuBackdrop
+                        | HitTarget::VolumeButton
+                )
+            )
+        {
+            self.volume_expanded = true;
+            layout = self.layout();
+        }
         let target = layout.hit_test(px, py);
         self.hover_target = target;
 
@@ -1082,7 +1100,14 @@ impl OverlayController {
 
         let layout = self.layout();
         let target = layout.hit_test(px, py);
-        if target.is_some() {
+        let in_unexpanded_vol_slot = self.controls_visible
+            && !self.volume_expanded
+            && layout.is_in_volume_hover_zone(px, py)
+            && !matches!(
+                target,
+                Some(HitTarget::QualityItem(_) | HitTarget::QualityMenuBackdrop)
+            );
+        if target.is_some() || in_unexpanded_vol_slot {
             // Double-clicking a button/slider/menu item acts like a second click, never fullscreen.
             return self.on_left_down(px, py);
         }
@@ -2526,6 +2551,29 @@ mod tests {
                                     );
                                 }
                             }
+                            if let Some(zone) = layout.volume_hover_zone {
+                                assert!(
+                                    zone.x >= -0.5
+                                        && zone.y >= -0.5
+                                        && zone.right() <= pw as f32 + 0.5
+                                        && zone.bottom() <= ph as f32 + 0.5,
+                                    "volume hover zone {zone:?} out of bounds {pw}x{ph} @ {scale}x"
+                                );
+                                for other in [
+                                    layout.play_pause,
+                                    layout.settings,
+                                    layout.theater,
+                                    layout.fullscreen,
+                                ]
+                                .into_iter()
+                                .flatten()
+                                {
+                                    assert!(
+                                        !zone.intersects(other),
+                                        "volume hover zone {zone:?} overlaps control {other:?} at {lw}x{lh} @ {scale}x"
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -2848,6 +2896,74 @@ mod tests {
         assert!(handled);
         assert!(out.actions.is_empty());
         assert_eq!(ctrl.state.volume, 0.75);
+    }
+
+    #[test]
+    fn volume_hover_zone_expands_slider_from_slider_slot_directly() {
+        let mut ctrl = playing_controller();
+        assert!(ctrl.layout().volume_slider_hit.is_none());
+        let vol_btn = ctrl.layout().volume_button.unwrap();
+        let hover_zone = ctrl
+            .layout()
+            .volume_hover_zone
+            .expect("volume hover zone should include the slider slot");
+        assert!(hover_zone.right() > vol_btn.right() + 36.0);
+
+        let slot_x = vol_btn.right() + (hover_zone.right() - vol_btn.right()) * 0.5;
+        let slot_y = vol_btn.center_y();
+
+        // Hover directly over the empty slider slot -> expands immediately with hand cursor.
+        let hover = ctrl.on_mouse_move(slot_x, slot_y);
+        assert_eq!(hover.cursor, CursorState::Hand);
+        assert!(ctrl.layout().volume_slider_hit.is_some());
+        let track = ctrl.layout().volume_slider_track.unwrap();
+
+        // Drag and wheel work immediately in the expanded slider slot.
+        let drag = ctrl.on_left_down(track.x + track.w * 0.25, slot_y);
+        assert_eq!(drag.capture, CaptureCommand::Acquire);
+        assert_eq!(drag.actions, vec![OverlayAction::SetVolume(0.25)]);
+        ctrl.on_left_up(track.x + track.w * 0.25, slot_y);
+
+        let (handled, wheel) = ctrl.on_mouse_wheel(slot_x, slot_y, 2.0);
+        assert!(handled);
+        assert_eq!(wheel.actions, vec![OverlayAction::SetVolume(0.35)]);
+
+        // Moving away collapses the slider.
+        ctrl.on_mouse_move(640.0, 200.0);
+        assert!(ctrl.layout().volume_slider_hit.is_none());
+
+        // Mouse wheel directly on the unexpanded slider slot expands and adjusts volume.
+        let (handled2, wheel2) = ctrl.on_mouse_wheel(slot_x, slot_y, -1.0);
+        assert!(handled2);
+        assert!(ctrl.layout().volume_slider_hit.is_some());
+        assert_eq!(wheel2.actions, vec![OverlayAction::SetVolume(0.3)]);
+
+        // Direct click-drag on the unexpanded slider slot (without prior hover) expands and drags.
+        ctrl.on_mouse_move(640.0, 200.0);
+        assert!(ctrl.layout().volume_slider_hit.is_none());
+        let direct_down = ctrl.on_left_down(track.x + track.w * 0.75, slot_y);
+        assert_eq!(direct_down.capture, CaptureCommand::Acquire);
+        assert!(ctrl.layout().volume_slider_hit.is_some());
+        assert_eq!(direct_down.actions, vec![OverlayAction::SetVolume(0.75)]);
+        ctrl.on_left_up(track.x + track.w * 0.75, slot_y);
+
+        // When a quality menu overlaps the slider slot, hovering it does NOT expand the slider.
+        let mut narrow = OverlayController::new(vp(320, 220, 1.0));
+        narrow.set_enabled(true);
+        narrow.set_state(sample_state());
+        narrow.on_mouse_move(160.0, 110.0);
+        let cog = narrow.layout().settings.unwrap();
+        click(&mut narrow, cog);
+        let n_btn = narrow.layout().volume_button.unwrap();
+        let n_zone = narrow.layout().volume_hover_zone.unwrap();
+        if let Some(qm) = narrow.layout().quality_menu {
+            let n_slot_x = n_btn.right() + (n_zone.right() - n_btn.right()) * 0.5;
+            let n_slot_y = n_btn.center_y();
+            if qm.panel.contains(n_slot_x, n_slot_y) {
+                narrow.on_mouse_move(n_slot_x, n_slot_y);
+                assert!(narrow.layout().volume_slider_hit.is_none());
+            }
+        }
     }
 
     #[test]
