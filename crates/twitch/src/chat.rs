@@ -30,6 +30,21 @@ const KEEPALIVE_IDLE: Duration = Duration::from_secs(6 * 60);
 const KEEPALIVE_PONG_TIMEOUT: Duration = Duration::from_secs(10);
 const BACKOFF_SECS: &[u64] = &[1, 2, 5, 10, 30];
 
+/// Viewer follow relationship relative to the current channel, used to decide
+/// whether followers-only mode applies to the viewer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FollowAge {
+    /// Anonymous viewer: followers-only applies.
+    #[default]
+    LoggedOut,
+    /// Logged in, follow status still unknown/loading: avoid flashing followers-only.
+    Unknown,
+    /// Logged in, confirmed not following.
+    NotFollowing,
+    /// Logged in, confirmed following since UTC Unix seconds (`None` if timestamp missing).
+    FollowingSince(Option<i64>),
+}
+
 /// Active chat modes for a channel, kept in sync with IRC `ROOMSTATE`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoomState {
@@ -116,13 +131,52 @@ impl RoomState {
             || self.r9k
     }
 
-    /// Formats the active chat modes into a single Swedish summary row (empty if none are active).
-    pub fn format_modes_sv(&self) -> String {
+    /// Returns whether followers-only mode currently restricts a viewer with `follow` status.
+    pub fn followers_only_applies(&self, follow: FollowAge, now_unix_secs: i64) -> bool {
+        let Some(mins) = self.followers_only_mins else {
+            return false;
+        };
+        match follow {
+            FollowAge::LoggedOut | FollowAge::NotFollowing => true,
+            FollowAge::Unknown | FollowAge::FollowingSince(None) => false,
+            FollowAge::FollowingSince(Some(followed_at)) => {
+                if mins == 0 {
+                    false
+                } else {
+                    now_unix_secs < followed_at.saturating_add(i64::from(mins).saturating_mul(60))
+                }
+            }
+        }
+    }
+
+    /// Returns the UTC Unix second when a currently active followers-only wait expires
+    /// for a follower whose `followed_at` timestamp is known.
+    pub fn followers_only_expires_at(
+        &self,
+        follow: FollowAge,
+        now_unix_secs: i64,
+    ) -> Option<i64> {
+        let mins = self.followers_only_mins?;
+        if mins == 0 {
+            return None;
+        }
+        let FollowAge::FollowingSince(Some(followed_at)) = follow else {
+            return None;
+        };
+        let expires = followed_at.saturating_add(i64::from(mins).saturating_mul(60));
+        (now_unix_secs < expires).then_some(expires)
+    }
+
+    /// Formats the active chat modes that apply to a viewer with `follow` status
+    /// into a single Swedish summary row (empty if none apply).
+    pub fn format_modes_sv_for(&self, follow: FollowAge, now_unix_secs: i64) -> String {
         let mut parts: Vec<String> = Vec::new();
         if self.emote_only {
             parts.push("Chatt med endast emotes".to_string());
         }
-        if let Some(mins) = self.followers_only_mins {
+        if let Some(mins) = self.followers_only_mins
+            && self.followers_only_applies(follow, now_unix_secs)
+        {
             parts.push(format_followers_only_sv(mins));
         }
         if self.subs_only {
@@ -135,6 +189,11 @@ impl RoomState {
             parts.push("Endast unika meddelanden".to_string());
         }
         parts.join(" · ")
+    }
+
+    /// Formats the active chat modes into a single Swedish summary row (empty if none are active).
+    pub fn format_modes_sv(&self) -> String {
+        self.format_modes_sv_for(FollowAge::LoggedOut, 0)
     }
 }
 
@@ -1723,6 +1782,62 @@ mod tests {
             state.followers_only_mins = Some(mins);
             assert_eq!(state.format_modes_sv(), expected);
         }
+    }
+
+    #[test]
+    fn followers_only_mode_respects_viewer_follow_age_and_expiry() {
+        let followed_at = 1_700_000_000i64;
+        let state = RoomState {
+            emote_only: true,
+            followers_only_mins: Some(10),
+            subs_only: false,
+            slow_secs: 30,
+            r9k: false,
+        };
+
+        assert!(state.followers_only_applies(FollowAge::LoggedOut, followed_at));
+        assert!(state.followers_only_applies(FollowAge::NotFollowing, followed_at));
+        assert!(!state.followers_only_applies(FollowAge::Unknown, followed_at));
+        assert!(!state.followers_only_applies(FollowAge::FollowingSince(None), followed_at));
+
+        // 1 second before threshold: shown and expires_at is set.
+        assert!(state.followers_only_applies(FollowAge::FollowingSince(Some(followed_at)), followed_at + 599));
+        assert_eq!(
+            state.followers_only_expires_at(FollowAge::FollowingSince(Some(followed_at)), followed_at + 599),
+            Some(followed_at + 600)
+        );
+        assert_eq!(
+            state.format_modes_sv_for(FollowAge::FollowingSince(Some(followed_at)), followed_at + 599),
+            "Chatt med endast emotes · Chatt endast för följare (10 minuter) · Långsam chatt (30 s)"
+        );
+
+        // At exact threshold: hidden, other modes remain.
+        assert!(!state.followers_only_applies(FollowAge::FollowingSince(Some(followed_at)), followed_at + 600));
+        assert_eq!(
+            state.followers_only_expires_at(FollowAge::FollowingSince(Some(followed_at)), followed_at + 600),
+            None
+        );
+        assert_eq!(
+            state.format_modes_sv_for(FollowAge::FollowingSince(Some(followed_at)), followed_at + 600),
+            "Chatt med endast emotes · Långsam chatt (30 s)"
+        );
+
+        // Unknown hides only followers-only so emote-only and slow remain visible.
+        assert_eq!(
+            state.format_modes_sv_for(FollowAge::Unknown, followed_at),
+            "Chatt med endast emotes · Långsam chatt (30 s)"
+        );
+
+        // followers-only=0 (all followers) never restricts an existing follower.
+        let any_follower = RoomState {
+            followers_only_mins: Some(0),
+            ..RoomState::default()
+        };
+        assert!(!any_follower.followers_only_applies(FollowAge::FollowingSince(Some(followed_at)), followed_at));
+        assert_eq!(
+            any_follower.followers_only_expires_at(FollowAge::FollowingSince(Some(followed_at)), followed_at),
+            None
+        );
     }
 
     #[test]

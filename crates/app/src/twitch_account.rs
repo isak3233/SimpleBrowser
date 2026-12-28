@@ -14,8 +14,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use sb_twitch::{
-    AuthError, EmoteMap, Endpoints, HelixClient, HelixError, OAUTH_SCOPES, SendError, StreamCard,
-    UserEmote, Validated, WebError,
+    AuthError, EmoteMap, Endpoints, FollowAge, HelixClient, HelixError, OAUTH_SCOPES, SendError,
+    StreamCard, UserEmote, Validated, WebError,
 };
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel, Weak};
 use webview2_com::GetCookiesCompletedHandler;
@@ -24,7 +24,7 @@ use windows_core::{HSTRING, Interface, PWSTR};
 
 use crate::twitch::{AccountView, TwitchController};
 use crate::twitch_login::{self, Redirect, Secret};
-use crate::twitch_util::format_short_sv;
+use crate::twitch_util::{format_short_sv, parse_rfc3339_utc_secs};
 use crate::twitch_vault::{self, Saved, WebSaved};
 use crate::{
     EmoteItem, MainWindow, SidebarChannel, TwitchChannel, TwitchLogin, TwitchLoginState,
@@ -129,7 +129,7 @@ pub enum AccountEvent {
     FollowingKnown {
         epoch: u64,
         channel_id: String,
-        result: Result<bool, HelixError>,
+        result: Result<Option<String>, HelixError>,
     },
     Sent {
         epoch: u64,
@@ -258,6 +258,13 @@ struct WindowTarget {
     twitch: RcWeak<TwitchController>,
 }
 
+/// Cached follow relationship and parsed UTC follow timestamp (if following).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FollowRecord {
+    following: bool,
+    followed_at_secs: Option<i64>,
+}
+
 /// A follow or unfollow that has been asked for.
 struct FollowJob {
     login: String,
@@ -293,7 +300,7 @@ struct Inner {
     /// Bumped when what the sidebar and the Following view show changes.
     version: u64,
 
-    following: HashMap<String, (bool, Instant)>,
+    following: HashMap<String, (FollowRecord, Instant)>,
     following_busy: HashSet<String>,
     /// By channel id.
     follow_jobs: HashMap<String, FollowJob>,
@@ -876,6 +883,9 @@ impl TwitchAccount {
                 i.next_check = Instant::now();
             }
             self.set_web(web);
+            for (_, _, t) in self.live_windows() {
+                t.set_all_channels_follow_age(FollowAge::Unknown);
+            }
         }
         self.inner.borrow_mut().version += 1;
         self.show_settings_state();
@@ -952,6 +962,9 @@ impl TwitchAccount {
         self.delete_file();
         self.forget_web();
         self.close_picker();
+        for (_, _, t) in self.live_windows() {
+            t.set_all_channels_follow_age(FollowAge::LoggedOut);
+        }
         if self
             .live_windows()
             .iter()
@@ -988,6 +1001,9 @@ impl TwitchAccount {
         self.delete_file();
         self.forget_web();
         self.close_picker();
+        for (_, _, t) in self.live_windows() {
+            t.set_all_channels_follow_age(FollowAge::LoggedOut);
+        }
         self.set_notice("Du är utloggad.");
     }
 
@@ -1387,6 +1403,9 @@ impl TwitchAccount {
                 }
                 // Read anew: the login may have been another account than the web session's.
                 self.forget_web();
+                for (_, _, t) in self.live_windows() {
+                    t.set_all_channels_follow_age(FollowAge::Unknown);
+                }
                 actions.push(AccountAction::ReadWebSession {
                     epoch: self.inner.borrow().epoch,
                 });
@@ -1771,13 +1790,27 @@ impl TwitchAccount {
         }
     }
 
+    fn resolve_follow_age(inner: &Inner, channel_id: &str) -> FollowAge {
+        let Some(session) = inner.session.as_ref() else {
+            return FollowAge::LoggedOut;
+        };
+        if session.saved.user_id == channel_id {
+            return FollowAge::FollowingSince(Some(0));
+        }
+        match inner.following.get(channel_id) {
+            None => FollowAge::Unknown,
+            Some((rec, _)) if !rec.following => FollowAge::NotFollowing,
+            Some((rec, _)) => FollowAge::FollowingSince(rec.followed_at_secs),
+        }
+    }
+
     fn show_following(
         &self,
         window_id: u64,
         chat: &TwitchChannel<'_>,
         channel_id: Option<String>,
     ) {
-        let (known, toggle, busy, failed, job) = {
+        let (known, follow_age, target_channel_id, toggle, busy, failed, job) = {
             let mut i = self.inner.borrow_mut();
             let Some(channel_id) = channel_id else {
                 drop(i);
@@ -1793,6 +1826,7 @@ impl TwitchAccount {
                 .get(&window_id)
                 .is_some_and(|ws| ws.models_live);
             let known = i.following.get(&channel_id).copied();
+            let follow_age = Self::resolve_follow_age(&i, &channel_id);
             let due = known.is_none_or(|(_, at)| at.elapsed() >= FOLLOWING_EVERY)
                 && !i.following_busy.contains(&channel_id);
             let job = match &i.session {
@@ -1800,7 +1834,7 @@ impl TwitchAccount {
                     let helix = s.helix.clone();
                     let epoch = i.epoch;
                     i.following_busy.insert(channel_id.clone());
-                    Some((helix, epoch, channel_id))
+                    Some((helix, epoch, channel_id.clone()))
                 }
                 _ => None,
             };
@@ -1813,17 +1847,20 @@ impl TwitchAccount {
             let failed = i.follow_failed.as_ref().is_some_and(|(id, at)| {
                 Some(id) == shown.as_ref() && at.elapsed() < FOLLOW_ERROR_SHOWN
             });
-            (known, toggle, busy, failed, job)
+            (known, follow_age, channel_id, toggle, busy, failed, job)
         };
         chat.set_follow_toggle(toggle);
         chat.set_following_busy(busy);
         chat.set_follow_error(if failed { MSG_FOLLOW_FAILED } else { "" }.into());
         chat.set_following_known(known.is_some());
-        chat.set_following(known.is_some_and(|(f, _)| f));
+        chat.set_following(known.is_some_and(|(rec, _)| rec.following));
+        if let Some((_, _, twitch)) = self.live_window(Some(window_id)) {
+            twitch.set_channel_follow_age(&target_channel_id, follow_age);
+        }
         if let Some((helix, epoch, channel_id)) = job {
             spawn_worker(move || AccountEvent::FollowingKnown {
                 epoch,
-                result: helix.is_following(&channel_id).map(|since| since.is_some()),
+                result: helix.is_following(&channel_id),
                 channel_id,
             });
         }
@@ -1851,7 +1888,7 @@ impl TwitchAccount {
         };
         {
             let mut i = self.inner.borrow_mut();
-            let Some(&(following, _)) = i.following.get(&channel_id) else {
+            let Some(&(rec, _)) = i.following.get(&channel_id) else {
                 return;
             };
             if i.web.is_none() || i.follow_jobs.contains_key(&channel_id) {
@@ -1862,7 +1899,7 @@ impl TwitchAccount {
                 channel_id.clone(),
                 FollowJob {
                     login,
-                    follow: !following,
+                    follow: !rec.following,
                     waiting: true,
                     fresh: false,
                 },
@@ -1934,22 +1971,31 @@ impl TwitchAccount {
 
     /// Ends a job; a failed one leaves the button as it was and says so.
     fn end_follow(&self, channel_id: &str, ok: bool) {
-        {
+        let updated_age = {
             let mut i = self.inner.borrow_mut();
             let Some(job) = i.follow_jobs.remove(channel_id) else {
                 return;
             };
             if ok {
+                let rec = FollowRecord {
+                    following: job.follow,
+                    followed_at_secs: job.follow.then(now_unix),
+                };
                 i.following
-                    .insert(channel_id.to_string(), (job.follow, Instant::now()));
+                    .insert(channel_id.to_string(), (rec, Instant::now()));
                 // The followed list has changed.
                 i.next_followed = None;
+                Some(Self::resolve_follow_age(&i, channel_id))
             } else {
                 i.follow_failed = Some((channel_id.to_string(), Instant::now()));
+                None
             }
-        }
+        };
         for (_, _, t) in self.live_windows() {
             t.set_following_busy(channel_id, false);
+            if let Some(age) = updated_age {
+                t.set_channel_follow_age(channel_id, age);
+            }
         }
     }
 
@@ -1990,26 +2036,46 @@ impl TwitchAccount {
         }
     }
 
-    fn following_known(&self, epoch: u64, channel_id: String, result: Result<bool, HelixError>) {
-        let expired = {
+    fn following_known(
+        &self,
+        epoch: u64,
+        channel_id: String,
+        result: Result<Option<String>, HelixError>,
+    ) {
+        let (expired, updated_age) = {
             let mut i = self.inner.borrow_mut();
             if epoch != i.epoch {
                 return;
             }
             match result {
-                Ok(following) => {
+                Ok(followed_at) => {
                     i.following_busy.remove(&channel_id);
                     // An answer from before a change that is under way would undo it.
-                    if !i.follow_jobs.contains_key(&channel_id) {
-                        i.following.insert(channel_id, (following, Instant::now()));
-                    }
-                    false
+                    let age = if !i.follow_jobs.contains_key(&channel_id) {
+                        let rec = FollowRecord {
+                            following: followed_at.is_some(),
+                            followed_at_secs: followed_at
+                                .as_deref()
+                                .and_then(parse_rfc3339_utc_secs),
+                        };
+                        i.following
+                            .insert(channel_id.clone(), (rec, Instant::now()));
+                        Some(Self::resolve_follow_age(&i, &channel_id))
+                    } else {
+                        None
+                    };
+                    (false, age)
                 }
-                Err(HelixError::LoginRequired) => true,
+                Err(HelixError::LoginRequired) => (true, None),
                 // Stays unknown; the channel stays "busy" so that it is not asked again at once.
-                Err(_) => false,
+                Err(_) => (false, None),
             }
         };
+        if let Some(age) = updated_age {
+            for (_, _, t) in self.live_windows() {
+                t.set_channel_follow_age(&channel_id, age);
+            }
+        }
         if expired {
             self.expire();
         }
@@ -2947,5 +3013,70 @@ mod tests {
         for no in ["eviltwitch.tv", "twitch.tv.evil.com", "jtvnw.net", ""] {
             assert!(!is_twitch_cookie_domain(no), "{no}");
         }
+    }
+
+    #[test]
+    fn resolve_follow_age_covers_all_states() {
+        let mut inner = Inner::new();
+        // Logged out -> always LoggedOut.
+        assert_eq!(TwitchAccount::resolve_follow_age(&inner, "42"), FollowAge::LoggedOut);
+
+        let endpoints = Endpoints::loopback("http://127.0.0.1:1").unwrap();
+        let saved = Saved {
+            client_id: "cid".into(),
+            token: Secret::new("tok".into()),
+            user_id: "7".into(),
+            login: "me".into(),
+            display_name: "Me".into(),
+            avatar_url: None,
+            expires_at_unix: 0,
+        };
+        let helix = endpoints.implicit_client(
+            saved.client_id.clone(),
+            saved.token.expose().to_string(),
+            0,
+            saved.user_id.clone(),
+        );
+        inner.session = Some(Session { saved, helix });
+
+        // Broadcaster's own channel.
+        assert_eq!(
+            TwitchAccount::resolve_follow_age(&inner, "7"),
+            FollowAge::FollowingSince(Some(0))
+        );
+        // Unknown channel while lookup is in flight.
+        assert_eq!(TwitchAccount::resolve_follow_age(&inner, "42"), FollowAge::Unknown);
+
+        // Confirmed not following.
+        inner.following.insert(
+            "42".into(),
+            (
+                FollowRecord {
+                    following: false,
+                    followed_at_secs: None,
+                },
+                Instant::now(),
+            ),
+        );
+        assert_eq!(
+            TwitchAccount::resolve_follow_age(&inner, "42"),
+            FollowAge::NotFollowing
+        );
+
+        // Confirmed following with timestamp.
+        inner.following.insert(
+            "42".into(),
+            (
+                FollowRecord {
+                    following: true,
+                    followed_at_secs: Some(1_700_000_000),
+                },
+                Instant::now(),
+            ),
+        );
+        assert_eq!(
+            TwitchAccount::resolve_follow_age(&inner, "42"),
+            FollowAge::FollowingSince(Some(1_700_000_000))
+        );
     }
 }

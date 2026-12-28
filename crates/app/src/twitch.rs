@@ -23,9 +23,10 @@ use std::time::{Duration, Instant};
 
 use sb_twitch::{
     BadgeMap, Category, ChannelInfo, ChannelPoints, ChatConnection, ChatEvent, ChatMessage,
-    EmoteMap, Fragment, ImageLoader, Playback, Quality, ResizeMode, RoomState, StreamCard, TwitchClient,
-    TwitchError, TwitchRoute, WebError, apply_third_party, emote_large_url,
-    emote_provider_from_url, extract_chat_link, notice_text_sv, parse_irc_event, twitch_emote_url,
+    EmoteMap, FollowAge, Fragment, ImageLoader, Playback, Quality, ResizeMode, RoomState,
+    StreamCard, TwitchClient, TwitchError, TwitchRoute, WebError, apply_third_party,
+    emote_large_url, emote_provider_from_url, extract_chat_link, notice_text_sv, parse_irc_event,
+    twitch_emote_url,
 };
 use slint::{
     Color, ComponentHandle, Image, Model, ModelExt, ModelRc, Rgba8Pixel, SharedPixelBuffer,
@@ -366,6 +367,8 @@ struct ChannelTabState {
     chat_connected: bool,
     chat_status: String,
     room_state: RoomState,
+    follow_age: FollowAge,
+    followers_only_expires_at: Option<i64>,
     stored_chat: VecDeque<StoredChatLine>,
     pending_chat: Vec<ChatEvent>,
     rewards: ChannelRewards,
@@ -436,6 +439,8 @@ impl ChannelTabState {
             chat_connected: false,
             chat_status: "Ansluter till chatten…".to_string(),
             room_state: RoomState::default(),
+            follow_age: FollowAge::LoggedOut,
+            followers_only_expires_at: None,
             stored_chat: VecDeque::with_capacity(CHAT_CAP_NORMAL),
             pending_chat: Vec::new(),
             rewards: ChannelRewards::default(),
@@ -2215,7 +2220,10 @@ impl TwitchController {
                 "has_client": has_client,
                 "has_image_loader": has_image_loader,
             });
-            val["chat_modes"] = serde_json::json!(ch.room_state.format_modes_sv());
+            val["chat_modes"] = serde_json::json!(
+                ch.room_state
+                    .format_modes_sv_for(ch.follow_age, now_unix_secs())
+            );
             val["emote_preview_cache"] = serde_json::json!(self.emote_preview_cache.borrow().len());
             val["page_scroll"] = serde_json::json!(self.ui.upgrade().map(|ui| {
                 let tc = ui.global::<TwitchChannel>();
@@ -3698,6 +3706,11 @@ impl TwitchController {
                         ch.stored_chat.pop_front();
                         trim_front += 1;
                     }
+                } else if ch
+                    .followers_only_expires_at
+                    .is_some_and(|exp| now_unix_secs() >= exp)
+                {
+                    modes_text = Some(formatted_modes_now(ch));
                 } else {
                     return;
                 }
@@ -3710,11 +3723,11 @@ impl TwitchController {
                             status_text = Some(ch.chat_status.clone());
                         }
                         Some(ChatBatchOp::ModesOnly) => {
-                            modes_text = Some(ch.room_state.format_modes_sv());
+                            modes_text = Some(formatted_modes_now(ch));
                         }
                         Some(ChatBatchOp::StatusAndModes) => {
                             status_text = Some(ch.chat_status.clone());
-                            modes_text = Some(ch.room_state.format_modes_sv());
+                            modes_text = Some(formatted_modes_now(ch));
                         }
                         Some(ChatBatchOp::Deleted) => {
                             need_full_refresh = true;
@@ -3894,8 +3907,8 @@ impl TwitchController {
 
         let settings = self.current_settings();
         let snapshot = {
-            let channels = self.channels.borrow();
-            let Some(ch) = channels.get(&tab_id) else {
+            let mut channels = self.channels.borrow_mut();
+            let Some(ch) = channels.get_mut(&tab_id) else {
                 return;
             };
             let quals: Vec<QualityOption> = ch
@@ -3928,7 +3941,7 @@ impl TwitchController {
                 ch.paused,
                 ch.muted,
                 ch.chat_status.clone(),
-                ch.room_state.format_modes_sv(),
+                formatted_modes_now(ch),
                 ch.awaiting_play,
             )
         };
@@ -5109,6 +5122,55 @@ impl TwitchController {
         self.prune_unused_slint_images();
     }
 
+    /// Updates the viewer's follow age for all open tabs showing `channel_id`
+    /// and refreshes the active channel's chat modes row if affected.
+    pub fn set_channel_follow_age(&self, channel_id: &str, age: FollowAge) {
+        let active_id = self.active_tab_id.get();
+        let mut active_modes = None;
+        {
+            let mut channels = self.channels.borrow_mut();
+            for (&tab_id, ch) in channels.iter_mut() {
+                if ch.channel_id == channel_id && ch.follow_age != age {
+                    ch.follow_age = age;
+                    let modes = formatted_modes_now(ch);
+                    if active_id == Some(tab_id) {
+                        active_modes = Some(modes);
+                    }
+                }
+            }
+        }
+        if let Some(modes) = active_modes
+            && let Some(ui) = self.ui.upgrade()
+        {
+            ui.global::<TwitchChannel>()
+                .set_chat_modes(SharedString::from(modes.as_str()));
+        }
+    }
+
+    /// Resets the viewer's follow age across all open channel tabs (e.g. on login or logout).
+    pub fn set_all_channels_follow_age(&self, age: FollowAge) {
+        let active_id = self.active_tab_id.get();
+        let mut active_modes = None;
+        {
+            let mut channels = self.channels.borrow_mut();
+            for (&tab_id, ch) in channels.iter_mut() {
+                if ch.follow_age != age {
+                    ch.follow_age = age;
+                    let modes = formatted_modes_now(ch);
+                    if active_id == Some(tab_id) {
+                        active_modes = Some(modes);
+                    }
+                }
+            }
+        }
+        if let Some(modes) = active_modes
+            && let Some(ui) = self.ui.upgrade()
+        {
+            ui.global::<TwitchChannel>()
+                .set_chat_modes(SharedString::from(modes.as_str()));
+        }
+    }
+
     /// Name and text of a chat message, for the reply bar.
     pub fn reply_preview(&self, tab_id: i32, message_id: &str) -> Option<(String, String)> {
         if message_id.is_empty() {
@@ -5260,6 +5322,21 @@ enum ChatBatchOp {
     StatusAndModes,
     Appended { trimmed: usize },
     Deleted,
+}
+
+fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+fn formatted_modes_at(ch: &mut ChannelTabState, now: i64) -> String {
+    ch.followers_only_expires_at = ch.room_state.followers_only_expires_at(ch.follow_age, now);
+    ch.room_state.format_modes_sv_for(ch.follow_age, now)
+}
+
+fn formatted_modes_now(ch: &mut ChannelTabState) -> String {
+    formatted_modes_at(ch, now_unix_secs())
 }
 
 #[cfg(test)]
@@ -5470,6 +5547,27 @@ mod tests {
             .unwrap();
         TwitchController::apply_chat_event_to_storage(&mut ch, ev2, 150);
         assert_eq!(ch.room_state.format_modes_sv(), "");
+    }
+
+    #[test]
+    fn formatted_modes_hides_followers_only_once_duration_is_met() {
+        let mut ch = ChannelTabState::new("xqc".into(), 1);
+        let ev = parse_irc_event("@followers-only=10;slow=30 :tmi.twitch.tv ROOMSTATE #xqc").unwrap();
+        TwitchController::apply_chat_event_to_storage(&mut ch, ev, 150);
+
+        let followed_at = 1_700_000_000i64;
+        ch.follow_age = FollowAge::FollowingSince(Some(followed_at));
+        assert_eq!(
+            formatted_modes_at(&mut ch, followed_at + 599),
+            "Chatt endast för följare (10 minuter) · Långsam chatt (30 s)"
+        );
+        assert_eq!(ch.followers_only_expires_at, Some(followed_at + 600));
+
+        assert_eq!(
+            formatted_modes_at(&mut ch, followed_at + 600),
+            "Långsam chatt (30 s)"
+        );
+        assert_eq!(ch.followers_only_expires_at, None);
     }
 
     #[test]

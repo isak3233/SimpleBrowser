@@ -28,7 +28,7 @@ pub use auth::{
     request_device_code, revoke, validate,
 };
 pub use chat::{
-    ChatConnection, ChatEvent, ChatMessage, Fragment, RoomState, RoomStateUpdate,
+    ChatConnection, ChatEvent, ChatMessage, FollowAge, Fragment, RoomState, RoomStateUpdate,
     apply_third_party, emote_large_url, emote_provider_from_url, extract_chat_link, notice_text_sv,
     parse_irc_event, twitch_emote_url,
 };
