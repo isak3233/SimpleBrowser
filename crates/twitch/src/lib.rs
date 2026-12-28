@@ -40,7 +40,9 @@ pub use error::TwitchError;
 pub use helix::{Account, FollowedChannel, HelixClient, HelixError, SendError, UserEmote};
 pub use hls::Quality;
 pub use http::release_idle;
-pub use images::{AnimatedRgba, DecodedImage, ImageLoader, ResizeMode, Rgba, resize_rgba};
+pub use images::{
+    AnimatedRgba, DecodedImage, ImageLoader, ImageLookup, ResizeMode, Rgba, resize_rgba,
+};
 pub use route::{TwitchRoute, canonical_url, parse_route};
 pub use web_session::{
     ChannelPoints, Integrity, PlaybackIdentity, WatchReport, WebAuth, WebError, is_valid_device_id, new_device_id,

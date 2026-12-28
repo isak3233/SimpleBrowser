@@ -23,10 +23,10 @@ use std::time::{Duration, Instant};
 
 use sb_twitch::{
     AnnouncementColor, BadgeMap, Category, ChannelInfo, ChannelPoints, ChatConnection, ChatEvent,
-    ChatMessage, EmoteMap, FollowAge, Fragment, ImageLoader, Playback, Quality, ResizeMode,
-    RoomState, StreamCard, TwitchClient, TwitchError, TwitchRoute, WebError, apply_third_party,
-    emote_large_url, emote_provider_from_url, extract_chat_link, notice_text_sv, parse_irc_event,
-    twitch_emote_url,
+    ChatMessage, EmoteMap, FollowAge, Fragment, ImageLoader, ImageLookup, Playback, Quality,
+    ResizeMode, RoomState, StreamCard, TwitchClient, TwitchError, TwitchRoute, WebError,
+    apply_third_party, emote_large_url, emote_provider_from_url, extract_chat_link, notice_text_sv,
+    parse_irc_event, twitch_emote_url,
 };
 use slint::{
     Color, ComponentHandle, Image, Model, ModelExt, ModelRc, Rgba8Pixel, SharedPixelBuffer,
@@ -61,6 +61,8 @@ const IMAGE_LOADER_CAP_BYTES: usize = 2 * 1024 * 1024;
 /// A playback or offline-check fetch that never answered is given up after this long.
 const FETCH_LOST_AFTER: Duration = Duration::from_secs(60);
 const CHAT_FLUSH_INTERVAL: Duration = Duration::from_millis(125); // ~8 UI updates/sec max
+const CHAT_EMOTE_WAIT_MAX: Duration = Duration::from_secs(1);
+const CHAT_EMOTE_QUEUE_MAX: usize = 60;
 const CHAT_CAP_NORMAL: usize = 150;
 const CHAT_CAP_SCROLLED_UP: usize = 300;
 const LIVE_META_REFRESH: Duration = Duration::from_secs(60);
@@ -309,6 +311,12 @@ struct CachedSlintImage {
     height: u32,
 }
 
+struct PendingChatEvent {
+    event: ChatEvent,
+    arrived: Instant,
+    third_party_applied: bool,
+}
+
 struct StoredChatLine {
     msg: ChatMessage,
     is_notice: bool,
@@ -370,7 +378,7 @@ struct ChannelTabState {
     follow_age: FollowAge,
     followers_only_expires_at: Option<i64>,
     stored_chat: VecDeque<StoredChatLine>,
-    pending_chat: Vec<ChatEvent>,
+    pending_chat: VecDeque<PendingChatEvent>,
     rewards: ChannelRewards,
 }
 
@@ -442,7 +450,7 @@ impl ChannelTabState {
             follow_age: FollowAge::LoggedOut,
             followers_only_expires_at: None,
             stored_chat: VecDeque::with_capacity(CHAT_CAP_NORMAL),
-            pending_chat: Vec::new(),
+            pending_chat: VecDeque::new(),
             rewards: ChannelRewards::default(),
         }
     }
@@ -1131,8 +1139,8 @@ impl TwitchController {
         if let Some(ch) = self.channels.borrow_mut().get_mut(&tab_id) {
             ch.hidden_since = Some(Instant::now());
             // Events queued for the next UI flush belong in storage, ahead of later ones.
-            for event in std::mem::take(&mut ch.pending_chat) {
-                Self::apply_chat_event_to_storage(ch, event, CHAT_CAP_NORMAL);
+            for entry in std::mem::take(&mut ch.pending_chat) {
+                Self::apply_chat_event_to_storage(ch, entry.event, CHAT_CAP_NORMAL);
             }
             while ch.stored_chat.len() > CHAT_CAP_NORMAL {
                 ch.stored_chat.pop_front();
@@ -3494,8 +3502,12 @@ impl TwitchController {
         }
 
         if is_active {
-            // Queue for batched ~8 Hz UI flush.
-            ch.pending_chat.push(event);
+            // Queue for batched ~8 Hz UI flush (held briefly while emotes load).
+            ch.pending_chat.push_back(PendingChatEvent {
+                event,
+                arrived: Instant::now(),
+                third_party_applied: false,
+            });
         } else {
             // Background tab: maintain parsed buffer capped at 150, build ZERO Slint rows/images.
             Self::apply_chat_event_to_storage(ch, event, CHAT_CAP_NORMAL);
@@ -3716,7 +3728,45 @@ impl TwitchController {
                     return;
                 }
             } else {
-                let events = std::mem::take(&mut ch.pending_chat);
+                // Pass 1: apply third-party emote replacements and request emote images for all queued messages.
+                for entry in ch.pending_chat.iter_mut() {
+                    if let ChatEvent::Message(msg) = &mut entry.event {
+                        if !entry.third_party_applied && !ch.emotes.is_empty() {
+                            apply_third_party(msg, &ch.emotes);
+                            entry.third_party_applied = true;
+                        }
+                        for frag in &msg.fragments {
+                            match frag {
+                                Fragment::Emote { id, .. } => {
+                                    let _ = self.emote_image_ready(&twitch_emote_url(id));
+                                }
+                                Fragment::ImageEmote { url, .. } => {
+                                    let _ = self.emote_image_ready(url);
+                                }
+                                Fragment::Text(_) => {}
+                            }
+                        }
+                    }
+                }
+
+                // Pass 2: release FIFO prefix up to the first message still waiting on an emote.
+                let now = Instant::now();
+                let release = pending_release_count(
+                    &ch.pending_chat,
+                    now,
+                    CHAT_EMOTE_WAIT_MAX,
+                    CHAT_EMOTE_QUEUE_MAX,
+                    |ev| self.chat_event_emotes_ready(ev),
+                );
+                if release == 0 {
+                    return;
+                }
+
+                let events: Vec<ChatEvent> = ch
+                    .pending_chat
+                    .drain(..release)
+                    .map(|e| e.event)
+                    .collect();
                 let mut appended_count = 0usize;
                 for ev in events {
                     match Self::apply_chat_event_to_storage(ch, ev, cap) {
@@ -4742,31 +4792,77 @@ impl TwitchController {
         max_h: u32,
         mode: ResizeMode,
     ) -> Option<(Image, u32, u32)> {
+        match self.lookup_or_request_image_mode(url, max_w, max_h, mode) {
+            ImageCacheState::Ready(hit) => Some(hit),
+            ImageCacheState::Pending | ImageCacheState::Failed => None,
+        }
+    }
+
+    fn emote_image_ready(&self, url: &str) -> bool {
+        !matches!(
+            self.lookup_or_request_image_mode(url, EMOTE_DIM.0, EMOTE_DIM.1, ResizeMode::Fit),
+            ImageCacheState::Pending
+        )
+    }
+
+    fn chat_event_emotes_ready(&self, event: &ChatEvent) -> bool {
+        let ChatEvent::Message(msg) = event else {
+            return true;
+        };
+        for frag in &msg.fragments {
+            let ready = match frag {
+                Fragment::Emote { id, .. } => self.emote_image_ready(&twitch_emote_url(id)),
+                Fragment::ImageEmote { url, .. } => self.emote_image_ready(url),
+                Fragment::Text(_) => true,
+            };
+            if !ready {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn lookup_or_request_image_mode(
+        &self,
+        url: &str,
+        max_w: u32,
+        max_h: u32,
+        mode: ResizeMode,
+    ) -> ImageCacheState {
         let key = (url.to_string(), max_w, max_h, mode);
         if let Some(hit) = self.slint_images.borrow().get(&key) {
-            return Some((hit.image.clone(), hit.width, hit.height));
+            return ImageCacheState::Ready((hit.image.clone(), hit.width, hit.height));
         }
 
-        let decoded = self
-            .image_loader
-            .borrow()
-            .as_ref()
-            .and_then(|loader| loader.get_decoded_with_mode(url, max_w, max_h, mode));
-        let Some(decoded) = decoded else {
-            let mut requested = self.requested_images.borrow_mut();
-            let sizes = requested.entry(url.to_string()).or_default();
-            if !sizes.contains(&(max_w, max_h, mode)) {
-                sizes.push((max_w, max_h, mode));
+        let lookup = {
+            let loader_ref = self.image_loader.borrow();
+            let Some(loader) = loader_ref.as_ref() else {
+                return ImageCacheState::Failed;
+            };
+            loader.lookup_decoded_with_mode(url, max_w, max_h, mode)
+        };
+        let decoded = match lookup {
+            ImageLookup::Ready(decoded) => decoded,
+            ImageLookup::Failed => return ImageCacheState::Failed,
+            ImageLookup::Pending => {
+                let mut requested = self.requested_images.borrow_mut();
+                let sizes = requested.entry(url.to_string()).or_default();
+                if !sizes.contains(&(max_w, max_h, mode)) {
+                    sizes.push((max_w, max_h, mode));
+                }
+                return ImageCacheState::Pending;
             }
-            return None;
         };
 
         let rgba = match &decoded {
             sb_twitch::DecodedImage::Static(frame) => frame,
-            sb_twitch::DecodedImage::Animated(anim) => anim.frames.first()?,
+            sb_twitch::DecodedImage::Animated(anim) => match anim.frames.first() {
+                Some(frame) => frame,
+                None => return ImageCacheState::Failed,
+            },
         };
         if rgba.width == 0 || rgba.height == 0 {
-            return None;
+            return ImageCacheState::Failed;
         }
 
         let buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
@@ -4787,7 +4883,7 @@ impl TwitchController {
             height: rgba.height,
         };
         self.slint_images.borrow_mut().insert(key, cached);
-        Some((img, rgba.width, rgba.height))
+        ImageCacheState::Ready((img, rgba.width, rgba.height))
     }
 
     fn prune_unused_slint_images(&self) {
@@ -5336,6 +5432,41 @@ enum ChatBatchOp {
     Deleted,
 }
 
+enum ImageCacheState {
+    Ready((Image, u32, u32)),
+    Pending,
+    Failed,
+}
+
+/// Counts how many leading queued chat events may be flushed while preserving FIFO order.
+/// Releases everything once the queue exceeds `max_queue`, and releases any event that has
+/// waited at least `max_wait` or has all of its emotes ready/failed.
+fn pending_release_count<F>(
+    entries: &VecDeque<PendingChatEvent>,
+    now: Instant,
+    max_wait: Duration,
+    max_queue: usize,
+    mut is_ready: F,
+) -> usize
+where
+    F: FnMut(&ChatEvent) -> bool,
+{
+    if entries.len() > max_queue {
+        return entries.len();
+    }
+    let mut count = 0usize;
+    for entry in entries {
+        let non_message = !matches!(entry.event, ChatEvent::Message(_));
+        let timed_out = now.saturating_duration_since(entry.arrived) >= max_wait;
+        if non_message || timed_out || is_ready(&entry.event) {
+            count += 1;
+        } else {
+            break;
+        }
+    }
+    count
+}
+
 fn announcement_gradient_colors(color: AnnouncementColor) -> (Color, Color) {
     match color {
         AnnouncementColor::Primary => (
@@ -5620,5 +5751,42 @@ mod tests {
             privmsg,
             "@id=1;display-name=A :a!a@a PRIVMSG #xqc :hello | world"
         );
+    }
+
+    #[test]
+    fn pending_release_count_holds_fifo_respects_timeout_and_caps_queue() {
+        let now = Instant::now();
+        let make_msg = |id: &str, arrived: Instant| PendingChatEvent {
+            event: ChatEvent::Message(ChatMessage {
+                id: id.into(),
+                login: "u".into(),
+                display_name: "U".into(),
+                color: None,
+                badges: Vec::new(),
+                fragments: vec![Fragment::Text("hi".into())],
+                is_action: false,
+                reply_to: None,
+                system_text: None,
+                announcement: None,
+            }),
+            arrived,
+            third_party_applied: true,
+        };
+
+        // Plain/ready messages release immediately.
+        let mut q = VecDeque::from([make_msg("1", now), make_msg("2", now)]);
+        assert_eq!(pending_release_count(&q, now, CHAT_EMOTE_WAIT_MAX, 60, |_| true), 2);
+
+        // Pending front message blocks itself and later ready messages (FIFO).
+        let ready = |ev: &ChatEvent| matches!(ev, ChatEvent::Message(m) if m.id != "1");
+        assert_eq!(pending_release_count(&q, now, CHAT_EMOTE_WAIT_MAX, 60, ready), 0);
+
+        // Once front message waits >= 1s, both front and ready follower release.
+        q[0].arrived = now - CHAT_EMOTE_WAIT_MAX;
+        assert_eq!(pending_release_count(&q, now, CHAT_EMOTE_WAIT_MAX, 60, ready), 2);
+
+        // Queue exceeding cap releases all immediately regardless of readiness.
+        let big: VecDeque<_> = (0..61).map(|i| make_msg(&i.to_string(), now)).collect();
+        assert_eq!(pending_release_count(&big, now, CHAT_EMOTE_WAIT_MAX, 60, |_| false), 61);
     }
 }

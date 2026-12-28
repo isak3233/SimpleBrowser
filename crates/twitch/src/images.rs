@@ -114,6 +114,14 @@ enum Failure {
     Bad,
 }
 
+/// Result of checking the image cache without blocking on I/O.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageLookup {
+    Ready(DecodedImage),
+    Pending,
+    Failed,
+}
+
 /// How a decoded image is fitted into the requested physical pixel size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ResizeMode {
@@ -167,6 +175,8 @@ struct Shared {
     idle: Duration,
     /// [`WORKER_STACK_SIZE`], except in tests that need spawning to fail.
     stack_size: usize,
+    /// Enforces `ALLOWED_HOSTS` before queueing in production loaders.
+    check_host: bool,
     fetch: Fetch,
     sink: Box<dyn Fn(String) + Send + Sync>,
 }
@@ -189,14 +199,25 @@ impl ImageLoader {
     /// `sink(url)` is called on a worker thread when a requested image has been
     /// loaded or has failed; call [`request`](Self::request) again to tell which.
     pub fn new(max_bytes: usize, sink: Box<dyn Fn(String) + Send + Sync>) -> Self {
-        Self::with_fetch(max_bytes, sink, Box::new(fetch_image), WORKER_IDLE)
+        Self::with_options(max_bytes, sink, Box::new(fetch_image), WORKER_IDLE, true)
     }
 
+    #[cfg(test)]
     fn with_fetch(
         max_bytes: usize,
         sink: Box<dyn Fn(String) + Send + Sync>,
         fetch: Fetch,
         idle: Duration,
+    ) -> Self {
+        Self::with_options(max_bytes, sink, fetch, idle, false)
+    }
+
+    fn with_options(
+        max_bytes: usize,
+        sink: Box<dyn Fn(String) + Send + Sync>,
+        fetch: Fetch,
+        idle: Duration,
+        check_host: bool,
     ) -> Self {
         Self {
             shared: Arc::new(Shared {
@@ -205,6 +226,7 @@ impl ImageLoader {
                 max_bytes,
                 idle,
                 stack_size: WORKER_STACK_SIZE,
+                check_host,
                 fetch,
                 sink,
             }),
@@ -229,6 +251,24 @@ impl ImageLoader {
         max_h: u32,
         mode: ResizeMode,
     ) -> Option<DecodedImage> {
+        match self.lookup_decoded_with_mode(url, max_w, max_h, mode) {
+            ImageLookup::Ready(img) => Some(img),
+            ImageLookup::Pending | ImageLookup::Failed => None,
+        }
+    }
+
+    /// Checks whether an image is cached, currently loading, or recently failed.
+    /// Queues a background fetch on a cache miss when allowed. Never blocks on I/O.
+    pub fn lookup_decoded_with_mode(
+        &self,
+        url: &str,
+        max_w: u32,
+        max_h: u32,
+        mode: ResizeMode,
+    ) -> ImageLookup {
+        if self.shared.check_host && !is_allowed_image_url(url) {
+            return ImageLookup::Failed;
+        }
         let key = Key {
             url: url.into(),
             max_w: max_w.clamp(1, MAX_DIMENSION),
@@ -241,14 +281,14 @@ impl ImageLoader {
         if let Some(entry) = state.cache.get_mut(&key) {
             state.tick += 1;
             entry.used = state.tick;
-            return Some(entry.image.clone());
+            return ImageLookup::Ready(entry.image.clone());
         }
         if state.pending.contains(&key) {
-            return None;
+            return ImageLookup::Pending;
         }
         if let Some(until) = state.failed.get(&key) {
             if Instant::now() < *until {
-                return None;
+                return ImageLookup::Failed;
             }
             state.failed.remove(&key);
         }
@@ -278,10 +318,11 @@ impl ImageLoader {
                 // Nobody would ever load it.
                 state.pending.remove(&key);
                 remember_failure(state, key, RETRY_NETWORK);
+                return ImageLookup::Failed;
             }
         }
         self.shared.wake.notify_one();
-        None
+        ImageLookup::Pending
     }
 
     /// Returns frame 0 if the image is cached. Otherwise queues background loading and
@@ -2062,5 +2103,50 @@ mod tests {
         assert_eq!(*frame0, anim.frames[0]);
         assert_eq!(*decoded.first_frame(), anim.frames[0]);
         assert_eq!(*loader.request("anim", 8, 8).unwrap(), anim.frames[0]);
+    }
+
+    #[test]
+    fn lookup_decoded_reports_pending_ready_and_failed() {
+        let (tx, rx) = mpsc::channel();
+        let loader = ImageLoader::with_fetch(
+            10_000,
+            Box::new(move |url| {
+                let _ = tx.send(url);
+            }),
+            Box::new(|url| {
+                if url == "ok" {
+                    Ok(png_bytes(2, 2, png::ColorType::Rgba, &[255; 16]))
+                } else {
+                    Err(Failure::Bad)
+                }
+            }),
+            Duration::from_millis(100),
+        );
+
+        assert_eq!(
+            loader.lookup_decoded_with_mode("ok", 8, 8, ResizeMode::Fit),
+            ImageLookup::Pending
+        );
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), "ok");
+        assert!(matches!(
+            loader.lookup_decoded_with_mode("ok", 8, 8, ResizeMode::Fit),
+            ImageLookup::Ready(_)
+        ));
+
+        assert_eq!(
+            loader.lookup_decoded_with_mode("bad", 8, 8, ResizeMode::Fit),
+            ImageLookup::Pending
+        );
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), "bad");
+        assert_eq!(
+            loader.lookup_decoded_with_mode("bad", 8, 8, ResizeMode::Fit),
+            ImageLookup::Failed
+        );
+
+        let strict = ImageLoader::new(10_000, Box::new(|_| {}));
+        assert_eq!(
+            strict.lookup_decoded_with_mode("https://example.com/nope.png", 8, 8, ResizeMode::Fit),
+            ImageLookup::Failed
+        );
     }
 }
