@@ -53,6 +53,7 @@ pub const DEFAULT_VIDEO_URL: &str = "https://test-streams.mux.dev/x36xhzz/x36xhz
 
 const MPV_EVENT_NONE: c_int = 0;
 const MPV_EVENT_COMMAND_REPLY: c_int = 5;
+const MPV_EVENT_START_FILE: c_int = 6;
 const MPV_EVENT_END_FILE: c_int = 7;
 const MPV_EVENT_PLAYBACK_RESTART: c_int = 21;
 const MPV_EVENT_PROPERTY_CHANGE: c_int = 22;
@@ -65,6 +66,8 @@ const MPV_END_FILE_REASON_ERROR: c_int = 4;
 const OVERLAY_ID: i64 = 1;
 const OVERLAY_Z_ORDER: i64 = 10;
 const OVERLAY_REPLY_USERDATA: u64 = 0x4F56_4C59; // "OVLY"
+/// Tagged command replies for [`MpvPlayer::load_standby`]; low 32 bits hold the load generation.
+const LOAD_REPLY_BASE: u64 = 0x5342_4C44_0000_0000; // "SBLD"
 const OVERLAY_HIDE_TIMER_ID: usize = 0x5342_4F56; // "SBOV"
 const WM_DPICHANGED_AFTERPARENT: u32 = 0x02E3;
 /// Posted to the host window itself: deliver the queued [`OverlayAction`]s.
@@ -313,6 +316,92 @@ fn library() -> Result<Arc<MpvApi>, String> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LoadPhase {
+    #[default]
+    Ready,
+    AwaitingReply(u32),
+    AwaitingStartFile,
+}
+
+/// Filters libmpv playback events when reusing an existing player for a new stream so that
+/// late events from the previous stream or `stop` never count as the new stream's first frame
+/// or failure.
+#[derive(Clone, Copy, Debug, Default)]
+struct LoadGate {
+    generation: u32,
+    phase: LoadPhase,
+    started: bool,
+    end_file: bool,
+}
+
+impl LoadGate {
+    fn begin_load(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.generation = 1;
+        }
+        self.phase = LoadPhase::AwaitingReply(self.generation);
+        self.started = false;
+        self.end_file = false;
+        LOAD_REPLY_BASE | u64::from(self.generation)
+    }
+
+    fn cancel_load(&mut self) {
+        self.phase = LoadPhase::Ready;
+        self.started = false;
+        self.end_file = false;
+    }
+
+    fn on_command_reply(&mut self, userdata: u64, error: c_int) {
+        if let LoadPhase::AwaitingReply(expected) = self.phase
+            && userdata == (LOAD_REPLY_BASE | u64::from(expected))
+        {
+            if error < 0 {
+                self.phase = LoadPhase::Ready;
+                self.end_file = true;
+            } else {
+                self.phase = LoadPhase::AwaitingStartFile;
+            }
+        }
+    }
+
+    /// Returns `true` when the new file has started and stale video dimensions should be cleared.
+    fn on_start_file(&mut self) -> bool {
+        if self.phase == LoadPhase::AwaitingStartFile {
+            self.phase = LoadPhase::Ready;
+            self.started = false;
+            self.end_file = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn on_playback_restart(&mut self) {
+        if self.phase == LoadPhase::Ready {
+            self.started = true;
+        }
+    }
+
+    fn on_end_file(&mut self, reason: c_int) {
+        // STOP and REDIRECT are our own `loadfile replace` and `stop`.
+        if self.phase == LoadPhase::Ready
+            && (reason == MPV_END_FILE_REASON_EOF || reason == MPV_END_FILE_REASON_ERROR)
+        {
+            self.end_file = true;
+        }
+    }
+
+    fn take_end_file(&mut self) -> bool {
+        std::mem::replace(&mut self.end_file, false)
+    }
+
+    fn has_first_frame(&self, audio_only: bool, has_video_width: bool) -> bool {
+        self.phase == LoadPhase::Ready && self.started && (audio_only || has_video_width)
+    }
+}
+
 /// Shared UI-thread handle and property mirror for an active [`MpvPlayer`].
 /// `handle` is cleared to null in [`MpvPlayer::drop`] before moving ownership to the teardown thread.
 struct MpvCore {
@@ -320,12 +409,19 @@ struct MpvCore {
     hwnd: HWND,
     api: Arc<MpvApi>,
     values: RefCell<[Option<String>; OBSERVED.len()]>,
-    end_file: Cell<bool>,
-    /// Playback has begun at least once: the first frame is there.
-    started: Cell<bool>,
+    load: Cell<LoadGate>,
 }
 
 impl MpvCore {
+    fn clear_video_size(&self) {
+        let mut values = self.values.borrow_mut();
+        for name in ["video-params/w", "video-params/h"] {
+            if let Some(idx) = OBSERVED.iter().position(|n| *n == name) {
+                values[idx] = None;
+            }
+        }
+    }
+
     fn pump_events(&self) {
         let handle = self.handle.get();
         if handle.is_null() {
@@ -342,26 +438,41 @@ impl MpvCore {
             let event = unsafe { &*ev_ptr };
             match event.event_id {
                 MPV_EVENT_NONE => break,
-                MPV_EVENT_COMMAND_REPLY
-                    if event.reply_userdata == OVERLAY_REPLY_USERDATA && event.error < 0 =>
-                {
-                    let msg = format!(
-                        "[mpv] osd-overlay reply error: {}",
-                        self.api.format_error(event.error)
-                    );
-                    eprintln!("{msg}");
-                    memory::log_ram_line(&msg);
+                MPV_EVENT_COMMAND_REPLY => {
+                    if event.reply_userdata == OVERLAY_REPLY_USERDATA {
+                        if event.error < 0 {
+                            let msg = format!(
+                                "[mpv] osd-overlay reply error: {}",
+                                self.api.format_error(event.error)
+                            );
+                            eprintln!("{msg}");
+                            memory::log_ram_line(&msg);
+                        }
+                    } else {
+                        let mut load = self.load.get();
+                        load.on_command_reply(event.reply_userdata, event.error);
+                        self.load.set(load);
+                    }
                 }
-                MPV_EVENT_PLAYBACK_RESTART => self.started.set(true),
+                MPV_EVENT_START_FILE => {
+                    let mut load = self.load.get();
+                    let clear_size = load.on_start_file();
+                    self.load.set(load);
+                    if clear_size {
+                        self.clear_video_size();
+                    }
+                }
+                MPV_EVENT_PLAYBACK_RESTART => {
+                    let mut load = self.load.get();
+                    load.on_playback_restart();
+                    self.load.set(load);
+                }
                 MPV_EVENT_END_FILE if !event.data.is_null() => {
                     // SAFETY: the data of an end-file event is mpv_event_end_file.
                     let end = unsafe { &*event.data.cast::<MpvEventEndFile>() };
-                    // STOP and REDIRECT are our own `loadfile replace` and `stop`.
-                    if end.reason == MPV_END_FILE_REASON_EOF
-                        || end.reason == MPV_END_FILE_REASON_ERROR
-                    {
-                        self.end_file.set(true);
-                    }
+                    let mut load = self.load.get();
+                    load.on_end_file(end.reason);
+                    self.load.set(load);
                 }
                 MPV_EVENT_PROPERTY_CHANGE if !event.data.is_null() => {
                     // SAFETY: the data of a property-change event is mpv_event_property.
@@ -388,6 +499,10 @@ impl MpvCore {
     }
 
     fn command_async(&self, args: &[&str]) -> Result<(), String> {
+        self.command_async_with_userdata(0, args)
+    }
+
+    fn command_async_with_userdata(&self, userdata: u64, args: &[&str]) -> Result<(), String> {
         let handle = self.handle.get();
         if handle.is_null() {
             return Err("mpv handle already closed".to_string());
@@ -402,7 +517,7 @@ impl MpvCore {
         // Replies share the event queue: keep it drained also for players nobody polls.
         self.pump_events();
         // SAFETY: NULL-terminated argument array that outlives the call.
-        let rc = unsafe { (self.api.command_async)(handle, 0, ptrs.as_ptr()) };
+        let rc = unsafe { (self.api.command_async)(handle, userdata, ptrs.as_ptr()) };
         if rc < 0 {
             Err(format!(
                 "mpv_command_async({args:?}) failed: {}",
@@ -1386,8 +1501,7 @@ impl MpvPlayer {
             hwnd,
             api,
             values: RefCell::default(),
-            end_file: Cell::new(false),
-            started: Cell::new(false),
+            load: Cell::new(LoadGate::default()),
         });
         LIVE_PLAYERS.fetch_add(1, Ordering::AcqRel);
 
@@ -1548,13 +1662,16 @@ impl MpvPlayer {
         self.pump_events();
         let flag = |name: &str| self.value(name).is_some_and(|v| v == "yes");
         let number = |name: &str| self.value(name).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+        let mut load = self.core.load.get();
+        let end_file_seen = load.take_end_file();
+        self.core.load.set(load);
         MpvPlaybackState {
             eof_reached: flag("eof-reached"),
             idle_active: flag("idle-active"),
             core_idle: flag("core-idle"),
             width: number("video-params/w"),
             height: number("video-params/h"),
-            end_file_seen: self.core.end_file.replace(false),
+            end_file_seen,
         }
     }
 
@@ -1570,6 +1687,87 @@ impl MpvPlayer {
         let validated = validate_mpv_stream_url(url)?;
         let _ = self.set_paused(false);
         self.core.command_async(&["loadfile", &validated, "replace"])
+    }
+
+    /// Loads a stream into a standby player and gates [`Self::has_first_frame`] / `end_file_seen`
+    /// until libmpv has processed this load and started the new file.
+    pub fn load_standby(&self, url: &str) -> Result<(), String> {
+        let validated = validate_mpv_stream_url(url)?;
+        let _ = self.set_paused(false);
+        self.pump_events();
+        let mut load = self.core.load.get();
+        let userdata = load.begin_load();
+        self.core.load.set(load);
+        self.core.clear_video_size();
+        let res = self
+            .core
+            .command_async_with_userdata(userdata, &["loadfile", &validated, "replace"]);
+        if res.is_err() {
+            let mut load = self.core.load.get();
+            load.cancel_load();
+            self.core.load.set(load);
+        }
+        res
+    }
+
+    /// Places a kept idle player directly below `current`, hidden and muted, ready for
+    /// [`Self::load_standby`].
+    pub fn prepare_standby(&self, current: &MpvPlayer) {
+        // SAFETY: our own child windows.
+        if let Ok(target_parent) = unsafe { GetParent(current.hwnd) }
+            && unsafe { GetParent(self.hwnd) }.ok() != Some(target_parent)
+        {
+            let _ = self.reparent(target_parent.0 as isize);
+        }
+        self.show_below(false);
+        // SAFETY: two of our own sibling windows.
+        let _ = unsafe {
+            SetWindowPos(
+                self.hwnd,
+                Some(current.hwnd),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        };
+        self.follow(current);
+        let _ = self.set_mute(true);
+        let _ = self.set_video_enabled(true);
+        let _ = self.set_paused(false);
+    }
+
+    /// Stops playback and hides the window so the player core stays idle and ready to reuse
+    /// without keeping decoder or video output buffers allocated.
+    pub fn park_standby(&self) {
+        let key = self.hwnd.0 as isize;
+        MPV_HOST_CBS.with(|map| {
+            if let Some(entry) = map.borrow_mut().get_mut(&key) {
+                entry.tracking_mouse_leave = false;
+                entry.pending_actions.clear();
+            }
+        });
+        // SAFETY: our own child window.
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), OVERLAY_HIDE_TIMER_ID);
+            if GetCapture() == self.hwnd {
+                let _ = ReleaseCapture();
+            }
+        }
+        self.show_below(false);
+        let _ = self.set_mute(true);
+        self.core.send_osd_overlay(&RenderDelta::Clear);
+        let mut load = self.core.load.get();
+        load.cancel_load();
+        self.core.load.set(load);
+        self.stop();
+    }
+
+    /// Whether libmpv reports `idle-active=yes` (playback stopped and buffers released).
+    pub fn is_idle(&self) -> bool {
+        self.pump_events();
+        self.value("idle-active").is_some_and(|v| v == "yes")
     }
 
     pub fn stop(&self) {
@@ -1688,7 +1886,10 @@ impl MpvPlayer {
     /// Whether the first frame has been decoded, and there is a picture unless `audio_only`.
     pub fn has_first_frame(&self, audio_only: bool) -> bool {
         self.pump_events();
-        self.core.started.get() && (audio_only || self.value("video-params/w").is_some())
+        self.core
+            .load
+            .get()
+            .has_first_frame(audio_only, self.value("video-params/w").is_some())
     }
 
     /// Whether this player's window is meant to be seen (its own flag, not its parents').
@@ -1877,5 +2078,71 @@ impl Drop for MpvPlayer {
             done.store(true, Ordering::Release);
             reap_teardowns();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_gate_ignores_stale_events_until_reply_and_start_file() {
+        let mut gate = LoadGate::default();
+        // Simulate a previously playing player.
+        gate.on_playback_restart();
+        assert!(gate.has_first_frame(false, true));
+
+        let tag = gate.begin_load();
+        assert!(!gate.has_first_frame(false, true));
+        assert!(!gate.has_first_frame(true, false));
+
+        // Stale events from the old stream or previous stop must be ignored.
+        gate.on_playback_restart();
+        gate.on_end_file(MPV_END_FILE_REASON_ERROR);
+        assert!(!gate.on_start_file());
+        assert!(!gate.has_first_frame(true, true));
+        assert!(!gate.take_end_file());
+
+        // Unrelated command replies are ignored.
+        gate.on_command_reply(0, 0);
+        gate.on_command_reply(tag + 1, 0);
+        assert!(!gate.on_start_file());
+
+        // Matching reply moves to AwaitingStartFile; events before START_FILE still ignored.
+        gate.on_command_reply(tag, 0);
+        gate.on_playback_restart();
+        gate.on_end_file(MPV_END_FILE_REASON_EOF);
+        assert!(!gate.has_first_frame(true, true));
+        assert!(!gate.take_end_file());
+
+        // START_FILE activates the gate and requests clearing stale video dimensions.
+        assert!(gate.on_start_file());
+        assert!(!gate.has_first_frame(false, true));
+        gate.on_playback_restart();
+        assert!(!gate.has_first_frame(false, false));
+        assert!(gate.has_first_frame(false, true));
+        assert!(gate.has_first_frame(true, false));
+    }
+
+    #[test]
+    fn load_gate_reports_command_error_and_broken_stream_end_file() {
+        let mut gate = LoadGate::default();
+        let tag1 = gate.begin_load();
+        gate.on_command_reply(tag1, -1);
+        assert!(gate.take_end_file());
+        assert!(!gate.take_end_file());
+
+        // A cancelled load followed by a new load ignores the earlier generation's reply.
+        let tag2 = gate.begin_load();
+        gate.cancel_load();
+        let tag3 = gate.begin_load();
+        assert_ne!(tag2, tag3);
+        gate.on_command_reply(tag2, -1);
+        assert!(!gate.take_end_file());
+
+        gate.on_command_reply(tag3, 0);
+        assert!(gate.on_start_file());
+        gate.on_end_file(MPV_END_FILE_REASON_ERROR);
+        assert!(gate.take_end_file());
     }
 }

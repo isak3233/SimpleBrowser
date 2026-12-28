@@ -32,6 +32,8 @@ const HANDOFF_TIMEOUT: Duration = Duration::from_secs(6);
 const COVER_TIME: Duration = Duration::from_millis(300);
 /// How long the old, muted player stays below the new one.
 const RETIRE_TIME: Duration = Duration::from_millis(300);
+/// How long an idle second player is kept for reuse after the last switch.
+const IDLE_KEEP_TIME: Duration = Duration::from_secs(5 * 60);
 const LOG_NAME: &str = "twitch-annonser.log";
 const LOG_CAP: usize = 64 * 1024;
 /// Where `twitch-ad-broken` points new lines: an address that never answers.
@@ -83,6 +85,14 @@ struct Standby {
     covered: Option<Instant>,
 }
 
+/// A retired player stopped and kept hidden so the next switch reuses its core.
+struct IdlePlayer {
+    player: Rc<MpvPlayer>,
+    since: Instant,
+    /// Set once `idle-active` confirms `stop` freed its buffers and free heap was returned.
+    heap_released: bool,
+}
+
 struct AdTab {
     switch: AdSwitch,
     epoch: Instant,
@@ -93,6 +103,7 @@ struct AdTab {
     shown: Line,
     standby: Option<Standby>,
     retiring: Option<(Rc<MpvPlayer>, Instant)>,
+    idle: Option<IdlePlayer>,
     break_since: Option<Instant>,
 }
 
@@ -245,6 +256,7 @@ impl AdTab {
             lines: HashMap::new(),
             standby: None,
             retiring: None,
+            idle: None,
             break_since: None,
         }
     }
@@ -265,7 +277,19 @@ impl AdTab {
     fn drop_players(&mut self) -> Vec<Rc<MpvPlayer>> {
         let standby = self.standby.take().map(|s| s.player);
         let retiring = self.retiring.take().map(|r| r.0);
-        standby.into_iter().chain(retiring).collect()
+        let idle = self.idle.take().map(|i| i.player);
+        standby.into_iter().chain(retiring).chain(idle).collect()
+    }
+
+    /// Stops and keeps `player` hidden for the next switch.
+    fn park(&mut self, player: Rc<MpvPlayer>, dropped: &mut Vec<Rc<MpvPlayer>>) {
+        player.park_standby();
+        let prev = self.idle.replace(IdlePlayer {
+            player,
+            since: Instant::now(),
+            heap_released: false,
+        });
+        dropped.extend(prev.map(|i| i.player));
     }
 
     /// Carries out the selection's commands. Switching needs none: see the module comment.
@@ -408,15 +432,30 @@ impl AdTab {
         audio_only: bool,
         may_start: bool,
         dropped: &mut Vec<Rc<MpvPlayer>>,
+        release_heap: &mut bool,
     ) -> Handoff {
         if let Some((_, since)) = &self.retiring
             && (since.elapsed() >= RETIRE_TIME || !current.is_shown())
+            && let Some((old, _)) = self.retiring.take()
         {
-            dropped.extend(self.retiring.take().map(|r| r.0));
+            self.park(old, dropped);
         }
         let target = self.switch.playing();
-        if self.standby.as_ref().is_some_and(|s| s.line != target) {
-            dropped.extend(self.standby.take().map(|s| s.player));
+        if self.standby.as_ref().is_some_and(|s| s.line != target)
+            && let Some(standby) = self.standby.take()
+        {
+            self.park(standby.player, dropped);
+        }
+        if let Some(idle) = &mut self.idle {
+            if !idle.heap_released && idle.player.is_idle() {
+                idle.heap_released = true;
+                *release_heap = true;
+            } else {
+                idle.player.pump_events();
+            }
+            if idle.since.elapsed() >= IDLE_KEEP_TIME {
+                dropped.extend(self.idle.take().map(|i| i.player));
+            }
         }
         let Some(standby) = &mut self.standby else {
             if target != self.shown
@@ -496,11 +535,16 @@ impl TwitchController {
             .retiring
             .iter()
             .map(|(player, _)| player)
-            .chain(tab.standby.iter().map(|standby| &standby.player));
+            .chain(tab.standby.iter().map(|standby| &standby.player))
+            .chain(tab.idle.iter().map(|idle| &idle.player));
         for player in players {
             if let Err(e) = player.reparent(hwnd) {
                 crate::memory::log_ram_line(&format!("[twitch] {e}"));
             }
+            let post = Rc::clone(&self.post_event);
+            player.set_on_overlay_action(move |action| {
+                post(super::TwitchEvent::Overlay(tab_id, action));
+            });
         }
         self.ads.tabs.borrow_mut().insert(tab_id, tab);
     }
@@ -512,12 +556,16 @@ impl TwitchController {
             return;
         }
         let tabs: Vec<(i32, AdTab)> = self.ads.tabs.borrow_mut().drain().collect();
+        let had_tabs = !tabs.is_empty();
         let mut log = Vec::new();
         for (tab_id, mut tab) in tabs {
             tab.abandon_break("the setting was turned off", &mut log);
             if tab.shown != tab.switch.main_line() {
                 self.ads_load_main(tab_id, &tab.main_url);
             }
+        }
+        if had_tabs {
+            crate::player::release_memory_after_teardowns();
         }
         self.ads_log(&log);
     }
@@ -620,6 +668,7 @@ impl TwitchController {
         let may_start = !others_switching && reap_teardowns() == 0;
         let mut log = Vec::new();
         let mut dropped = Vec::new();
+        let mut release_heap = false;
         let mut restore_main = None;
         let handoff = {
             let mut tabs = self.ads.tabs.borrow_mut();
@@ -632,7 +681,13 @@ impl TwitchController {
             if active {
                 let opener = Opener { client, playing };
                 tab.observe(&opener, fake, &mut log);
-                tab.handoff(&current, playing.audio_only, may_start, &mut dropped)
+                tab.handoff(
+                    &current,
+                    playing.audio_only,
+                    may_start,
+                    &mut dropped,
+                    &mut release_heap,
+                )
             } else {
                 tab.handle(Event::Active(false), None, &mut log);
                 tab.main_watcher = None;
@@ -650,6 +705,9 @@ impl TwitchController {
             drop(dropped);
             crate::player::release_memory_after_teardowns();
         }
+        if release_heap {
+            crate::adblock::release_free_heap_memory();
+        }
         if let Some(url) = restore_main {
             self.ads_load_main(tab_id, &url);
         }
@@ -662,22 +720,45 @@ impl TwitchController {
         self.ads_log(&log);
     }
 
-    /// Loads the second player, hidden and muted.
+    /// Loads the second player, hidden and muted, reusing the tab's kept idle core when present.
     fn ads_start(&self, tab_id: i32, line: Line, url: &str, current: &MpvPlayer, volume: f32) {
         let url = if self.ads.fake.get().broken_lines {
             DEAD_URL
         } else {
             url
         };
-        let player = MpvPlayer::new_standby(current, &self.mpv_opts).and_then(|player| {
-            let post = Rc::clone(&self.post_event);
-            player.set_on_overlay_action(move |action| {
-                post(super::TwitchEvent::Overlay(tab_id, action));
-            });
-            let _ = player.set_volume(volume);
-            player.load_url(url)?;
-            Ok(player)
-        });
+        let reused = self
+            .ads
+            .tabs
+            .borrow_mut()
+            .get_mut(&tab_id)
+            .and_then(|t| t.idle.take())
+            .map(|i| i.player);
+        let player = match reused {
+            Some(player) => {
+                player.prepare_standby(current);
+                let post = Rc::clone(&self.post_event);
+                player.set_on_overlay_action(move |action| {
+                    post(super::TwitchEvent::Overlay(tab_id, action));
+                });
+                let _ = player.set_volume(volume);
+                match player.load_standby(url) {
+                    Ok(()) => Ok(player),
+                    Err(e) => Err((Some(player), e)),
+                }
+            }
+            None => MpvPlayer::new_standby(current, &self.mpv_opts)
+                .and_then(|player| {
+                    let post = Rc::clone(&self.post_event);
+                    player.set_on_overlay_action(move |action| {
+                        post(super::TwitchEvent::Overlay(tab_id, action));
+                    });
+                    let _ = player.set_volume(volume);
+                    player.load_standby(url)?;
+                    Ok(Rc::new(player))
+                })
+                .map_err(|e| (None, e)),
+        };
         let mut tabs = self.ads.tabs.borrow_mut();
         let Some(tab) = tabs.get_mut(&tab_id) else {
             drop(tabs);
@@ -688,13 +769,18 @@ impl TwitchController {
             Ok(player) => {
                 tab.standby = Some(Standby {
                     line,
-                    player: Rc::new(player),
+                    player,
                     since: Instant::now(),
                     covered: None,
                 });
             }
-            Err(_) => {
+            Err((failed_reused, _)) => {
+                let mut dropped = Vec::new();
+                if let Some(p) = failed_reused {
+                    tab.park(p, &mut dropped);
+                }
                 drop(tabs);
+                drop(dropped);
                 let mut log = Vec::new();
                 self.ads_failed(tab_id, line, &mut log);
                 self.ads_log(&log);
@@ -751,12 +837,14 @@ impl TwitchController {
         self.sync_overlay(tab_id);
     }
 
-    /// The line gave no picture: drop it and tell the selection.
+    /// The line gave no picture: park the standby core and tell the selection.
     fn ads_failed(&self, tab_id: i32, line: Line, log: &mut Vec<String>) {
         let mut dropped = Vec::new();
         let mut restore_main = None;
         if let Some(tab) = self.ads.tabs.borrow_mut().get_mut(&tab_id) {
-            dropped.extend(tab.standby.take().map(|s| s.player));
+            if let Some(standby) = tab.standby.take() {
+                tab.park(standby.player, &mut dropped);
+            }
             log.push(format!("{} gave no picture", line_name(line)));
             if line == tab.switch.main_line() {
                 // Back to main the plain way, in the player that is there.
@@ -767,7 +855,10 @@ impl TwitchController {
                 tab.handle(Event::SwitchFailed { shown }, None, log);
             }
         }
-        drop(dropped);
+        if !dropped.is_empty() {
+            drop(dropped);
+            crate::player::release_memory_after_teardowns();
+        }
         if let Some(url) = restore_main {
             self.ads_load_main(tab_id, &url);
         }
@@ -792,7 +883,10 @@ impl TwitchController {
             dropped = tab.drop_players();
             tab.shown = tab.switch.main_line();
         }
-        drop(dropped);
+        if !dropped.is_empty() {
+            drop(dropped);
+            crate::player::release_memory_after_teardowns();
+        }
     }
 
     /// The visible player has just been given a new main line (start, retry, reload, quality):
@@ -808,7 +902,10 @@ impl TwitchController {
             (Some(url), Some(tab)) => tab.reset(url, &mut log),
             _ => Vec::new(),
         };
-        drop(dropped);
+        if !dropped.is_empty() {
+            drop(dropped);
+            crate::player::release_memory_after_teardowns();
+        }
         self.ads_log(&log);
     }
 
@@ -832,7 +929,7 @@ impl TwitchController {
         let Some(current) = self.players.borrow().get(&tab_id).cloned() else {
             return;
         };
-        let mut retired = None;
+        let mut dropped = Vec::new();
         if let Some(tab) = self.ads.tabs.borrow_mut().get_mut(&tab_id) {
             if let Some(standby) = &tab.standby {
                 standby.player.follow(&current);
@@ -841,11 +938,16 @@ impl TwitchController {
                     .show_below(standby.covered.is_some() && current.is_shown());
             }
             // Below a hidden player it would be the one seen.
-            if !current.is_shown() {
-                retired = tab.retiring.take();
+            if !current.is_shown()
+                && let Some((old, _)) = tab.retiring.take()
+            {
+                tab.park(old, &mut dropped);
             }
         }
-        drop(retired);
+        if !dropped.is_empty() {
+            drop(dropped);
+            crate::player::release_memory_after_teardowns();
+        }
     }
 
     /// A second player is loading: the stall and retry logic waits for it.
@@ -880,6 +982,7 @@ impl TwitchController {
             "in_break": tab.switch.in_break(),
             "shown_line": line_name(tab.shown),
             "switching": tab.standby.is_some(),
+            "idle_player": tab.idle.is_some(),
             "open_lines": tab.lines.len(),
             "ad_breaks": d.ad_breaks,
             "switches": d.switches,
