@@ -1,34 +1,34 @@
 # SimpleBrowser
 
-Lättviktig hybridwebbläsare i Rust för Windows 11 byggd med Slint 1.19, wry/WebView2 och inbäddad libmpv.
+Lightweight hybrid web browser written in Rust for Windows 11, built with Slint 1.19, wry/WebView2, and embedded libmpv. The browser UI is currently in Swedish.
 
-- Mörkt gränssnitt med anpassad Win32-flikrad (drag, Snap Layouts, fönsterknappar)
-- Flikmotor med lat WebView2-start (0 WebView2-processer tills en webbflik öppnas)
-- Inbyggd annonsblockering (Brave `adblock` i Rust) med sköldknapp per sajt och isolerad kosmetisk filtrering
-- Inbyggd Twitch (se nedan): `twitch.tv` öppnas i en egen Rust-vy med inloggning, chatt, sidopanel och egna spelarkontroller
-- Historik, adressförslag, bokmärken med bokmärkesrad, nedladdningar (`simple://nedladdningar`), inställningar (`simple://installningar`) och återställning av flikar
-- Ett program per datamapp: startas det igen öppnas länken i det fönster som redan är igång
-- Inbäddad libmpv-videospelare (`simple://video`) och live-RAM-mätare
-- Installationsprogram för användarkontot (`SimpleBrowser-Setup.exe`) utan administratörsrättigheter
+- Dark interface with custom Win32 tab strip (drag, Snap Layouts, window buttons)
+- Tab engine with lazy WebView2 startup (0 WebView2 processes until a web tab is opened)
+- Built-in ad blocking (Brave `adblock` in Rust) with per-site shield toggle, isolated cosmetic filtering, and clean-room MIT scriptlets
+- Built-in Twitch client (see below): `twitch.tv` opens in a native Rust view with login, chat, sidebar, and custom player controls
+- History, address-bar suggestions, bookmarks with a bookmark bar, downloads (`simple://nedladdningar`), settings (`simple://installningar`), and tab session restore
+- Single instance per data directory: launching it again opens the link in the existing window
+- Embedded libmpv video player (`simple://video`) and live RAM meter
+- Per-user installer (`SimpleBrowser-Setup.exe`) requiring no administrator privileges
 
-## Ladda ner
+## Download
 
-Hämta [SimpleBrowser-Setup.exe](https://github.com/isak3233/SimpleBrowser/releases/latest/download/SimpleBrowser-Setup.exe) och kör den. Efter det uppdaterar webbläsaren sig själv.
+Download [SimpleBrowser-Setup.exe](https://github.com/isak3233/SimpleBrowser/releases/latest/download/SimpleBrowser-Setup.exe) and run it. After installation, the browser updates itself automatically.
 
-## Förutsättningar & libmpv
+## Prerequisites & libmpv
 
-- Windows 11 (WebView2 Runtime ingår)
-- Rust stable (MSVC) och Visual Studio 2022 Build Tools
+- Windows 11 (WebView2 Runtime is included)
+- Rust stable (MSVC) and Visual Studio 2022 Build Tools
 
-Hämta `libmpv-2.dll` till `third_party/mpv/` (kopieras automatiskt bredvid `.exe` vid bygge):
+Download `libmpv-2.dll` into `third_party/mpv/` (copied next to the `.exe` automatically at build time):
 
 ```powershell
 .\scripts\fetch-mpv.ps1
 ```
 
-## Bygg och kör
+## Build and Run
 
-Bygg via `scripts\build.cmd` (initierar VS 2022 Build Tools-miljön):
+Build via `scripts\build.cmd` (initializes the VS 2022 Build Tools environment):
 
 ```powershell
 scripts\build.cmd build --release
@@ -36,129 +36,129 @@ scripts\build.cmd test --release
 scripts\build.cmd clippy --release --all-targets -- -D warnings
 ```
 
-Starta webbläsaren:
+Start the browser:
 
 ```powershell
 .\target\release\simplebrowser.exe
 ```
 
-## Installationsprogram (`SimpleBrowser-Setup.exe`)
+## Installer (`SimpleBrowser-Setup.exe`)
 
-Bygg ett fristående installationsprogram (med komprimerad `simplebrowser.exe` och `libmpv-2.dll` inpackade):
+Build a standalone installer (with compressed `simplebrowser.exe` and `libmpv-2.dll` packed inside):
 
 ```powershell
 scripts\build-setup.cmd
 ```
 
-Filen skapas i `target\release\SimpleBrowser-Setup.exe`. Den installerar för aktuellt användarkonto i `%LOCALAPPDATA%\Programs\SimpleBrowser` utan administratörsrättigheter, skapar startmenygenväg (samt valfri skrivbordsgenväg), lägger till en post under **Installerade appar** och registrerar SimpleBrowser som valbar webbläsare i Windows. SimpleBrowser ändrar inte standardwebbläsare automatiskt — använd knappen **Standardwebbläsare** efter installationen eller Windows-inställningarna.
+The file is created at `target\release\SimpleBrowser-Setup.exe`. It installs for the current user in `%LOCALAPPDATA%\Programs\SimpleBrowser` without administrator privileges, creates a Start Menu shortcut (plus an optional Desktop shortcut), adds an entry under **Installed apps**, and registers SimpleBrowser as an available browser in Windows. SimpleBrowser does not change your default browser automatically — use the **Standardwebbläsare** button after installation or Windows Settings.
 
-> **Windows SmartScreen:** Programmet är inte kodsignerat med ett certifikat. Windows SmartScreen kan därför visa en varning första gången du kör `SimpleBrowser-Setup.exe` eller `simplebrowser.exe`. Välj **Mer information → Kör ändå** om du själv byggt eller litar på filen.
+> **Windows SmartScreen:** The program is not code-signed with a certificate. Windows SmartScreen may therefore show a warning the first time you run `SimpleBrowser-Setup.exe` or `simplebrowser.exe`. Choose **More info → Run anyway** if you built or trust the file.
 
-### Flaggor och slutkoder
+### Flags and Exit Codes
 
-| Flagga | Funktion |
+| Flag | Function |
 |---|---|
-| `/S` | Tyst körning utan fönster |
-| `/uninstall` | Avinstallera befintlig installation |
-| `/D=<mapp>` | Egen installationsmapp (fullständig sökväg) |
-| `/noregister` | Hoppa över genvägar och registerposter (t.ex. vid test) |
-| `/deletedata` | Radera även användardata (endast tillsammans med `/uninstall /S`) |
-| `/update` | Uppdatera en befintlig installation tyst: väntar upp till 60 s på att webbläsaren stängs. Kräver `/D=<mapp>` |
-| `/relaunch` | Starta webbläsaren igen med samma flikar när `/update` är klar (även om uppdateringen misslyckas) |
+| `/S` | Silent run without a window |
+| `/uninstall` | Uninstall an existing installation |
+| `/D=<dir>` | Custom installation folder (full path) |
+| `/noregister` | Skip shortcuts and registry entries (e.g. for testing) |
+| `/deletedata` | Also delete user data (only together with `/uninstall /S`) |
+| `/update` | Silently update an existing installation: waits up to 60 s for the browser to close. Requires `/D=<dir>` |
+| `/relaunch` | Restart the browser with the same tabs once `/update` finishes (even if the update fails) |
 
-Slutkoder: `0` OK, `1` fel, `2` ogiltiga argument, `3` SimpleBrowser körs, `4` ogiltig mapp, `5` skadad/saknad payload, `6` avbrutet av användaren, `7` en annan installation körs redan.
+Exit codes: `0` OK, `1` error, `2` invalid arguments, `3` SimpleBrowser is running, `4` invalid directory, `5` damaged/missing payload, `6` cancelled by user, `7` another installation is already running.
 
-## Uppdateringar
+## Updates
 
-Den installerade webbläsaren söker efter en ny version på [GitHub](https://github.com/isak3233/SimpleBrowser/releases) strax efter start och sedan var sjätte timme. En nyare version hämtas i bakgrunden, kontrolleras mot utgåvans SHA-256-summa och installeras när du stänger webbläsaren, eller direkt med **Starta om och uppdatera** i menyn. Automatiken stängs av under **Inställningar → Uppdateringar**; knappen **Sök efter uppdateringar** fungerar ändå. Byggen från `target` och kopior utan installationsprogrammet uppdateras inte.
+The installed browser checks [GitHub Releases](https://github.com/isak3233/SimpleBrowser/releases) for a newer version shortly after startup and then every six hours. A newer version is downloaded in the background, verified against the release SHA-256 checksum, and installed when you close the browser — or immediately via **Starta om och uppdatera** in the menu. Automatic checks can be turned off under **Inställningar → Uppdateringar**; the **Sök efter uppdateringar** button still works. Builds run from `target` and copies without the installer do not self-update.
 
-Det som skickas till GitHub är en vanlig HTTPS-förfrågan om senaste utgåvan och, om den är nyare, nedladdningen av installationsfilen. Inga cookies, konton, id:n eller uppgifter om din dator eller version följer med. Programmet kallar sig bara `SimpleBrowser`, och GitHub ser som vid all trafik din IP-adress.
+All that is sent to GitHub is a plain HTTPS request for the latest release and, if newer, the download of the installer file. No cookies, accounts, IDs, or information about your computer or version are sent. The app only identifies itself as `SimpleBrowser`, and as with any web traffic GitHub sees your IP address.
 
-Ny utgåva: höj `version` i `Cargo.toml`, checka in och pusha, kör sedan `scripts\release.ps1` (bygger och visar vad som skulle göras) och `scripts\release.ps1 -Publish -NotesFile <fil>`.
+To publish a new release: bump `version` in `Cargo.toml`, commit and push, then run `scripts\release.ps1` (builds and prints what would be done) and `scripts\release.ps1 -Publish -NotesFile <file>`.
 
 ## Twitch
 
-`twitch.tv`, Följer, Bläddra, kategorier, sök och `twitch.tv/<kanal>` visas av en egen modul (`crates/twitch`): video i libmpv med egna spelarkontroller ovanpå videon (och bioläge/helskärm), inloggning via Twitchs vanliga inloggningssida samt chatt över IRC/Helix med Twitch-, 7TV- och BTTV-emotes. Klipp, gamla sändningar, kontoinställningar m.m. öppnas som vanlig webbsida, och knappen "Öppna som webbsida" växlar en kanal till Chromium.
+`twitch.tv`, Following, Browse, categories, search, and `twitch.tv/<channel>` are rendered by a native module (`crates/twitch`): video in libmpv with custom player controls overlaid on top of the video (including theater mode and fullscreen), login via Twitch's standard sign-in page, and chat over IRC/Helix with Twitch, 7TV, and BTTV emotes. Clips, past broadcasts (VODs), account settings, etc. open as regular web pages, and the "Öppna som webbsida" button switches a channel to Chromium.
 
-Samma kanal i 720p60 med chatt: ca 106 MB (privat arbetsminne) mot ca 780–790 MB som webbsida i samma webbläsare.
+Same channel at 720p60 with chat: approx. 106 MB (private working set) vs. approx. 780–790 MB as a web page in the same browser.
 
-Begränsningar: Twitchs egna annonser i sändningen spelas. Sändningsströmmen använder Twitchs inofficiella webb-API, som kan ändras utan förvarning.
+Limitations: Twitch's own embedded stream ads may play. Stream playback relies on Twitch's unofficial web API, which can change without notice.
 
-Vid uppspelning utan inloggning skickar spelaren ett enhets-id till Twitch som är detsamma för hela installationen och byts först när du rensar cookies.
+When playing logged out, the player sends a device ID to Twitch that is shared across the installation and only rotated when you clear cookies.
 
-Twitch och Twitch-loggan är varumärken som tillhör Twitch Interactive, Inc.; SimpleBrowser är inte kopplat till eller godkänt av Twitch.
+Twitch and the Twitch logo are trademarks of Twitch Interactive, Inc.; SimpleBrowser is not affiliated with or endorsed by Twitch.
 
-### Inloggad uppspelning, kanalpoäng och följ
+### Logged-In Playback, Channel Points, and Following
 
-Efter "Logga in" (eller "Koppla uppspelning" i inställningarna) används även webbsessionen från twitch.tv. Då gäller:
+After clicking "Logga in" (or "Koppla uppspelning" in Settings), the web session from `twitch.tv` is also used. In that mode:
 
-- **Uppspelning** sker som ditt konto. Vad Twitch då tillåter (t.ex. prenumeration, Turbo och kvaliteter över 1080p) bestämmer Twitch; annonser kringgås inte.
-- **Följ/Följer** på kanalsidan ändrar direkt. Ctrl-, mitten- och högerklick öppnar fortfarande webbsidan.
-- **Kanalpoäng** visas bredvid chattens status. Bonusen hämtas automatiskt (kan stängas av i inställningarna; då visas "Hämta bonus").
-- **Tittartid** rapporteras en gång per spelad minut, bara för sändningar som faktiskt spelas i en flik här, och för högst två kanaler samtidigt. Pausade och avslutade sändningar räknas inte; ljudet får vara av.
+- **Playback** runs as your account. Whatever Twitch allows (e.g. subscriptions, Turbo, and qualities above 1080p) is decided by Twitch; ads are not bypassed.
+- **Follow/Following** on the channel page updates directly. Ctrl-, middle-, and right-click still open the web page.
+- **Channel points** appear next to the chat status. Bonuses are claimed automatically (can be disabled in Settings; a "Hämta bonus" button is then shown).
+- **Watch time** is reported once per minute played, only for streams actually playing in a tab here, and for at most two channels at a time. Paused and ended streams do not count; audio may be muted.
 
-Risker att känna till:
+Risks to be aware of:
 
-- Allt detta är inofficiellt. Twitch kan när som helst ändra eller stoppa det, och användning utanför den egna webbplatsen sker på egen risk för kontot.
-- Webbsessionens token ger full tillgång till kontot. Den sparas bara krypterad med Windows DPAPI, skickas bara till Twitch och glöms vid utloggning.
-- För att följa eller hämta bonus krävs ett intyg som twitch.tv skapar med skript. Appen laddar då en dold, tystad sida ur din webbprofil i högst 30 sekunder, vilket tillfälligt tar ungefär 400 MB arbetsminne. Misslyckas det görs inget nytt automatiskt försök på 15 minuter.
+- All of this is unofficial. Twitch can change or stop it at any time, and use outside the official website is at your own risk for your account.
+- The web session token grants full access to your account. It is stored solely encrypted with Windows DPAPI, sent only to Twitch, and forgotten on logout.
+- Following or claiming a bonus requires an integrity token generated by `twitch.tv` scripts. When needed, the app loads a hidden, muted page from your web profile for up to 30 seconds, temporarily using roughly 400 MB of working memory. If it fails, no new automatic attempt is made for 15 minutes.
 
-## Kortkommandon
+## Keyboard Shortcuts
 
-| Kortkommando | Funktion |
+| Shortcut | Action |
 |---|---|
-| `Ctrl+T` | Ny flik (fokuserar adressfältet) |
-| `Ctrl+W` | Stäng aktiv flik (öppnar ny flik om det var sista) |
-| `Ctrl+Shift+T` | Öppna senast stängda flik |
-| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Nästa / föregående flik |
-| `Ctrl+1`–`Ctrl+8` / `Ctrl+9` | Hoppa till flik 1–8 / sista fliken |
-| `Ctrl+L` / `F6` / `Alt+D` | Fokusera och markera adressfältet |
-| `Esc` | Återställ aktuell URL och lämna adressfältet |
-| `F5` / `Ctrl+R` | Ladda om flik |
-| `Ctrl+M` | Tysta / slå på ljudet i fliken (eller klicka på högtalaren i fliken) |
-| `Ctrl`+klick / mittenklick / högerklick på en länk | Öppna i ny bakgrundsflik (även på SimpleBrowsers egna sidor) |
-| `Alt+Vänster` / `Alt+Höger` | Bakåt / framåt |
-| `F11` | Växla helskärm |
-| `Ctrl+D` | Lägg till / ändra bokmärke |
-| `Ctrl+H` | Historik |
-| `Ctrl+J` | Nedladdningar |
-| `Ctrl+,` | Inställningar |
-| `Ctrl+Shift+O` | Bokmärken |
-| `Ctrl+Shift+B` | Visa/dölj bokmärkesraden |
+| `Ctrl+T` | New tab (focuses the address bar) |
+| `Ctrl+W` | Close active tab (opens a new tab if it was the last one) |
+| `Ctrl+Shift+T` | Reopen last closed tab |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
+| `Ctrl+1`–`Ctrl+8` / `Ctrl+9` | Jump to tab 1–8 / last tab |
+| `Ctrl+L` / `F6` / `Alt+D` | Focus and select the address bar |
+| `Esc` | Restore the current URL and leave the address bar |
+| `F5` / `Ctrl+R` | Reload tab |
+| `Ctrl+M` | Mute / unmute tab (or click the speaker icon in the tab) |
+| `Ctrl`+click / middle-click / right-click on a link | Open in a new background tab (also on SimpleBrowser's native pages) |
+| `Alt+Left` / `Alt+Right` | Back / forward |
+| `F11` | Toggle fullscreen |
+| `Ctrl+D` | Add / remove bookmark |
+| `Ctrl+H` | History |
+| `Ctrl+J` | Downloads |
+| `Ctrl+,` | Settings |
+| `Ctrl+Shift+O` | Bookmarks |
+| `Ctrl+Shift+B` | Show / hide the bookmark bar |
 
-## Miljövariabler
+## Environment Variables
 
-| Variabel | Beskrivning |
+| Variable | Description |
 |---|---|
-| `SIMPLEBROWSER_RENDERER` | Slint-renderare: `software` (standard) eller `skia` |
-| `SIMPLEBROWSER_WINDOW_POS` | Initial fönsterposition i fysiska px, t.ex. `2560,139` |
-| `SIMPLEBROWSER_WINDOW_SIZE` | Initial fönsterstorlek i fysiska px, t.ex. `950,1000` |
-| `SIMPLEBROWSER_MUTE` | `1` tystar ljud i både WebView2 och libmpv |
-| `SIMPLEBROWSER_NO_ACTIVATE` | `1` förhindrar att fönstret tar fokus vid start/styrning |
-| `SIMPLEBROWSER_ADBLOCK` | `off` inaktiverar inbyggd annonsblockering (påslagen som standard) |
-| `SIMPLEBROWSER_ADBLOCK_LIST_BASE_URL` | Testöverstyrning av bas-URL (endast HTTPS) för nedladdning av filterlistor |
-| `SIMPLEBROWSER_DATA_DIR` | Egen datakatalog för WebView2-profil, annonslistor och loggar |
-| `SIMPLEBROWSER_SUSPEND_SECS` | Sekunder innan dolda tysta webbflikar pausas (standard `300`) |
-| `SIMPLEBROWSER_RAM_LOG` | `1` skriver RAM-mätning varje sekund till `ram.log` |
-| `SIMPLEBROWSER_MPV_OPTS` | Extra libmpv-flaggor (`nyckel=värde;...`) |
-| `SIMPLEBROWSER_SCRIPT` | Semikolonseparerat testskript (`open`, `newtab`, `navigate`, `activate`, `close`, `fullscreen`, `wait`, `dump`, `quit` m.fl.) |
-| `SIMPLEBROWSER_SCRIPT_LOG` | Fil för JSON-utdata från `dump` i testskript |
+| `SIMPLEBROWSER_RENDERER` | Slint renderer: `software` (default) or `skia` |
+| `SIMPLEBROWSER_WINDOW_POS` | Initial window position in physical px, e.g. `2560,139` |
+| `SIMPLEBROWSER_WINDOW_SIZE` | Initial window size in physical px, e.g. `950,1000` |
+| `SIMPLEBROWSER_MUTE` | `1` mutes audio in both WebView2 and libmpv |
+| `SIMPLEBROWSER_NO_ACTIVATE` | `1` prevents the window from taking focus on startup/control |
+| `SIMPLEBROWSER_ADBLOCK` | `off` disables built-in ad blocking (enabled by default) |
+| `SIMPLEBROWSER_ADBLOCK_LIST_BASE_URL` | Test override for the filter list download base URL (HTTPS only) |
+| `SIMPLEBROWSER_DATA_DIR` | Custom data directory for the WebView2 profile, filter lists, and logs |
+| `SIMPLEBROWSER_SUSPEND_SECS` | Seconds before hidden muted web tabs are suspended (default `300`) |
+| `SIMPLEBROWSER_RAM_LOG` | `1` writes RAM measurements every second to `ram.log` |
+| `SIMPLEBROWSER_MPV_OPTS` | Extra libmpv options (`key=value;...`) |
+| `SIMPLEBROWSER_SCRIPT` | Semicolon-separated test script (`open`, `newtab`, `navigate`, `activate`, `close`, `fullscreen`, `wait`, `dump`, `quit`, etc.) |
+| `SIMPLEBROWSER_SCRIPT_LOG` | File for JSON output from `dump` in test scripts |
 
-## Annonsblockering
+## Ad Blocking
 
-SimpleBrowser har inbyggd annons- och spårningsblockering (påslagen som standard, kan stängas av med `SIMPLEBROWSER_ADBLOCK=off`) baserad på Rust-craten [`adblock`](https://github.com/brave/adblock-rust) (MPL-2.0):
+SimpleBrowser includes built-in ad and tracker blocking (enabled by default; can be disabled with `SIMPLEBROWSER_ADBLOCK=off`) powered by the Rust crate [`adblock`](https://github.com/brave/adblock-rust) (MPL-2.0):
 
-- **Hur det fungerar:** Filterlistor hämtas automatiskt via HTTPS (WinHTTP med certifikatvalidering, 20 MB-gräns och ETag/If-Modified-Since) i en bakgrundstråd vid första start och uppdateras utifrån respektive listas `Expires` (minst 1 dygn, kontrolleras vid start och var 12:e timme). Listorna kompileras off-UI-tråd till en versionsnycklad cache (`<data_dir>/adblock/engine.cache`). Motorn laddas bara medan minst en webbflik är öppen (~4 ms) och släpps helt när sista webbfliken stängs.
-- **Nätverk & kosmetik:** Blockerar nätverksanrop (inkl. iframes/workers via WebView2 source kinds, `$popup`-regler och inbyggda tomma `$redirect`-resurser) med CORS-säkra svar. Kosmetisk döljning (sajt-specifik + generisk klass/id-döljning) körs i en isolerad CDP-värld (`sb_cosmetic_world`) utan att exponera några värdobjekt eller IPC-funktioner för webbsidan.
-- **Scriptlets (`##+js(...)`):** Egna MIT-licensierade scriptlets (`set-constant`, `json-prune`, `json-prune-fetch-response`, `json-prune-xhr-response`, `nano-setTimeout-booster`, `no-setTimeout-if`, `abort-on-property-read`, `abort-current-script` samt behörighetsstyrda `trusted-*` för uBlock Origin-listorna och SimpleBrowsers egen lista) injiceras i sidans main world före sidans egna skript via `AddScriptToExecuteOnDocumentCreated` endast på sajter med matchande regler, med respekt för paus per sajt.
-- **Per-sajt-växling:** Sköldknappen i verktygsraden visar antal blockerade anrop (upp till `99+`) och pausar/aktiverar blockering för aktuell huvuddomän (`<data_dir>/adblock/disabled-sites.txt`).
-- **Begränsningar:** WebView2 skickar inte alltid WebSocket-uppgraderingar genom `WebResourceRequested`, så `$websocket`-regler har begränsad täckning. YouTube-regler som kräver ännu ej implementerade avancerade scriptlets kan fortfarande variera över tid.
+- **How it works:** Filter lists are fetched automatically over HTTPS (WinHTTP with certificate validation, 20 MB cap, and ETag/If-Modified-Since) on a background thread on first launch and refreshed according to each list's `Expires` header (at least daily, checked at startup and every 12 hours). Lists are compiled off the UI thread into a version-keyed cache (`<data_dir>/adblock/engine.cache`). The engine is only loaded while at least one web tab is open (~4 ms) and is released completely when the last web tab closes.
+- **Network & cosmetics:** Blocks network requests (including iframes/workers via WebView2 source kinds, `$popup` rules, and built-in empty `$redirect` placeholders) with CORS-safe responses. Cosmetic element hiding (site-specific + generic class/id hiding) runs in an isolated CDP world (`sb_cosmetic_world`) without exposing any host objects or IPC functions to the page.
+- **Scriptlets (`##+js(...)`):** Clean-room MIT-licensed scriptlets (`set-constant`, `json-prune`, `json-prune-fetch-response`, `json-prune-xhr-response`, `nano-setTimeout-booster`, `no-setTimeout-if`, `abort-on-property-read`, `abort-current-script`, and permission-gated `trusted-*` scriptlets for the uBlock Origin lists and SimpleBrowser's own list) are injected into the page's main world before page scripts via `AddScriptToExecuteOnDocumentCreated`, only on sites with matching rules, and respecting per-site pause.
+- **Per-site toggle:** The shield button in the toolbar shows the blocked request count (up to `99+`) and pauses/resumes blocking for the current registrable domain (`<data_dir>/adblock/disabled-sites.txt`).
+- **Limitations:** WebView2 does not always pass WebSocket upgrades through `WebResourceRequested`, so `$websocket` rules have limited coverage. YouTube rules that depend on advanced scriptlets not yet implemented may still vary over time.
 
-### Filterlistor och licenser
+### Filter Lists and Licenses
 
-Listorna hämtas direkt från sina officiella källor vid körning (inga tredjepartslistor checkas in i repot):
+Lists are downloaded directly from their official sources at runtime (no third-party filter lists are checked into the repository):
 
-| Lista | Källa | Licens |
+| List | Source | License |
 |---|---|---|
 | EasyList | `https://easylist.to/easylist/easylist.txt` | GPLv3 / CC BY-SA 3.0 |
 | EasyPrivacy | `https://easylist.to/easylist/easyprivacy.txt` | GPLv3 / CC BY-SA 3.0 |
@@ -166,21 +166,21 @@ Listorna hämtas direkt från sina officiella källor vid körning (inga tredjep
 | uBlock filters | `https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt` | GPLv3 |
 | uBlock filters – Unbreak | `https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/unbreak.txt` | GPLv3 |
 | uBlock filters – Quick fixes | `https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/quick-fixes.txt` | GPLv3 |
-| SimpleBrowser-finjustering | `crates/app/assets/simplebrowser-filters.txt` | Samma som SimpleBrowser |
+| SimpleBrowser polish rules | `crates/app/assets/simplebrowser-filters.txt` | Same as SimpleBrowser |
 
-## Val av renderare
+## Renderer Selection
 
-SimpleBrowser använder Slints **`software`**-renderare som standard för UI-skalet (webbsidor och video GPU-accelereras fortfarande i WebView2 respektive libmpv). I mätningar under utvecklingen sparade detta ~50 MB PWS, ~218 MB Commit och ~120–142 MB VRAM och gav lägre CPU-last jämfört med Skia.
+SimpleBrowser uses Slint's **`software`** renderer by default for the UI shell (web pages and video are still GPU-accelerated in WebView2 and libmpv respectively). In measurements during development, this saved ~50 MB PWS, ~218 MB Commit, and ~120–142 MB VRAM while reducing CPU usage compared to Skia.
 
-Vid behov kan Skia aktiveras via miljövariabel:
+If needed, Skia can be enabled via an environment variable:
 
 ```powershell
 $env:SIMPLEBROWSER_RENDERER = "skia"
 .\target\release\simplebrowser.exe
 ```
 
-## Licens
+## License
 
-SimpleBrowsers egen källkod har [MIT-licens](LICENSE). Slint, libmpv och andra delar har egna licenser, och de färdiga programfilerna sprids därför som helhet enligt GPL-3.0. Se [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+SimpleBrowser's own source code is [MIT-licensed](LICENSE). Slint, libmpv, and other components carry their own licenses, so the compiled binaries are distributed as a whole under GPL-3.0. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 [![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png)](https://slint.dev)
