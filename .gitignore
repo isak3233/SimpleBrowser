@@ -9,4 +9,6 @@ __pycache__/
 # Internal notes (not part of the product)
 /docs/
 /PLAN.md
+/ROADMAP.md
+/FIXES.md
 /.claude/
