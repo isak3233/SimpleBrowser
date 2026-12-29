@@ -5,9 +5,13 @@ import {
     ChatBadge,
     ChatCardOption,
     ChatHeaderCard,
+    ChatLeaderboardEntry,
     ChatLine,
+    ChatThreadMessage,
     ChatToken,
     ChatTokenKind,
+    ChatUserCard,
+    ChatViewerGroup,
     EmoteItem,
     TwitchChannel,
     TwitchShell,
@@ -342,32 +346,41 @@ component ChatRow inherits Rectangle {
     callback emote-clicked(string, string, string, image, length, length, length, length, length, length);
     callback badge-hover-changed(bool, string, string, length, length, length, length);
 
-    property <bool> is-emphasized: (root.line.is-system && !root.line.is-notice) || root.line.is-highlight || root.line.is-announcement;
+    property <bool> is-emphasized: (root.line.is-system && !root.line.is-notice) || root.line.is-highlight || root.line.is-announcement || root.line.is-self-mention;
     property <bool> can-reply-row: TwitchChannel.chat-can-send && root.line.can-reply;
-    property <length> h-pad-left: root.line.is-announcement ? 12px : 10px;
+    property <length> h-pad-left: (root.line.is-announcement || root.is-emphasized) ? 12px : 10px;
     property <length> h-pad-right: root.line.is-announcement ? 12px : 10px;
     property <length> inner-width: max(40px, root.viewport-width - root.h-pad-left - root.h-pad-right);
     property <bool> has-body: root.line.name != "" || root.line.deleted || root.line.tokens.length > 0;
+    property <color> accent-bar-color: root.line.system-kind == 2
+        ? #ff75e6
+        : (root.line.system-kind == 3
+            ? #00db84
+            : TwitchTheme.accent);
 
     width: root.viewport-width;
     height: content.preferred-height;
     clip: true;
-    background: root.is-emphasized
-        ? #26262c
-        : (row-touch.has-hover || reply-btn-touch.has-hover ? #232329 : transparent);
+    background: root.line.is-highlight && !root.line.is-system && !root.line.is-announcement
+        ? #772ce833
+        : (root.line.is-self-mention && !root.line.is-system
+            ? #9147ff26
+            : (root.is-emphasized
+                ? #26262c
+                : (row-touch.has-hover || reply-btn-touch.has-hover ? #232329 : transparent)));
 
     row-touch := TouchArea {
         width: parent.width;
         height: parent.height;
     }
 
-    // Purple left edge on system notices (subs, raids, gifts) & highlighted messages
+    // Colored left edge on system notices (subs, gifts, raids), highlights, and self-mentions
     if root.is-emphasized && !root.line.is-announcement : Rectangle {
         x: 0px;
         y: 0px;
         width: 4px;
         height: parent.height;
-        background: TwitchTheme.accent;
+        background: root.accent-bar-color;
     }
 
     // Colored left & right gradient borders on /announce messages
@@ -421,8 +434,8 @@ component ChatRow inherits Rectangle {
             }
         }
 
-        // Reply indicator line above message
-        if root.line.reply-to != "" : HorizontalLayout {
+        // Highlighted message / Bits header label
+        if root.line.is-highlight && !root.line.is-system && !root.line.is-announcement : HorizontalLayout {
             spacing: 5px;
             alignment: start;
 
@@ -430,18 +443,59 @@ component ChatRow inherits Rectangle {
                 width: 12px;
                 height: 12px;
                 y: (parent.height - self.height) / 2;
-                source: @image-url("icons/reply.svg");
-                colorize: TwitchTheme.text-secondary;
+                source: @image-url("icons/star.svg");
+                colorize: TwitchTheme.link;
                 image-fit: contain;
             }
 
             Text {
-                horizontal-stretch: 1;
-                text: "Svarar till @" + root.line.reply-to;
-                color: TwitchTheme.text-secondary;
+                text: root.line.bits-label != "" ? root.line.bits-label : "Markerat meddelande";
+                color: TwitchTheme.link;
                 font-family: TwitchTheme.font-family;
-                font-size: 12px;
-                overflow: elide;
+                font-size: 11.5px;
+                font-weight: 600;
+            }
+        }
+
+        // Clickable reply indicator line above message (opens thread view)
+        if root.line.reply-to != "" : Rectangle {
+            height: rep-lay.preferred-height;
+            background: transparent;
+
+            rep-lay := HorizontalLayout {
+                spacing: 5px;
+                alignment: start;
+
+                Image {
+                    width: 12px;
+                    height: 12px;
+                    y: (parent.height - self.height) / 2;
+                    source: @image-url("icons/reply.svg");
+                    colorize: rep-touch.has-hover ? TwitchTheme.link : TwitchTheme.text-secondary;
+                    image-fit: contain;
+                }
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.line.reply-body != ""
+                        ? ("Svarar @" + root.line.reply-to + ": " + root.line.reply-body)
+                        : ("Svarar @" + root.line.reply-to);
+                    color: rep-touch.has-hover ? TwitchTheme.link : TwitchTheme.text-secondary;
+                    font-family: TwitchTheme.font-family;
+                    font-size: 12px;
+                    overflow: elide;
+                }
+            }
+
+            rep-touch := TouchArea {
+                mouse-cursor: pointer;
+                accessible-role: button;
+                accessible-label: "Visa svarstråd";
+                clicked => {
+                    TwitchChannel.open-reply-thread(
+                        root.line.reply-parent-id != "" ? root.line.reply-parent-id : root.line.id
+                    );
+                }
             }
         }
 
@@ -457,16 +511,36 @@ component ChatRow inherits Rectangle {
             overflow: clip;
         }
 
-        // Emphasized system notice text (subscriptions, gifts, raids)
-        if root.line.is-system && !root.line.is-notice && root.line.system-text != "" : Text {
-            width: root.inner-width;
-            text: root.line.system-text;
-            color: TwitchTheme.text-alt;
-            font-family: TwitchTheme.font-family;
-            font-size: 13px;
-            font-weight: 600;
-            wrap: word-wrap;
-            overflow: clip;
+        // Emphasized Twitch-style system notice text (subscriptions, gifts, raids)
+        if root.line.is-system && !root.line.is-notice && root.line.system-text != "" : HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+
+            if root.line.system-kind == 1 || root.line.system-kind == 2 || root.line.system-kind == 3 : Image {
+                width: 15px;
+                height: 15px;
+                y: 2px;
+                horizontal-stretch: 0;
+                source: root.line.system-kind == 2
+                    ? @image-url("icons/gift.svg")
+                    : (root.line.system-kind == 3
+                        ? @image-url("icons/viewers.svg")
+                        : @image-url("icons/star.svg"));
+                colorize: root.accent-bar-color;
+                image-fit: contain;
+            }
+
+            Text {
+                horizontal-stretch: 1;
+                width: max(20px, root.inner-width - 22px);
+                text: root.line.system-text;
+                color: TwitchTheme.text-primary;
+                font-family: TwitchTheme.font-family;
+                font-size: 13px;
+                font-weight: 600;
+                wrap: word-wrap;
+                overflow: clip;
+            }
         }
 
         // Inline chat message: 18px badges + bold coloured username + 14px text/mention/link/emote tokens (22px lines)
@@ -547,24 +621,43 @@ component ChatRow inherits Rectangle {
                 }
             }
 
-            if root.line.name != "" : Text {
-                text: root.line.is-action ? root.line.name : (root.line.name + ":");
-                color: root.line.name-color;
-                font-family: TwitchTheme.font-family;
-                font-size: 14px;
-                font-weight: 700;
-                font-italic: root.line.is-action;
-                min-height: 22px;
-                vertical-alignment: center;
-                max-width: root.inner-width;
-                overflow: elide;
+            if root.line.name != "" : Rectangle {
+                width: min(root.inner-width, uname-txt.preferred-width);
+                height: max(22px, uname-txt.preferred-height);
+                background: uname-touch.has-hover ? #ffffff14 : transparent;
+                border-radius: 3px;
+
+                uname-txt := Text {
+                    width: parent.width;
+                    height: parent.height;
+                    text: root.line.is-action ? root.line.name : (root.line.name + ":");
+                    color: root.line.name-color;
+                    font-family: TwitchTheme.font-family;
+                    font-size: 14px;
+                    font-weight: 700;
+                    font-italic: root.line.is-action;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                uname-touch := TouchArea {
+                    enabled: root.line.login != "";
+                    mouse-cursor: root.line.login != "" ? pointer : default;
+                    accessible-role: button;
+                    accessible-label: root.line.name;
+                    clicked => {
+                        if (root.line.login != "") {
+                            TwitchChannel.open-user-card(root.line.login, root.line.name);
+                        }
+                    }
+                }
             }
 
             if root.line.deleted : Text {
-                text: "<meddelande borttaget>";
+                text: "<meddelande raderat av en moderator>";
                 color: TwitchTheme.text-secondary;
                 font-family: TwitchTheme.font-family;
-                font-size: 14px;
+                font-size: 13.5px;
                 font-italic: true;
                 min-height: 22px;
                 vertical-alignment: center;
@@ -709,6 +802,19 @@ component ChatRow inherits Rectangle {
                     width: parent.width;
                     height: 1px;
                     background: TwitchTheme.link-hover;
+                }
+
+                mention-touch := TouchArea {
+                    visible: parent.is-mention;
+                    enabled: parent.is-mention;
+                    width: parent.width;
+                    height: parent.height;
+                    mouse-cursor: pointer;
+                    accessible-role: button;
+                    accessible-label: tok.text;
+                    clicked => {
+                        TwitchChannel.open-user-card(tok.text, tok.text);
+                    }
                 }
 
                 link-touch := NativeLinkArea {
@@ -1058,6 +1164,14 @@ export component TwitchChat inherits Rectangle {
     property <bool> scrollable: root.max-scroll > 2px;
     property <length> last-content-y: 0px;
 
+    // Leaderboard bar state (0 = auto/gifts, 1 = bits)
+    property <int> leader-tab: 0;
+    property <bool> leader-expanded: true;
+    property <bool> has-gifts: TwitchChannel.gift-leaders.length > 0;
+    property <bool> has-bits: TwitchChannel.bits-leaders.length > 0;
+    property <bool> show-bits: (root.leader-tab == 1 && root.has-bits) || (!root.has-gifts && root.has-bits);
+    property <string> viewer-filter: "";
+
     // Hover tooltip state: 0 = none, 1 = emote, 2 = badge
     property <int> hover-kind: 0;
     property <string> hover-key: "";
@@ -1354,7 +1468,173 @@ export component TwitchChat inherits Rectangle {
                 vertical-alignment: center;
             }
 
+            // Right viewer-list button (as on Twitch)
+            Rectangle {
+                x: parent.width - 40px;
+                y: (parent.height - 30px) / 2;
+                width: 30px;
+                height: 30px;
+                border-radius: TwitchTheme.radius-sm;
+                background: TwitchChannel.viewer-list-open
+                    ? #9147ff33
+                    : (viewers-touch.pressed
+                        ? TwitchTheme.bg-active
+                        : (viewers-touch.has-hover ? TwitchTheme.bg-hover : transparent));
+
+                Image {
+                    x: 6px;
+                    y: 6px;
+                    width: 18px;
+                    height: 18px;
+                    source: @image-url("icons/viewers.svg");
+                    colorize: TwitchChannel.viewer-list-open ? TwitchTheme.link : TwitchTheme.text-primary;
+                    image-fit: contain;
+                }
+
+                viewers-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    accessible-role: button;
+                    accessible-label: "Användare i chatten";
+                    clicked => {
+                        let next = !TwitchChannel.viewer-list-open;
+                        TwitchChannel.viewer-list-open = next;
+                        TwitchChannel.toggle-viewer-list(next);
+                    }
+                }
+            }
+
             // Bottom hairline
+            Rectangle {
+                x: 0px;
+                y: parent.height - 1px;
+                width: parent.width;
+                height: 1px;
+                background: TwitchTheme.border-subtle;
+            }
+        }
+
+        // === GIFT / BITS LEADERBOARD BAR ===
+        if root.has-gifts || root.has-bits : Rectangle {
+            vertical-stretch: 0;
+            height: lb-col.preferred-height;
+            background: #1a1a1f;
+
+            lb-col := VerticalLayout {
+                padding-left: 10px;
+                padding-right: 8px;
+                padding-top: 6px;
+                padding-bottom: 6px;
+                spacing: 5px;
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: stretch;
+
+                    if root.has-gifts : EmoteGroupTab {
+                        label: "Gåvor";
+                        active: !root.show-bits;
+                        clicked => {
+                            root.leader-tab = 0;
+                            root.leader-expanded = true;
+                        }
+                    }
+
+                    if root.has-bits : EmoteGroupTab {
+                        label: "Bits";
+                        active: root.show-bits;
+                        clicked => {
+                            root.leader-tab = 1;
+                            root.leader-expanded = true;
+                        }
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    Rectangle {
+                        width: 22px;
+                        height: 22px;
+                        y: 3px;
+                        border-radius: TwitchTheme.radius-sm;
+                        background: lb-exp-touch.has-hover ? TwitchTheme.bg-hover : transparent;
+
+                        Image {
+                            x: 5px;
+                            y: 5px;
+                            width: 12px;
+                            height: 12px;
+                            source: root.leader-expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/expand-right.svg");
+                            colorize: TwitchTheme.text-secondary;
+                            image-fit: contain;
+                        }
+
+                        lb-exp-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            accessible-role: button;
+                            accessible-label: root.leader-expanded ? "Dölj topplista" : "Visa topplista";
+                            clicked => { root.leader-expanded = !root.leader-expanded; }
+                        }
+                    }
+                }
+
+                if root.leader-expanded : VerticalLayout {
+                    spacing: 3px;
+
+                    for entry in root.show-bits ? TwitchChannel.bits-leaders : TwitchChannel.gift-leaders : Rectangle {
+                        height: 22px;
+                        border-radius: 3px;
+                        background: lbe-touch.has-hover ? TwitchTheme.bg-hover : transparent;
+
+                        HorizontalLayout {
+                            padding-left: 4px;
+                            padding-right: 4px;
+                            spacing: 6px;
+                            alignment: stretch;
+
+                            Text {
+                                width: 18px;
+                                text: "#" + entry.rank;
+                                color: entry.rank == 1
+                                    ? #f5b800
+                                    : (entry.rank == 2 ? #b8bec8 : #cd7f32);
+                                font-family: TwitchTheme.font-family;
+                                font-size: 11.5px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: entry.name;
+                                color: TwitchTheme.text-primary;
+                                font-family: TwitchTheme.font-family;
+                                font-size: 12px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            Text {
+                                horizontal-stretch: 0;
+                                text: entry.score;
+                                color: TwitchTheme.text-secondary;
+                                font-family: TwitchTheme.font-family;
+                                font-size: 11.5px;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        lbe-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            accessible-role: button;
+                            accessible-label: entry.name;
+                            clicked => {
+                                TwitchChannel.open-user-card(entry.login, entry.name);
+                            }
+                        }
+                    }
+                }
+            }
+
             Rectangle {
                 x: 0px;
                 y: parent.height - 1px;
@@ -1902,6 +2182,434 @@ export component TwitchChat inherits Rectangle {
                             primary: true;
                             clicked => { TwitchShell.login(); }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // === VIEWER LIST PANEL ===
+    if TwitchChannel.viewer-list-open : Rectangle {
+        x: 0px;
+        y: root.header-h;
+        width: parent.width;
+        height: max(0px, parent.height - root.header-h);
+        background: TwitchTheme.bg-surface;
+
+        VerticalLayout {
+            padding: 10px;
+            spacing: 8px;
+
+            HorizontalLayout {
+                alignment: stretch;
+                spacing: 8px;
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: "Användare i chatten" + (TwitchChannel.chat-viewer-total > 0 ? (" (" + TwitchChannel.chat-viewer-total + ")") : "");
+                    color: TwitchTheme.text-primary;
+                    font-family: TwitchTheme.font-family;
+                    font-size: 13.5px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                Rectangle {
+                    width: 24px;
+                    height: 24px;
+                    border-radius: TwitchTheme.radius-sm;
+                    background: vl-close.has-hover ? TwitchTheme.bg-hover : transparent;
+
+                    Image {
+                        x: 5px;
+                        y: 5px;
+                        width: 14px;
+                        height: 14px;
+                        source: @image-url("icons/close.svg");
+                        colorize: TwitchTheme.text-secondary;
+                        image-fit: contain;
+                    }
+
+                    vl-close := TouchArea {
+                        mouse-cursor: pointer;
+                        accessible-role: button;
+                        accessible-label: "Stäng tittarlista";
+                        clicked => {
+                            TwitchChannel.viewer-list-open = false;
+                            TwitchChannel.toggle-viewer-list(false);
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 30px;
+                border-radius: TwitchTheme.radius-sm;
+                background: TwitchTheme.bg-input;
+                border-width: 1px;
+                border-color: TwitchTheme.border-input;
+
+                if root.viewer-filter == "" : Text {
+                    x: 8px;
+                    y: 0px;
+                    width: parent.width - 16px;
+                    height: parent.height;
+                    text: "Filtrera användare";
+                    color: TwitchTheme.text-secondary;
+                    font-family: TwitchTheme.font-family;
+                    font-size: 12.5px;
+                    vertical-alignment: center;
+                }
+
+                TextInput {
+                    x: 8px;
+                    y: 0px;
+                    width: parent.width - 16px;
+                    height: parent.height;
+                    text <=> root.viewer-filter;
+                    color: TwitchTheme.text-primary;
+                    font-family: TwitchTheme.font-family;
+                    font-size: 12.5px;
+                    vertical-alignment: center;
+                    single-line: true;
+                    changed has-focus => { TwitchShell.text-focused = self.has-focus; }
+                }
+            }
+
+            if TwitchChannel.chat-viewer-groups.length == 0 : Text {
+                text: "Inga aktiva chattdeltagare ännu.";
+                color: TwitchTheme.text-secondary;
+                font-family: TwitchTheme.font-family;
+                font-size: 12.5px;
+            }
+
+            ListView {
+                vertical-stretch: 1;
+                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+
+                for grp in TwitchChannel.chat-viewer-groups : VerticalLayout {
+                    spacing: 3px;
+                    padding-bottom: 10px;
+
+                    Text {
+                        text: grp.role;
+                        color: TwitchTheme.text-secondary;
+                        font-family: TwitchTheme.font-family;
+                        font-size: 11.5px;
+                        font-weight: 700;
+                    }
+
+                    for u in grp.users : Rectangle {
+                        height: 24px;
+                        border-radius: 3px;
+                        background: vu-touch.has-hover ? TwitchTheme.bg-hover : transparent;
+
+                        Text {
+                            x: 6px;
+                            y: 0px;
+                            width: parent.width - 12px;
+                            height: parent.height;
+                            text: u;
+                            color: TwitchTheme.text-primary;
+                            font-family: TwitchTheme.font-family;
+                            font-size: 12.5px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        vu-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            accessible-role: button;
+                            accessible-label: u;
+                            clicked => {
+                                TwitchChannel.viewer-list-open = false;
+                                TwitchChannel.toggle-viewer-list(false);
+                                TwitchChannel.open-user-card(u, u);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // === REPLY THREAD OVERLAY ===
+    if TwitchChannel.thread-open : Rectangle {
+        x: 8px;
+        y: root.header-h + 8px;
+        width: max(120px, parent.width - 16px);
+        height: min(max(120px, parent.height - root.header-h - 80px), th-col.preferred-height);
+        border-radius: TwitchTheme.radius-md;
+        background: TwitchTheme.bg-elevated;
+        border-width: 1px;
+        border-color: TwitchTheme.border-subtle;
+        clip: true;
+
+        th-col := VerticalLayout {
+            padding: 10px;
+            spacing: 6px;
+
+            HorizontalLayout {
+                alignment: stretch;
+                spacing: 6px;
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: TwitchChannel.thread-title != "" ? TwitchChannel.thread-title : "Svarstråd";
+                    color: TwitchTheme.text-primary;
+                    font-family: TwitchTheme.font-family;
+                    font-size: 13px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                Rectangle {
+                    width: 22px;
+                    height: 22px;
+                    border-radius: TwitchTheme.radius-sm;
+                    background: th-close.has-hover ? TwitchTheme.bg-hover : transparent;
+
+                    Image {
+                        x: 5px;
+                        y: 5px;
+                        width: 12px;
+                        height: 12px;
+                        source: @image-url("icons/close.svg");
+                        colorize: TwitchTheme.text-secondary;
+                        image-fit: contain;
+                    }
+
+                    th-close := TouchArea {
+                        mouse-cursor: pointer;
+                        accessible-role: button;
+                        accessible-label: "Stäng tråd";
+                        clicked => { TwitchChannel.close-reply-thread(); }
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 1px;
+                background: TwitchTheme.border-subtle;
+            }
+
+            for tm in TwitchChannel.thread-messages : VerticalLayout {
+                spacing: 1px;
+                padding-bottom: 4px;
+
+                Text {
+                    text: tm.name;
+                    color: tm.name-color;
+                    font-family: TwitchTheme.font-family;
+                    font-size: 12.5px;
+                    font-weight: 700;
+                }
+
+                Text {
+                    text: tm.body;
+                    color: TwitchTheme.text-primary;
+                    font-family: TwitchTheme.font-family;
+                    font-size: 12.5px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+
+    // === USER CARD OVERLAY ===
+    if TwitchChannel.user-card.open : TouchArea {
+        x: 0px;
+        y: root.header-h;
+        width: parent.width;
+        height: max(0px, parent.height - root.header-h);
+        clicked => { TwitchChannel.close-user-card(); }
+    }
+
+    if TwitchChannel.user-card.open : Rectangle {
+        x: 10px;
+        y: root.header-h + 12px;
+        width: max(160px, parent.width - 20px);
+        height: min(max(120px, parent.height - root.header-h - 24px), uc-lay.preferred-height);
+        border-radius: TwitchTheme.radius-md;
+        background: TwitchTheme.bg-elevated;
+        border-width: 1px;
+        border-color: #464652;
+        drop-shadow-blur: 14px;
+        drop-shadow-color: #000000b3;
+        drop-shadow-offset-y: 4px;
+        clip: true;
+
+        TouchArea { width: parent.width; height: parent.height; }
+
+        uc-lay := VerticalLayout {
+            padding: 12px;
+            spacing: 8px;
+
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: stretch;
+
+                Rectangle {
+                    width: 46px;
+                    height: 46px;
+                    border-radius: 23px;
+                    background: TwitchTheme.bg-button-secondary;
+                    clip: true;
+
+                    if TwitchChannel.user-card.has-avatar : Image {
+                        width: 46px;
+                        height: 46px;
+                        source: TwitchChannel.user-card.avatar;
+                        image-fit: cover;
+                    }
+
+                    if !TwitchChannel.user-card.has-avatar : Image {
+                        x: 13px;
+                        y: 13px;
+                        width: 20px;
+                        height: 20px;
+                        source: @image-url("icons/user.svg");
+                        colorize: TwitchTheme.text-secondary;
+                        image-fit: contain;
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 2px;
+
+                    HorizontalLayout {
+                        spacing: 5px;
+                        alignment: start;
+
+                        Text {
+                            text: TwitchChannel.user-card.display-name != ""
+                                ? TwitchChannel.user-card.display-name
+                                : TwitchChannel.user-card.login;
+                            color: TwitchTheme.text-primary;
+                            font-family: TwitchTheme.font-family;
+                            font-size: 14.5px;
+                            font-weight: 700;
+                            overflow: elide;
+                        }
+
+                        if TwitchChannel.user-card.partner : Image {
+                            width: 14px;
+                            height: 14px;
+                            y: 2px;
+                            source: @image-url("icons/verified.svg");
+                            image-fit: contain;
+                        }
+                    }
+
+                    Text {
+                        text: TwitchChannel.user-card.loading
+                            ? "Laddar profil…"
+                            : (TwitchChannel.user-card.created-label != ""
+                                ? TwitchChannel.user-card.created-label
+                                : ("@" + TwitchChannel.user-card.login));
+                        color: TwitchTheme.text-secondary;
+                        font-family: TwitchTheme.font-family;
+                        font-size: 11.5px;
+                        overflow: elide;
+                    }
+                }
+
+                Rectangle {
+                    width: 22px;
+                    height: 22px;
+                    border-radius: TwitchTheme.radius-sm;
+                    background: uc-close.has-hover ? TwitchTheme.bg-hover : transparent;
+
+                    Image {
+                        x: 5px;
+                        y: 5px;
+                        width: 12px;
+                        height: 12px;
+                        source: @image-url("icons/close.svg");
+                        colorize: TwitchTheme.text-secondary;
+                        image-fit: contain;
+                    }
+
+                    uc-close := TouchArea {
+                        mouse-cursor: pointer;
+                        accessible-role: button;
+                        accessible-label: "Stäng användarkort";
+                        clicked => { TwitchChannel.close-user-card(); }
+                    }
+                }
+            }
+
+            if TwitchChannel.user-card.badges.length > 0 : HorizontalLayout {
+                spacing: 4px;
+                alignment: start;
+
+                for b in TwitchChannel.user-card.badges : Image {
+                    width: 18px;
+                    height: 18px;
+                    source: b.image;
+                    image-fit: contain;
+                }
+            }
+
+            if TwitchChannel.user-card.description != "" : Text {
+                text: TwitchChannel.user-card.description;
+                color: TwitchTheme.text-alt;
+                font-family: TwitchTheme.font-family;
+                font-size: 12px;
+                wrap: word-wrap;
+                max-height: 48px;
+                overflow: elide;
+            }
+
+            if TwitchChannel.user-card.recent-messages.length > 0 : VerticalLayout {
+                spacing: 3px;
+
+                Text {
+                    text: "Senaste meddelanden";
+                    color: TwitchTheme.text-secondary;
+                    font-family: TwitchTheme.font-family;
+                    font-size: 11px;
+                    font-weight: 700;
+                }
+
+                for rm in TwitchChannel.user-card.recent-messages : Text {
+                    text: rm;
+                    color: TwitchTheme.text-primary;
+                    font-family: TwitchTheme.font-family;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                    max-height: 36px;
+                    overflow: elide;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+
+                TwitchActionButton {
+                    label: "Öppna kanal";
+                    primary: true;
+                    clicked => {
+                        TwitchChannel.close-user-card();
+                        TwitchShell.open-channel(TwitchChannel.user-card.login);
+                    }
+                }
+
+                if TwitchChannel.chat-can-send : TwitchActionButton {
+                    label: "@Nämn";
+                    clicked => {
+                        if (TwitchChannel.chat-input == "") {
+                            TwitchChannel.chat-input = "@" + TwitchChannel.user-card.login + " ";
+                        } else {
+                            TwitchChannel.chat-input = TwitchChannel.chat-input + " @" + TwitchChannel.user-card.login + " ";
+                        }
+                        TwitchChannel.close-user-card();
                     }
                 }
             }

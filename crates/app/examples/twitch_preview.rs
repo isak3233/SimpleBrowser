@@ -1172,6 +1172,7 @@ fn build_chat_line(seq: usize, emotes: &EmoteSet, seq_prefix: bool) -> ChatLine 
                 announcement_color: Color::default(),
                 announcement_color_end: Color::default(),
                 can_reply: false,
+                ..Default::default()
             };
         }
         9 => {
@@ -1194,6 +1195,7 @@ fn build_chat_line(seq: usize, emotes: &EmoteSet, seq_prefix: bool) -> ChatLine 
                 announcement_color: Color::default(),
                 announcement_color_end: Color::default(),
                 can_reply: false,
+                ..Default::default()
             };
         }
         10 => vec![
@@ -1233,6 +1235,7 @@ fn build_chat_line(seq: usize, emotes: &EmoteSet, seq_prefix: bool) -> ChatLine 
         announcement_color: Color::default(),
         announcement_color_end: Color::default(),
         can_reply,
+        ..Default::default()
     }
 }
 
@@ -2169,6 +2172,7 @@ fn main() {
                     announcement_color: Color::default(),
                     announcement_color_end: Color::default(),
                     can_reply: true,
+                    ..Default::default()
                 });
                 ch.set_chat_input("".into());
                 ch.set_reply_name("".into());

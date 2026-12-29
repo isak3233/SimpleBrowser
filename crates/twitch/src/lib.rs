@@ -29,14 +29,15 @@ pub use auth::{
 };
 pub use chat::{
     AnnouncementColor, ChatConnection, ChatEvent, ChatMessage, FollowAge, Fragment, RoomState,
-    RoomStateUpdate, apply_third_party, emote_large_url, emote_provider_from_url,
-    extract_chat_link, notice_text_sv, parse_irc_event, twitch_emote_url,
+    RoomStateUpdate, SystemKind, apply_third_party, emote_large_url, emote_provider_from_url,
+    extract_chat_link, format_localized_display_name, notice_text_sv, parse_irc_event,
+    twitch_emote_url,
 };
 pub use client::{
     BadgeMap, Category, ChannelAbout, ChannelChatCards, ChannelClip, ChannelContent, ChannelInfo,
     ChannelPanel, ChannelVideo, ContentLabel, EmoteMap, HostedChannel, HypeTrainCard, LiveInfo,
     PinnedChatCard, Playback, PollCard, PollChoice, PredictionCard, PredictionOutcome, RaidCard,
-    ScheduleSegment, SocialLink, StreamCard, TwitchClient,
+    ScheduleSegment, SocialLink, StreamCard, TwitchClient, UserProfile,
 };
 pub use endpoints::Endpoints;
 pub use error::TwitchError;

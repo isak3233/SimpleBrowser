@@ -256,6 +256,31 @@ impl AnnouncementColor {
     }
 }
 
+/// Category of a Twitch `USERNOTICE` system line for Twitch-style styling.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SystemKind {
+    #[default]
+    None,
+    Sub,
+    Gift,
+    Raid,
+    Other,
+}
+
+/// Formats a Twitch username using the localized pattern `DisplayName (login)` when the
+/// display name differs beyond ASCII case (e.g., Japanese/Korean/Cyrillic localized names).
+pub fn format_localized_display_name(display_name: &str, login: &str) -> String {
+    let dn = display_name.trim();
+    let lg = login.trim();
+    if dn.is_empty() {
+        return lg.to_string();
+    }
+    if lg.is_empty() || dn.eq_ignore_ascii_case(lg) {
+        return dn.to_string();
+    }
+    format!("{dn} ({lg})")
+}
+
 /// A parsed Twitch chat or system message (`PRIVMSG` / `USERNOTICE`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMessage {
@@ -267,7 +292,13 @@ pub struct ChatMessage {
     pub fragments: Vec<Fragment>,
     pub is_action: bool,
     pub reply_to: Option<String>,
+    pub reply_parent_id: Option<String>,
+    pub reply_body: Option<String>,
+    pub is_highlight: bool,
+    pub bits: u32,
     pub system_text: Option<String>,
+    pub system_kind: SystemKind,
+    pub gift_count: u32,
     pub announcement: Option<AnnouncementColor>,
 }
 
@@ -1188,6 +1219,23 @@ pub(crate) fn irc_to_chat_event(line: &IrcLine) -> Option<ChatEvent> {
             let reply_to = non_empty_tag(&line.tags, "reply-parent-display-name")
                 .or_else(|| non_empty_tag(&line.tags, "reply-parent-user-login"))
                 .map(str::to_string);
+            let reply_parent_id =
+                non_empty_tag(&line.tags, "reply-parent-msg-id").map(str::to_string);
+            let reply_body = non_empty_tag(&line.tags, "reply-parent-msg-body").map(|b| {
+                let trimmed = b.trim();
+                if trimmed.chars().count() <= 120 {
+                    trimmed.to_string()
+                } else {
+                    format!("{}…", trimmed.chars().take(119).collect::<String>())
+                }
+            });
+            let bits = line
+                .tags
+                .get("bits")
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(0);
+            let is_highlight =
+                non_empty_tag(&line.tags, "msg-id") == Some("highlighted-message") || bits > 0;
 
             Some(ChatEvent::Message(ChatMessage {
                 id,
@@ -1198,21 +1246,52 @@ pub(crate) fn irc_to_chat_event(line: &IrcLine) -> Option<ChatEvent> {
                 fragments,
                 is_action,
                 reply_to,
+                reply_parent_id,
+                reply_body,
+                is_highlight,
+                bits,
                 system_text: None,
+                system_kind: SystemKind::None,
+                gift_count: 0,
                 announcement: None,
             }))
         }
         "USERNOTICE" => {
-            let announcement = (non_empty_tag(&line.tags, "msg-id") == Some("announcement")).then(
-                || {
-                    let raw = line
-                        .tags
-                        .get("msg-param-color")
-                        .map(String::as_str)
-                        .unwrap_or("");
-                    AnnouncementColor::from_tag(raw)
-                },
-            );
+            let msg_id = non_empty_tag(&line.tags, "msg-id");
+            let announcement = (msg_id == Some("announcement")).then(|| {
+                let raw = line
+                    .tags
+                    .get("msg-param-color")
+                    .map(String::as_str)
+                    .unwrap_or("");
+                AnnouncementColor::from_tag(raw)
+            });
+            let system_kind = if announcement.is_some() {
+                SystemKind::None
+            } else {
+                match msg_id {
+                    Some("sub" | "resub") => SystemKind::Sub,
+                    Some(
+                        "subgift"
+                        | "submysterygift"
+                        | "anonsubgift"
+                        | "giftpaidupgrade"
+                        | "anongiftpaidupgrade",
+                    ) => SystemKind::Gift,
+                    Some("raid") => SystemKind::Raid,
+                    _ => SystemKind::Other,
+                }
+            };
+            let gift_count = match msg_id {
+                Some("subgift" | "anonsubgift") => 1,
+                Some("submysterygift") => line
+                    .tags
+                    .get("msg-param-mass-gift-count")
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                    .map(|n| n.clamp(1, 1000))
+                    .unwrap_or(1),
+                _ => 0,
+            };
             let system_text = non_empty_tag(&line.tags, "system-msg").map(str::to_string);
             let raw_text = line.trailing.as_deref().unwrap_or("");
             let (text, is_action) = unwrap_ctcp_action(raw_text);
@@ -1249,7 +1328,13 @@ pub(crate) fn irc_to_chat_event(line: &IrcLine) -> Option<ChatEvent> {
                 fragments,
                 is_action,
                 reply_to: None,
+                reply_parent_id: None,
+                reply_body: None,
+                is_highlight: false,
+                bits: 0,
                 system_text,
+                system_kind,
+                gift_count,
                 announcement,
             }))
         }
@@ -1635,7 +1720,13 @@ mod tests {
             ],
             is_action: false,
             reply_to: None,
+            reply_parent_id: None,
+            reply_body: None,
+            is_highlight: false,
+            bits: 0,
             system_text: None,
+            system_kind: SystemKind::None,
+            gift_count: 0,
             announcement: None,
         };
 
@@ -2094,5 +2185,48 @@ mod tests {
         assert_eq!(extract_chat_link("file:///C:/Windows"), None);
         assert_eq!(extract_chat_link("notalink"), None);
         assert_eq!(extract_chat_link("https://localhost"), None);
+    }
+
+    #[test]
+    fn parses_highlight_bits_reply_thread_system_kinds_and_localized_names() {
+        let priv_line = parse_irc_line(
+            "@id=m2;msg-id=highlighted-message;bits=250;reply-parent-msg-id=m1;reply-parent-display-name=Bob;reply-parent-msg-body=Original\\smessage;display-name=Alice :alice!a@a PRIVMSG #ch :Cheer250 hi",
+        )
+        .unwrap();
+        let Some(ChatEvent::Message(m)) = irc_to_chat_event(&priv_line) else {
+            panic!("expected privmsg");
+        };
+        assert!(m.is_highlight);
+        assert_eq!(m.bits, 250);
+        assert_eq!(m.reply_parent_id.as_deref(), Some("m1"));
+        assert_eq!(m.reply_body.as_deref(), Some("Original message"));
+        assert_eq!(m.system_kind, SystemKind::None);
+        assert_eq!(m.gift_count, 0);
+
+        let gift_line = parse_irc_line(
+            "@id=g1;msg-id=submysterygift;msg-param-mass-gift-count=5;login=gifter;display-name=Gifter;system-msg=Gifter\\sgifted\\s5! :tmi.twitch.tv USERNOTICE #ch",
+        )
+        .unwrap();
+        let Some(ChatEvent::Message(g)) = irc_to_chat_event(&gift_line) else {
+            panic!("expected usernotice");
+        };
+        assert_eq!(g.system_kind, SystemKind::Gift);
+        assert_eq!(g.gift_count, 5);
+
+        let raid_line = parse_irc_line(
+            "@id=r1;msg-id=raid;login=raider;display-name=Raider;system-msg=Raid! :tmi.twitch.tv USERNOTICE #ch",
+        )
+        .unwrap();
+        let Some(ChatEvent::Message(r)) = irc_to_chat_event(&raid_line) else {
+            panic!("expected raid");
+        };
+        assert_eq!(r.system_kind, SystemKind::Raid);
+
+        assert_eq!(format_localized_display_name("Alice", "alice"), "Alice");
+        assert_eq!(
+            format_localized_display_name("テスト", "test_user"),
+            "テスト (test_user)"
+        );
+        assert_eq!(format_localized_display_name("", "bob"), "bob");
     }
 }

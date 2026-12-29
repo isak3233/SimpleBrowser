@@ -264,6 +264,18 @@ pub struct ChannelContent {
     pub clips: Vec<ChannelClip>,
 }
 
+/// Compact user profile displayed in chat user cards.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserProfile {
+    pub id: String,
+    pub login: String,
+    pub display_name: String,
+    pub avatar_url: Option<String>,
+    pub created_at: String,
+    pub description: String,
+    pub partner: bool,
+}
+
 /// Summary card for the Twitch home page, directory, following, or search results.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamCard {
@@ -806,6 +818,19 @@ impl TwitchClient {
         } else {
             Err(first_err.unwrap_or(TwitchError::NotFound))
         }
+    }
+
+    /// Fetches a compact public user profile for the chat user card.
+    pub fn user_profile(&self, login: &str) -> Result<UserProfile, TwitchError> {
+        let login = normalize_login(login)?;
+        const QUERY: &str = "query($login: String!) { \
+            user(login: $login) { \
+                id login displayName profileImageURL(width: 150) createdAt description roles { isPartner } \
+            } \
+        }";
+        let resp: GqlResponse<Value> = self.gql_query(QUERY, json!({ "login": login }))?;
+        let data = resp.data.unwrap_or(Value::Null);
+        parse_user_profile_payload(&data).ok_or(TwitchError::NotFound)
     }
 
     /// Searches channels by query term.
@@ -2576,6 +2601,55 @@ pub(crate) fn parse_channel_clips_payload(data: &Value) -> Vec<ChannelClip> {
     out
 }
 
+pub(crate) fn parse_user_profile_payload(data: &Value) -> Option<UserProfile> {
+    let user = data.get("user").filter(|u| !u.is_null())?;
+    let login = user
+        .get("login")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|l| is_valid_channel_login(l))?
+        .to_ascii_lowercase();
+    let id = user
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    let display_name = user
+        .get("displayName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&login)
+        .to_string();
+    let avatar_url = valid_https_url(user.get("profileImageURL").and_then(Value::as_str));
+    let created_at = user
+        .get("createdAt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    let description = user
+        .get("description")
+        .and_then(Value::as_str)
+        .map(|s| truncate_chars(s, 240))
+        .unwrap_or_default();
+    let partner = user
+        .get("roles")
+        .and_then(|r| r.get("isPartner"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(UserProfile {
+        id,
+        login,
+        display_name,
+        avatar_url,
+        created_at,
+        description,
+        partner,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3047,5 +3121,28 @@ mod tests {
         assert_eq!(clips.len(), 1);
         assert_eq!(clips[0].url, "https://clips.twitch.tv/AwesomeClip-123");
         assert_eq!(clips[0].game, "Valorant");
+    }
+
+    #[test]
+    fn parses_user_profile_safely() {
+        let payload = serde_json::json!({
+            "user": {
+                "id": "42",
+                "login": "DemoUser",
+                "displayName": "DemoUser",
+                "profileImageURL": "https://static-cdn.jtvnw.net/avatar.png",
+                "createdAt": "2018-03-23T20:06:49Z",
+                "description": "Hello world",
+                "roles": { "isPartner": true }
+            }
+        });
+        let p = parse_user_profile_payload(&payload).unwrap();
+        assert_eq!(p.login, "demouser");
+        assert!(p.partner);
+        assert_eq!(
+            p.avatar_url.as_deref(),
+            Some("https://static-cdn.jtvnw.net/avatar.png")
+        );
+        assert!(parse_user_profile_payload(&serde_json::json!({ "user": null })).is_none());
     }
 }

@@ -25,9 +25,9 @@ use sb_twitch::{
     AnnouncementColor, BadgeMap, Category, ChannelAbout, ChannelChatCards, ChannelContent,
     ChannelInfo, ChannelPoints, ChatConnection, ChatEvent, ChatMessage, ContentLabel, EmoteMap,
     FollowAge, Fragment, ImageLoader, ImageLookup, Playback, Quality, ResizeMode, RoomState,
-    StreamCard, TwitchClient, TwitchError, TwitchRoute, WebError, apply_third_party,
-    emote_large_url, emote_provider_from_url, extract_chat_link, notice_text_sv, parse_irc_event,
-    twitch_emote_url,
+    StreamCard, SystemKind, TwitchClient, TwitchError, TwitchRoute, UserProfile, WebError,
+    apply_third_party, emote_large_url, emote_provider_from_url, extract_chat_link,
+    format_localized_display_name, notice_text_sv, parse_irc_event, twitch_emote_url,
 };
 use slint::{
     Color, ComponentHandle, Image, Model, ModelExt, ModelRc, Rgba8Pixel, SharedPixelBuffer,
@@ -52,9 +52,10 @@ use crate::twitch_util::{
 use crate::web::PhysicalBounds;
 use crate::{
     CategoryInfo, ChannelMediaItem, ChannelPanelItem, ChannelSocialLink, ChatBadge,
-    ChatCardOption, ChatHeaderCard, ChatLine, ChatToken, ChatTokenKind, MainWindow, QualityOption,
-    ScheduleItem, SidebarChannel, StreamCardInfo, TwitchChannel, TwitchHome, TwitchShell,
-    TwitchStatus, TwitchView, window_ops,
+    ChatCardOption, ChatHeaderCard, ChatLeaderboardEntry, ChatLine, ChatThreadMessage, ChatToken,
+    ChatTokenKind, ChatUserCard, ChatViewerGroup, MainWindow, QualityOption, ScheduleItem,
+    SidebarChannel, StreamCardInfo, TwitchChannel, TwitchHome, TwitchShell, TwitchStatus,
+    TwitchView, window_ops,
 };
 
 const WORKER_STACK_SIZE: usize = 256 * 1024;
@@ -144,6 +145,14 @@ pub enum TwitchEvent {
     MiniTogglePause,
     MiniToggleMute,
     MiniClose,
+    OpenUserCard {
+        login: String,
+        display_name: String,
+    },
+    CloseUserCard,
+    OpenReplyThread(String),
+    CloseReplyThread,
+    ToggleViewerList(bool),
 
     // UI callbacks (navigation and browse pages)
     Open(TwitchRoute),
@@ -235,6 +244,12 @@ pub enum TwitchEvent {
         generation: u64,
         result: Result<Box<ChannelContent>, TwitchError>,
     },
+    UserProfileLoaded {
+        tab_id: i32,
+        generation: u64,
+        login: String,
+        result: Result<Box<UserProfile>, TwitchError>,
+    },
     HomeLoaded {
         tab_id: i32,
         generation: u64,
@@ -267,6 +282,7 @@ impl TwitchEvent {
             | Self::ChatCardsLoaded { tab_id, .. }
             | Self::ChannelAboutLoaded { tab_id, .. }
             | Self::ChannelContentLoaded { tab_id, .. }
+            | Self::UserProfileLoaded { tab_id, .. }
             | Self::HomeLoaded { tab_id, .. }
             | Self::Chat { tab_id, .. } => Some(*tab_id),
             Self::SelectQuality(_)
@@ -292,6 +308,11 @@ impl TwitchEvent {
             | Self::MiniTogglePause
             | Self::MiniToggleMute
             | Self::MiniClose
+            | Self::OpenUserCard { .. }
+            | Self::CloseUserCard
+            | Self::OpenReplyThread(_)
+            | Self::CloseReplyThread
+            | Self::ToggleViewerList(_)
             | Self::Open(_)
             | Self::HomeSearch(_)
             | Self::HomeOpenChannel(_)
@@ -445,6 +466,16 @@ struct ChannelTabState {
     active_section: i32,
     stream_markers: Vec<(Instant, String)>,
     seen_marker_events: HashSet<String>,
+    gift_leaders: HashMap<String, (String, u64)>,
+    bits_leaders: HashMap<String, (String, u64)>,
+    leaders_dirty: bool,
+    chatters: HashMap<String, (String, u8)>,
+    user_card_login: Option<String>,
+    user_card_display: String,
+    user_card_profile: Option<UserProfile>,
+    user_card_loading: bool,
+    thread_root_id: Option<String>,
+    viewer_list_open: bool,
     warning_paused_player: bool,
     rewards: ChannelRewards,
 }
@@ -532,6 +563,16 @@ impl ChannelTabState {
             active_section: 0,
             stream_markers: Vec::new(),
             seen_marker_events: HashSet::new(),
+            gift_leaders: HashMap::new(),
+            bits_leaders: HashMap::new(),
+            leaders_dirty: false,
+            chatters: HashMap::new(),
+            user_card_login: None,
+            user_card_display: String::new(),
+            user_card_profile: None,
+            user_card_loading: false,
+            thread_root_id: None,
+            viewer_list_open: false,
             warning_paused_player: false,
             rewards: ChannelRewards::default(),
         }
@@ -720,6 +761,14 @@ pub fn wire_ui(ui: &MainWindow, post: EventPoster) {
     on!(TwitchChannel.on_acknowledge_content_warning() => E::AcknowledgeContentWarning);
     on!(TwitchChannel.on_leave_content_warning() => E::LeaveContentWarning);
     on!(TwitchChannel.on_section_changed(idx) => E::ChannelSectionChanged(idx));
+    on!(TwitchChannel.on_open_user_card(login, name) => E::OpenUserCard {
+        login: login.into(),
+        display_name: name.into(),
+    });
+    on!(TwitchChannel.on_close_user_card() => E::CloseUserCard);
+    on!(TwitchChannel.on_open_reply_thread(id) => E::OpenReplyThread(id.into()));
+    on!(TwitchChannel.on_close_reply_thread() => E::CloseReplyThread);
+    on!(TwitchChannel.on_toggle_viewer_list(open) => E::ToggleViewerList(open));
     on!(TwitchShell.on_open_home() => E::Open(TwitchRoute::Home));
     on!(TwitchShell.on_open_following() => E::Open(TwitchRoute::Following));
     on!(TwitchShell.on_open_browse() => E::Open(TwitchRoute::Categories));
@@ -1792,6 +1841,15 @@ impl TwitchController {
             tc.set_video_items(ModelRc::default());
             tc.set_clip_items(ModelRc::default());
             tc.set_active_section(0);
+            tc.set_gift_leaders(ModelRc::default());
+            tc.set_bits_leaders(ModelRc::default());
+            tc.set_chat_viewer_groups(ModelRc::default());
+            tc.set_chat_viewer_total(0);
+            tc.set_viewer_list_open(false);
+            tc.set_user_card(ChatUserCard::default());
+            tc.set_thread_open(false);
+            tc.set_thread_title(SharedString::default());
+            tc.set_thread_messages(ModelRc::default());
             let th = ui.global::<TwitchHome>();
             th.set_loading(false);
             th.set_message(SharedString::default());
@@ -1951,6 +2009,74 @@ impl TwitchController {
             TwitchEvent::MiniTogglePause => self.handle_toggle_pause(),
             TwitchEvent::MiniToggleMute => self.handle_toggle_mute(),
             TwitchEvent::MiniClose => self.handle_mini_close(),
+            TwitchEvent::OpenUserCard {
+                login,
+                display_name,
+            } => {
+                self.handle_open_user_card(login, display_name);
+                Vec::new()
+            }
+            TwitchEvent::CloseUserCard => {
+                if let Some(tab_id) = self.active_tab_id.get()
+                    && let Some(ch) = self.channels.borrow_mut().get_mut(&tab_id)
+                {
+                    ch.user_card_login = None;
+                    ch.user_card_profile = None;
+                    ch.user_card_loading = false;
+                }
+                if let Some(ui) = self.ui.upgrade() {
+                    ui.global::<TwitchChannel>()
+                        .set_user_card(ChatUserCard::default());
+                }
+                Vec::new()
+            }
+            TwitchEvent::UserProfileLoaded {
+                tab_id,
+                generation,
+                login,
+                result,
+            } => {
+                self.handle_user_profile_loaded(tab_id, generation, login, result);
+                Vec::new()
+            }
+            TwitchEvent::OpenReplyThread(root_id) => {
+                if let Some(tab_id) = self.active_tab_id.get() {
+                    if let Some(ch) = self.channels.borrow_mut().get_mut(&tab_id) {
+                        ch.thread_root_id = (!root_id.is_empty()).then_some(root_id);
+                    }
+                    if let Some(ui) = self.ui.upgrade() {
+                        let tc = ui.global::<TwitchChannel>();
+                        self.sync_reply_thread_ui(tab_id, &tc);
+                    }
+                }
+                Vec::new()
+            }
+            TwitchEvent::CloseReplyThread => {
+                if let Some(tab_id) = self.active_tab_id.get()
+                    && let Some(ch) = self.channels.borrow_mut().get_mut(&tab_id)
+                {
+                    ch.thread_root_id = None;
+                }
+                if let Some(ui) = self.ui.upgrade() {
+                    let tc = ui.global::<TwitchChannel>();
+                    tc.set_thread_open(false);
+                    tc.set_thread_title(SharedString::default());
+                    tc.set_thread_messages(ModelRc::default());
+                }
+                Vec::new()
+            }
+            TwitchEvent::ToggleViewerList(open) => {
+                if let Some(tab_id) = self.active_tab_id.get() {
+                    if let Some(ch) = self.channels.borrow_mut().get_mut(&tab_id) {
+                        ch.viewer_list_open = open;
+                    }
+                    if open && let Some(ui) = self.ui.upgrade() {
+                        let tc = ui.global::<TwitchChannel>();
+                        self.sync_viewer_list_ui(tab_id, &tc);
+                    }
+                }
+                Vec::new()
+            }
             TwitchEvent::LoadMore => self.load_more(),
             TwitchEvent::ImageWanted {
                 kind,
@@ -4202,7 +4328,13 @@ impl TwitchController {
                         fragments: Vec::new(),
                         is_action: false,
                         reply_to: None,
+                        reply_parent_id: None,
+                        reply_body: None,
+                        is_highlight: false,
+                        bits: 0,
                         system_text: Some(sv),
+                        system_kind: SystemKind::None,
+                        gift_count: 0,
                         announcement: None,
                     },
                     is_notice: true,
@@ -4243,6 +4375,32 @@ impl TwitchController {
                 let applied = !ch.emotes.is_empty();
                 if applied {
                     apply_third_party(&mut msg, &ch.emotes);
+                }
+                if !msg.login.is_empty() {
+                    let login_lc = msg.login.to_ascii_lowercase();
+                    let role = chatter_role_rank(&msg.badges);
+                    let display = format_localized_display_name(&msg.display_name, &msg.login);
+                    if ch.chatters.contains_key(&login_lc) || ch.chatters.len() < 400 {
+                        let entry = ch.chatters.entry(login_lc.clone()).or_insert((display.clone(), role));
+                        if role < entry.1 {
+                            entry.1 = role;
+                        }
+                        if !display.is_empty() {
+                            entry.0 = display.clone();
+                        }
+                    }
+                    if msg.gift_count > 0 {
+                        let e = ch.gift_leaders.entry(login_lc.clone()).or_insert((display.clone(), 0));
+                        e.0 = display.clone();
+                        e.1 = e.1.saturating_add(u64::from(msg.gift_count));
+                        ch.leaders_dirty = true;
+                    }
+                    if msg.bits > 0 {
+                        let e = ch.bits_leaders.entry(login_lc).or_insert((display.clone(), 0));
+                        e.0 = display;
+                        e.1 = e.1.saturating_add(u64::from(msg.bits));
+                        ch.leaders_dirty = true;
+                    }
                 }
                 ch.stored_chat.push_back(StoredChatLine {
                     msg,
@@ -4475,6 +4633,28 @@ impl TwitchController {
             self.chat_model.remove(0);
         }
         let _ = trim_front;
+        let sync_leaders = {
+            let mut channels = self.channels.borrow_mut();
+            channels.get_mut(&tab_id).is_some_and(|ch| {
+                if ch.leaders_dirty {
+                    ch.leaders_dirty = false;
+                    true
+                } else {
+                    false
+                }
+            })
+        };
+        if sync_leaders {
+            self.sync_chat_leaders_ui(tab_id, &tc);
+        }
+        let viewer_open = self
+            .channels
+            .borrow()
+            .get(&tab_id)
+            .is_some_and(|ch| ch.viewer_list_open);
+        if viewer_open {
+            self.sync_viewer_list_ui(tab_id, &tc);
+        }
         if self.chat_model.row_count() > 0 {
             self.bump_chat_revision(&ui);
         }
@@ -4525,6 +4705,18 @@ impl TwitchController {
         if content_hit && let Some(ui) = self.ui.upgrade() {
             let tc = ui.global::<TwitchChannel>();
             self.sync_channel_content_ui(tab_id, &tc);
+        }
+
+        // 4. Refresh user card avatar if it arrived.
+        let uc_hit = self.channels.borrow().get(&tab_id).is_some_and(|ch| {
+            ch.user_card_profile
+                .as_ref()
+                .and_then(|p| p.avatar_url.as_ref())
+                .is_some_and(|u| ready_urls.contains(u))
+        });
+        if uc_hit && let Some(ui) = self.ui.upgrade() {
+            let tc = ui.global::<TwitchChannel>();
+            self.sync_user_card_ui(tab_id, &tc);
         }
     }
 
@@ -4791,6 +4983,272 @@ impl TwitchController {
         drop(channels);
         self.sync_channel_about_ui(tab_id, tc);
         self.sync_channel_content_ui(tab_id, tc);
+        self.sync_chat_leaders_ui(tab_id, tc);
+        self.sync_viewer_list_ui(tab_id, tc);
+        self.sync_user_card_ui(tab_id, tc);
+        self.sync_reply_thread_ui(tab_id, tc);
+    }
+
+    fn handle_open_user_card(&self, raw_login: String, display_name: String) {
+        let cleaned = raw_login.trim().trim_start_matches('@').to_ascii_lowercase();
+        if cleaned.is_empty()
+            || !cleaned
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return;
+        }
+        let Some(tab_id) = self.active_tab_id.get() else {
+            return;
+        };
+        let generation = {
+            let mut channels = self.channels.borrow_mut();
+            let Some(ch) = channels.get_mut(&tab_id) else {
+                return;
+            };
+            ch.user_card_login = Some(cleaned.clone());
+            ch.user_card_display = if display_name.trim().is_empty() {
+                cleaned.clone()
+            } else {
+                display_name.trim().trim_start_matches('@').to_string()
+            };
+            ch.user_card_profile = None;
+            ch.user_card_loading = true;
+            ch.generation
+        };
+        if let Some(ui) = self.ui.upgrade() {
+            let tc = ui.global::<TwitchChannel>();
+            self.sync_user_card_ui(tab_id, &tc);
+        }
+        if let Some(client) = self.client.borrow().clone() {
+            let bg = self.bg_sender();
+            Self::spawn_worker("sb-twitch-uprof", move || {
+                let result = client.user_profile(&cleaned).map(Box::new);
+                bg(TwitchEvent::UserProfileLoaded {
+                    tab_id,
+                    generation,
+                    login: cleaned,
+                    result,
+                });
+            });
+        }
+    }
+
+    fn handle_user_profile_loaded(
+        &self,
+        tab_id: i32,
+        generation: u64,
+        login: String,
+        result: Result<Box<UserProfile>, TwitchError>,
+    ) {
+        let is_active = self.active_tab_id.get() == Some(tab_id);
+        let updated = {
+            let mut channels = self.channels.borrow_mut();
+            let Some(ch) = channels.get_mut(&tab_id) else {
+                return;
+            };
+            if ch.generation != generation || ch.user_card_login.as_deref() != Some(login.as_str()) {
+                return;
+            }
+            ch.user_card_loading = false;
+            if let Ok(profile) = result {
+                ch.user_card_profile = Some(*profile);
+            }
+            true
+        };
+        if updated && is_active && let Some(ui) = self.ui.upgrade() {
+            let tc = ui.global::<TwitchChannel>();
+            self.sync_user_card_ui(tab_id, &tc);
+        }
+    }
+
+    fn sync_chat_leaders_ui(&self, tab_id: i32, tc: &TwitchChannel) {
+        let (gifts, bits) = {
+            let channels = self.channels.borrow();
+            let Some(ch) = channels.get(&tab_id) else {
+                tc.set_gift_leaders(ModelRc::default());
+                tc.set_bits_leaders(ModelRc::default());
+                return;
+            };
+            (
+                build_top_leaders(&ch.gift_leaders, true),
+                build_top_leaders(&ch.bits_leaders, false),
+            )
+        };
+        tc.set_gift_leaders(ModelRc::from(Rc::new(VecModel::from(gifts))));
+        tc.set_bits_leaders(ModelRc::from(Rc::new(VecModel::from(bits))));
+    }
+
+    fn sync_viewer_list_ui(&self, tab_id: i32, tc: &TwitchChannel) {
+        let (groups, total, open) = {
+            let channels = self.channels.borrow();
+            let Some(ch) = channels.get(&tab_id) else {
+                tc.set_chat_viewer_groups(ModelRc::default());
+                tc.set_chat_viewer_total(0);
+                tc.set_viewer_list_open(false);
+                return;
+            };
+            let grouped = group_chatters_by_role(&ch.chatters);
+            let total = ch.viewers.max(ch.chatters.len() as u64).min(i32::MAX as u64) as i32;
+            (grouped, total, ch.viewer_list_open)
+        };
+        let models: Vec<ChatViewerGroup> = groups
+            .into_iter()
+            .map(|(role, users)| ChatViewerGroup {
+                role: SharedString::from(role),
+                users: ModelRc::from(Rc::new(VecModel::from(
+                    users
+                        .into_iter()
+                        .map(|u| SharedString::from(u.as_str()))
+                        .collect::<Vec<_>>(),
+                ))),
+            })
+            .collect();
+        tc.set_chat_viewer_groups(ModelRc::from(Rc::new(VecModel::from(models))));
+        tc.set_chat_viewer_total(total);
+        tc.set_viewer_list_open(open);
+    }
+
+    fn sync_user_card_ui(&self, tab_id: i32, tc: &TwitchChannel) {
+        let snap = {
+            let channels = self.channels.borrow();
+            let Some(ch) = channels.get(&tab_id) else {
+                tc.set_user_card(ChatUserCard::default());
+                return;
+            };
+            let Some(login) = ch.user_card_login.clone() else {
+                tc.set_user_card(ChatUserCard::default());
+                return;
+            };
+            let mut recent = Vec::new();
+            let mut user_badges = Vec::new();
+            for stored in ch.stored_chat.iter().rev() {
+                if stored.deleted || !stored.msg.login.eq_ignore_ascii_case(&login) {
+                    continue;
+                }
+                if user_badges.is_empty() && !stored.msg.badges.is_empty() {
+                    user_badges = stored.msg.badges.clone();
+                }
+                let text = chat_message_plain_text(&stored.msg);
+                if !text.is_empty() && recent.len() < 5 {
+                    recent.push(text);
+                }
+                if recent.len() >= 5 && !user_badges.is_empty() {
+                    break;
+                }
+            }
+            recent.reverse();
+            (
+                login,
+                ch.user_card_display.clone(),
+                ch.user_card_profile.clone(),
+                ch.user_card_loading,
+                ch.badges.clone(),
+                user_badges,
+                recent,
+            )
+        };
+        let (login, fallback_display, profile, loading, badge_map, user_badges, recent) = snap;
+        let (avatar, has_avatar) = profile
+            .as_ref()
+            .and_then(|p| p.avatar_url.as_deref())
+            .map(|u| self.image_or_blank_mode(Some(u), self.avatar_size(46.0), ResizeMode::Circle))
+            .unwrap_or((Image::default(), false));
+        let display_name = profile
+            .as_ref()
+            .map(|p| format_localized_display_name(&p.display_name, &p.login))
+            .unwrap_or(fallback_display);
+        let created_label = profile
+            .as_ref()
+            .map(|p| format_date_short(&p.created_at))
+            .filter(|d| !d.is_empty())
+            .map(|d| format!("Konto skapat {d}"))
+            .unwrap_or_default();
+        let badges: Vec<ChatBadge> = user_badges
+            .iter()
+            .filter_map(|(set, ver)| {
+                let url = badge_map.get(set, ver)?;
+                let (img, _, _) = self.get_or_request_image(url, BADGE_DIM.0, BADGE_DIM.1)?;
+                let title = localize_badge_title_sv(set, badge_map.title(set, ver));
+                Some(ChatBadge {
+                    image: img,
+                    title: SharedString::from(title.as_str()),
+                })
+            })
+            .collect();
+        tc.set_user_card(ChatUserCard {
+            open: true,
+            loading,
+            login: SharedString::from(login.as_str()),
+            display_name: SharedString::from(display_name.as_str()),
+            avatar,
+            has_avatar,
+            partner: profile.as_ref().is_some_and(|p| p.partner),
+            created_label: SharedString::from(created_label.as_str()),
+            description: SharedString::from(
+                profile
+                    .as_ref()
+                    .map(|p| p.description.as_str())
+                    .unwrap_or(""),
+            ),
+            badges: ModelRc::from(Rc::new(VecModel::from(badges))),
+            recent_messages: ModelRc::from(Rc::new(VecModel::from(
+                recent
+                    .into_iter()
+                    .map(|m| SharedString::from(m.as_str()))
+                    .collect::<Vec<_>>(),
+            ))),
+        });
+    }
+
+    fn sync_reply_thread_ui(&self, tab_id: i32, tc: &TwitchChannel) {
+        let snap = {
+            let channels = self.channels.borrow();
+            let Some(ch) = channels.get(&tab_id) else {
+                tc.set_thread_open(false);
+                tc.set_thread_messages(ModelRc::default());
+                return;
+            };
+            let Some(root_id) = ch.thread_root_id.clone() else {
+                tc.set_thread_open(false);
+                tc.set_thread_messages(ModelRc::default());
+                return;
+            };
+            let mut msgs = Vec::new();
+            let mut title = String::new();
+            for stored in &ch.stored_chat {
+                if stored.deleted {
+                    continue;
+                }
+                let is_root = !stored.msg.id.is_empty() && stored.msg.id == root_id;
+                let is_reply = stored.msg.reply_parent_id.as_deref() == Some(root_id.as_str());
+                if is_root || is_reply {
+                    let [r, g, b] = name_color_rgb(&stored.msg.login, stored.msg.color);
+                    let name = format_localized_display_name(
+                        &stored.msg.display_name,
+                        &stored.msg.login,
+                    );
+                    if is_root && title.is_empty() {
+                        title = format!("Tråd · {name}");
+                    }
+                    let body = chat_message_plain_text(&stored.msg);
+                    if !body.is_empty() {
+                        msgs.push(ChatThreadMessage {
+                            name: SharedString::from(name.as_str()),
+                            name_color: Color::from_rgb_u8(r, g, b),
+                            body: SharedString::from(body.as_str()),
+                        });
+                    }
+                }
+            }
+            if title.is_empty() {
+                title = "Svarstråd".to_string();
+            }
+            (title, msgs)
+        };
+        tc.set_thread_open(true);
+        tc.set_thread_title(SharedString::from(snap.0.as_str()));
+        tc.set_thread_messages(ModelRc::from(Rc::new(VecModel::from(snap.1))));
     }
 
     fn sync_channel_content_ui(&self, tab_id: i32, tc: &TwitchChannel) {
@@ -5327,10 +5785,7 @@ impl TwitchController {
                 if let Some((img, _, _)) =
                     self.get_or_request_image(url, BADGE_DIM.0, BADGE_DIM.1)
                 {
-                    let title = badge_map
-                        .title(set, version)
-                        .map(str::to_string)
-                        .unwrap_or_else(|| fallback_badge_title(set));
+                    let title = localize_badge_title_sv(set, badge_map.title(set, version));
                     badge_items.push(ChatBadge {
                         image: img,
                         title: SharedString::from(title.as_str()),
@@ -5400,23 +5855,42 @@ impl TwitchController {
             }
         }
 
+        let self_user = self
+            .ui
+            .upgrade()
+            .map(|ui| ui.global::<TwitchShell>().get_user_name().to_string())
+            .unwrap_or_default();
+        let is_self_mention = !stored.deleted && message_mentions_user(&msg.fragments, &self_user);
+
         // A sub or raid notice without a message of its own has no "Name:" line.
         // Announcements always show the sender's badges, name and body.
         let bodyless = (stored.is_notice || msg.system_text.is_some())
             && msg.announcement.is_none()
             && !has_body(&msg.fragments);
-        let name = if bodyless {
-            ""
+        let localized_name = if bodyless {
+            String::new()
         } else {
-            msg.display_name.as_str()
+            format_localized_display_name(&msg.display_name, &msg.login)
         };
         let (announcement_color, announcement_color_end) = msg
             .announcement
             .map(announcement_gradient_colors)
             .unwrap_or((Color::default(), Color::default()));
+        let system_kind = match msg.system_kind {
+            SystemKind::None => 0,
+            SystemKind::Sub => 1,
+            SystemKind::Gift => 2,
+            SystemKind::Raid => 3,
+            SystemKind::Other => 4,
+        };
+        let bits_label = if msg.bits > 0 {
+            format!("{} Bits", msg.bits)
+        } else {
+            String::new()
+        };
         let line = ChatLine {
             id: SharedString::from(msg.id.as_str()),
-            name: SharedString::from(name),
+            name: SharedString::from(localized_name.as_str()),
             name_color: Color::from_rgb_u8(r, g, b),
             badges: ModelRc::from(Rc::new(VecModel::from(badge_items))),
             tokens: ModelRc::from(Rc::new(VecModel::from(tokens))),
@@ -5424,10 +5898,15 @@ impl TwitchController {
             is_system: !stored.is_notice && msg.system_text.is_some(),
             is_notice: stored.is_notice,
             system_text: SharedString::from(msg.system_text.as_deref().unwrap_or("")),
+            system_kind,
             reply_to: SharedString::from(msg.reply_to.as_deref().unwrap_or("")),
+            reply_body: SharedString::from(msg.reply_body.as_deref().unwrap_or("")),
+            reply_parent_id: SharedString::from(msg.reply_parent_id.as_deref().unwrap_or("")),
             deleted: stored.deleted && !bodyless,
             login: SharedString::from(msg.login.as_str()),
-            is_highlight: false,
+            is_highlight: msg.is_highlight,
+            bits_label: SharedString::from(bits_label.as_str()),
+            is_self_mention,
             is_announcement: msg.announcement.is_some(),
             announcement_color,
             announcement_color_end,
@@ -6549,6 +7028,114 @@ fn fallback_badge_title(set: &str) -> String {
     }
 }
 
+fn localize_badge_title_sv(set: &str, raw_title: Option<&str>) -> String {
+    match set {
+        "broadcaster" | "moderator" | "vip" | "partner" | "premium" | "turbo" | "staff" => {
+            fallback_badge_title(set)
+        }
+        _ => raw_title
+            .filter(|t| !t.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| fallback_badge_title(set)),
+    }
+}
+
+fn chatter_role_rank(badges: &[(String, String)]) -> u8 {
+    let mut rank = 3u8;
+    for (set, _) in badges {
+        let r = match set.as_str() {
+            "broadcaster" => 0,
+            "moderator" => 1,
+            "vip" => 2,
+            _ => 3,
+        };
+        rank = rank.min(r);
+    }
+    rank
+}
+
+fn group_chatters_by_role(chatters: &HashMap<String, (String, u8)>) -> Vec<(&'static str, Vec<String>)> {
+    let mut buckets: [Vec<String>; 4] = Default::default();
+    for (name, role) in chatters.values() {
+        let idx = (*role as usize).min(3);
+        buckets[idx].push(name.clone());
+    }
+    let labels = ["Sändare", "Moderatorer", "VIP", "Användare"];
+    let mut out = Vec::new();
+    for (idx, mut users) in buckets.into_iter().enumerate() {
+        if users.is_empty() {
+            continue;
+        }
+        users.sort_unstable_by_key(|a| a.to_ascii_lowercase());
+        out.push((labels[idx], users));
+    }
+    out
+}
+
+fn build_top_leaders(
+    leaders: &HashMap<String, (String, u64)>,
+    is_gifts: bool,
+) -> Vec<ChatLeaderboardEntry> {
+    let mut items: Vec<(&str, &str, u64)> = leaders
+        .iter()
+        .map(|(login, (name, score))| (login.as_str(), name.as_str(), *score))
+        .collect();
+    items.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(b.0)));
+    items
+        .into_iter()
+        .take(3)
+        .enumerate()
+        .map(|(idx, (login, name, score))| {
+            let label = if is_gifts {
+                if score == 1 {
+                    "1 gåva".to_string()
+                } else {
+                    format!("{score} gåvor")
+                }
+            } else {
+                format!("{} Bits", format_short_sv(score))
+            };
+            ChatLeaderboardEntry {
+                rank: (idx + 1) as i32,
+                login: SharedString::from(login),
+                name: SharedString::from(name),
+                score: SharedString::from(label.as_str()),
+            }
+        })
+        .collect()
+}
+
+fn message_mentions_user(fragments: &[Fragment], user_name: &str) -> bool {
+    let target = user_name.trim();
+    if target.is_empty() {
+        return false;
+    }
+    for frag in fragments {
+        if let Fragment::Text(text) = frag {
+            for word in text.split_whitespace() {
+                if let Some(rest) = word.strip_prefix('@') {
+                    let clean = rest.trim_end_matches([',', '.', '!', '?', ':', ';']);
+                    if clean.eq_ignore_ascii_case(target) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn chat_message_plain_text(msg: &ChatMessage) -> String {
+    let mut out = String::new();
+    for frag in &msg.fragments {
+        match frag {
+            Fragment::Text(t) => out.push_str(t),
+            Fragment::Emote { name, .. } | Fragment::ImageEmote { name, .. } => out.push_str(name),
+        }
+    }
+    out.trim().to_string()
+}
+
 enum ChatBatchOp {
     StatusOnly,
     ModesOnly,
@@ -7258,7 +7845,13 @@ mod tests {
                 fragments: vec![Fragment::Text("hi".into())],
                 is_action: false,
                 reply_to: None,
+                reply_parent_id: None,
+                reply_body: None,
+                is_highlight: false,
+                bits: 0,
                 system_text: None,
+                system_kind: SystemKind::None,
+                gift_count: 0,
                 announcement: None,
             }),
             arrived,
@@ -7560,5 +8153,43 @@ mod tests {
         assert!(!mini_audible(true, false, false));
         assert!(!mini_audible(false, true, false));
         assert!(!mini_audible(false, false, true));
+    }
+
+    #[test]
+    fn leaderboard_grouping_mentions_and_badge_localization() {
+        let mut gifts = HashMap::new();
+        gifts.insert("b".into(), ("Bob".into(), 1));
+        gifts.insert("a".into(), ("Alice".into(), 10));
+        gifts.insert("c".into(), ("Carl".into(), 5));
+        gifts.insert("d".into(), ("Dan".into(), 2));
+        let top = build_top_leaders(&gifts, true);
+        assert_eq!(top.len(), 3);
+        assert_eq!(top[0].name.as_str(), "Alice");
+        assert_eq!(top[0].score.as_str(), "10 gåvor");
+        assert_eq!(top[1].name.as_str(), "Carl");
+        assert_eq!(top[2].name.as_str(), "Dan");
+
+        let mut chatters = HashMap::new();
+        chatters.insert("mod1".into(), ("ModOne".into(), 1));
+        chatters.insert("host".into(), ("Host".into(), 0));
+        chatters.insert("v1".into(), ("ViewerB".into(), 3));
+        chatters.insert("v2".into(), ("ViewerA".into(), 3));
+        let groups = group_chatters_by_role(&chatters);
+        assert_eq!(groups[0].0, "Sändare");
+        assert_eq!(groups[1].0, "Moderatorer");
+        assert_eq!(groups[2].0, "Användare");
+        assert_eq!(groups[2].1, vec!["ViewerA", "ViewerB"]);
+
+        assert!(message_mentions_user(
+            &[Fragment::Text("hej @Isak!".into())],
+            "isak"
+        ));
+        assert!(!message_mentions_user(
+            &[Fragment::Text("hej @Other!".into())],
+            "isak"
+        ));
+
+        assert_eq!(localize_badge_title_sv("broadcaster", Some("Broadcaster")), "Sändare");
+        assert_eq!(localize_badge_title_sv("subscriber", Some("6-Month Subscriber")), "6-Month Subscriber");
     }
 }

@@ -64,14 +64,51 @@ export struct ChatLine {
     is-system: bool,
     is-notice: bool,
     system-text: string,
+    system-kind: int, // 0 = none, 1 = sub, 2 = gift, 3 = raid, 4 = other
     reply-to: string,
+    reply-body: string,
+    reply-parent-id: string,
     deleted: bool,
     login: string,
     is-highlight: bool,
+    bits-label: string,
+    is-self-mention: bool,
     is-announcement: bool,
     announcement-color: color,
     announcement-color-end: color,
     can-reply: bool,
+}
+
+export struct ChatLeaderboardEntry {
+    rank: int,
+    login: string,
+    name: string,
+    score: string,
+}
+
+export struct ChatViewerGroup {
+    role: string,
+    users: [string],
+}
+
+export struct ChatUserCard {
+    open: bool,
+    loading: bool,
+    login: string,
+    display-name: string,
+    avatar: image,
+    has-avatar: bool,
+    partner: bool,
+    created-label: string,
+    description: string,
+    badges: [ChatBadge],
+    recent-messages: [string],
+}
+
+export struct ChatThreadMessage {
+    name: string,
+    name-color: color,
+    body: string,
 }
 
 export struct QualityOption {
@@ -227,6 +264,15 @@ export global TwitchChannel {
     in property <bool> muted: false;
     in property <[ChatLine]> chat;
     in property <[ChatHeaderCard]> chat-cards: [];
+    in property <[ChatLeaderboardEntry]> gift-leaders: [];
+    in property <[ChatLeaderboardEntry]> bits-leaders: [];
+    in property <[ChatViewerGroup]> chat-viewer-groups: [];
+    in property <int> chat-viewer-total: 0;
+    in-out property <bool> viewer-list-open: false;
+    in property <ChatUserCard> user-card;
+    in property <bool> thread-open: false;
+    in property <string> thread-title: "";
+    in property <[ChatThreadMessage]> thread-messages: [];
     in property <string> chat-status: "";
     in property <string> chat-modes: "";
     in property <string> emote-preview-url: "";
@@ -329,6 +375,11 @@ export global TwitchChannel {
     callback acknowledge-content-warning();
     callback leave-content-warning();
     callback section-changed(int);
+    callback open-user-card(string, string);
+    callback close-user-card();
+    callback open-reply-thread(string);
+    callback close-reply-thread();
+    callback toggle-viewer-list(bool);
 
     // Internal helpers used by TwitchChannelPage / TwitchChat to keep `out` properties read-only from Rust.
     // A wheel step over the page or the video; positive is up, as in PointerScrollEvent.
