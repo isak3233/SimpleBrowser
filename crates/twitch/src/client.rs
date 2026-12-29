@@ -175,6 +175,39 @@ impl ChannelChatCards {
     }
 }
 
+/// Social media link displayed in a channel's About card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SocialLink {
+    pub title: String,
+    pub url: String,
+}
+
+/// Panel card displayed beneath a channel's About card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelPanel {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub link_url: Option<String>,
+}
+
+/// Content classification label attached to a live stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentLabel {
+    pub id: String,
+    pub name: String,
+}
+
+/// Extended channel metadata fetched separately to stay within anonymous GQL cost limits.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChannelAbout {
+    pub team_name: String,
+    pub team_slug: String,
+    pub social_links: Vec<SocialLink>,
+    pub panels: Vec<ChannelPanel>,
+    pub content_labels: Vec<ContentLabel>,
+}
+
 /// Summary card for the Twitch home page, directory, following, or search results.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamCard {
@@ -595,6 +628,37 @@ impl TwitchClient {
         let resp: GqlResponse<Value> = self.gql_query(QUERY, json!({ "login": login }))?;
         let data = resp.data.unwrap_or(Value::Null);
         Ok(parse_channel_chat_cards(&data))
+    }
+
+    /// Fetches extended About metadata (team, social links, panels) and active stream content
+    /// classification labels using two separate small anonymous GQL queries so Twitch's anonymous
+    /// complexity budget is never exceeded.
+    pub fn channel_about(&self, login: &str) -> Result<ChannelAbout, TwitchError> {
+        let login = normalize_login(login)?;
+        const ABOUT_QUERY: &str = "query($login: String!) { \
+            user(login: $login) { \
+                primaryTeam { id name displayName } \
+                channel { socialMedias { id name title url } } \
+                panels { ... on DefaultPanel { id title description imageURL linkURL } } \
+            } \
+        }";
+        const LABELS_QUERY: &str = "query($login: String!) { \
+            user(login: $login) { \
+                stream { id contentClassificationLabels { id localizedName } } \
+            } \
+        }";
+
+        let about_resp: GqlResponse<Value> =
+            self.gql_query(ABOUT_QUERY, json!({ "login": login }))?;
+        let mut about = parse_channel_about_payload(&about_resp.data.unwrap_or(Value::Null));
+
+        // Content labels are best-effort so a hiccup there never hides the About section.
+        if let Ok(labels_resp) = self.gql_query::<Value>(LABELS_QUERY, json!({ "login": login })) {
+            about.content_labels =
+                parse_content_labels_payload(&labels_resp.data.unwrap_or(Value::Null));
+        }
+
+        Ok(about)
     }
 
     /// Searches channels by query term.
@@ -1948,6 +2012,156 @@ pub(crate) fn parse_channel_chat_cards(data: &Value) -> ChannelChatCards {
     }
 }
 
+fn sanitize_about_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed
+            .chars()
+            .any(|c| c.is_ascii_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn parse_channel_about_payload(data: &Value) -> ChannelAbout {
+    let Some(user) = data.get("user").filter(|v| v.is_object()) else {
+        return ChannelAbout::default();
+    };
+    let mut out = ChannelAbout::default();
+
+    if let Some(team) = user.get("primaryTeam").filter(|v| v.is_object()) {
+        out.team_slug = team
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        out.team_name = team
+            .get("displayName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| out.team_slug.clone());
+    }
+
+    if let Some(socials) = user
+        .get("channel")
+        .and_then(|c| c.get("socialMedias"))
+        .and_then(Value::as_array)
+    {
+        for item in socials {
+            if out.social_links.len() >= 8 {
+                break;
+            }
+            let Some(url) = item
+                .get("url")
+                .and_then(Value::as_str)
+                .and_then(sanitize_about_url)
+            else {
+                continue;
+            };
+            let title = item
+                .get("title")
+                .and_then(Value::as_str)
+                .or_else(|| item.get("name").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Länk")
+                .chars()
+                .take(40)
+                .collect::<String>();
+            out.social_links.push(SocialLink { title, url });
+        }
+    }
+
+    if let Some(panels) = user.get("panels").and_then(Value::as_array) {
+        for item in panels {
+            if out.panels.len() >= 12 {
+                break;
+            }
+            let title = item
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+                .chars()
+                .take(80)
+                .collect::<String>();
+            let description = item
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+                .chars()
+                .take(400)
+                .collect::<String>();
+            if title.is_empty() && description.is_empty() {
+                continue;
+            }
+            let link_url = item
+                .get("linkURL")
+                .and_then(Value::as_str)
+                .and_then(sanitize_about_url);
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string();
+            out.panels.push(ChannelPanel {
+                id,
+                title,
+                description,
+                link_url,
+            });
+        }
+    }
+
+    out
+}
+
+pub(crate) fn parse_content_labels_payload(data: &Value) -> Vec<ContentLabel> {
+    let Some(arr) = data
+        .get("user")
+        .and_then(|u| u.get("stream"))
+        .and_then(|s| s.get("contentClassificationLabels"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        if out.len() >= 8 {
+            break;
+        }
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        let name = item
+            .get("localizedName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        if id.is_empty() {
+            continue;
+        }
+        out.push(ContentLabel { id, name });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2256,5 +2470,53 @@ mod tests {
         let empty = parse_channel_chat_cards(&serde_json::json!({}));
         assert!(empty.is_empty());
         assert!(!empty.has_live_event());
+    }
+
+    #[test]
+    fn parses_channel_about_and_content_labels_safely() {
+        let payload = serde_json::json!({
+            "user": {
+                "primaryTeam": {
+                    "id": "1",
+                    "name": "loadedllc",
+                    "displayName": "Loaded"
+                },
+                "channel": {
+                    "socialMedias": [
+                        { "title": "Instagram", "url": "https://www.instagram.com/demo" },
+                        { "title": "Bad", "url": "javascript:alert(1)" },
+                        { "title": "Empty", "url": "" }
+                    ]
+                },
+                "panels": [
+                    { "id": "p1", "title": "Rules", "description": "Be kind", "linkURL": "https://example.com/rules" },
+                    { "id": "p2", "title": "", "description": "   ", "linkURL": "https://example.com" },
+                    { "id": "p3", "title": "Bad link", "description": "Desc", "linkURL": "file:///c:/x" }
+                ]
+            }
+        });
+        let about = parse_channel_about_payload(&payload);
+        assert_eq!(about.team_name, "Loaded");
+        assert_eq!(about.team_slug, "loadedllc");
+        assert_eq!(about.social_links.len(), 1);
+        assert_eq!(about.social_links[0].title, "Instagram");
+        assert_eq!(about.panels.len(), 2);
+        assert_eq!(about.panels[0].link_url.as_deref(), Some("https://example.com/rules"));
+        assert_eq!(about.panels[1].link_url, None);
+
+        let labels_payload = serde_json::json!({
+            "user": {
+                "stream": {
+                    "id": "123",
+                    "contentClassificationLabels": [
+                        { "id": "MatureGame", "localizedName": "Mature-Rated Game" },
+                        { "id": "", "localizedName": "Ignored" }
+                    ]
+                }
+            }
+        });
+        let labels = parse_content_labels_payload(&labels_payload);
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels[0].id, "MatureGame");
     }
 }

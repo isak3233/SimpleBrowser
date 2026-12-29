@@ -286,10 +286,10 @@ export component TwitchChannelPage inherits Rectangle {
     property <length> computed-video-y: root.fullscreen ? 0px : root.nav-h - root.offset;
     // The video is cut off above this line.
     property <length> computed-video-clip-y: root.fullscreen ? 0px : root.nav-h;
-    property <length> computed-video-w: root.login-open
+    property <length> computed-video-w: (root.login-open || TwitchChannel.content-warning-open)
         ? 0px
         : (root.fullscreen ? max(1px, root.width) : root.column-w);
-    property <length> computed-video-h: root.login-open ? 0px : root.stage-video-h;
+    property <length> computed-video-h: (root.login-open || TwitchChannel.content-warning-open) ? 0px : root.stage-video-h;
 
     function sync-video-rect() {
         TwitchChannel.update-video-rect(
@@ -372,8 +372,80 @@ export component TwitchChannelPage inherits Rectangle {
         background: Theme.video-bg;
         clip: true;
 
+        // Content classification warning overlay (hides native mpv until acknowledged)
+        if TwitchChannel.content-warning-open : VerticalLayout {
+            alignment: center;
+            padding: 20px;
+
+            HorizontalLayout {
+                alignment: center;
+
+                Rectangle {
+                    width: min(460px, max(240px, parent.width - 36px));
+                    border-radius: TwitchTheme.radius-md;
+                    background: TwitchTheme.bg-surface;
+                    border-width: 1px;
+                    border-color: TwitchTheme.border-subtle;
+
+                    VerticalLayout {
+                        padding: 22px;
+                        spacing: 12px;
+                        alignment: center;
+
+                        Text {
+                            text: "Ett ögonblick bara ...";
+                            color: TwitchTheme.text-primary;
+                            font-family: TwitchTheme.font-family;
+                            font-size: 19px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
+
+                        Text {
+                            text: "Den här kanalen kan innehålla material som är märkt för vuxna eller känsliga ämnen:";
+                            color: TwitchTheme.text-secondary;
+                            font-family: TwitchTheme.font-family;
+                            font-size: 13px;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
+
+                        if TwitchChannel.content-warning-labels.length > 0 : FlexboxLayout {
+                            flex-wrap: wrap;
+                            alignment: center;
+                            spacing-horizontal: 6px;
+                            spacing-vertical: 6px;
+
+                            for lbl in TwitchChannel.content-warning-labels : TwitchTagPill {
+                                label: lbl;
+                            }
+                        }
+
+                        FlexboxLayout {
+                            flex-wrap: wrap;
+                            alignment: center;
+                            spacing-horizontal: 8px;
+                            spacing-vertical: 6px;
+
+                            TwitchActionButton {
+                                label: "Börja titta";
+                                primary: true;
+                                clicked => { TwitchChannel.acknowledge-content-warning(); }
+                            }
+
+                            TwitchActionButton {
+                                label: "Gå tillbaka";
+                                clicked => { TwitchChannel.leave-content-warning(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Loading overlay
-        if TwitchChannel.status == TwitchStatus.loading : VerticalLayout {
+        if !TwitchChannel.content-warning-open && TwitchChannel.status == TwitchStatus.loading : VerticalLayout {
             alignment: center;
             spacing: 14px;
             padding: 24px;
@@ -412,7 +484,7 @@ export component TwitchChannelPage inherits Rectangle {
         }
 
         // Awaiting play (opened by a page without user gesture)
-        if TwitchChannel.status == TwitchStatus.live && TwitchChannel.awaiting-play : VerticalLayout {
+        if !TwitchChannel.content-warning-open && TwitchChannel.status == TwitchStatus.live && TwitchChannel.awaiting-play : VerticalLayout {
             alignment: center;
             spacing: 12px;
             padding: 20px;
@@ -1237,26 +1309,67 @@ export component TwitchChannelPage inherits Rectangle {
                                 padding: 22px;
                                 spacing: 8px;
 
-                                if TwitchChannel.followers != "" : HorizontalLayout {
-                                    spacing: 5px;
+                                if TwitchChannel.followers != "" || TwitchChannel.team-name != "" : FlexboxLayout {
+                                    flex-wrap: wrap;
                                     alignment: start;
+                                    cross-axis-alignment: center;
+                                    spacing-horizontal: 6px;
+                                    spacing-vertical: 4px;
 
-                                    Text {
-                                        text: TwitchChannel.followers;
-                                        color: TwitchTheme.text-primary;
-                                        font-family: TwitchTheme.font-family;
-                                        font-size: 14px;
-                                        font-weight: 600;
-                                        vertical-alignment: center;
+                                    if TwitchChannel.followers != "" : HorizontalLayout {
+                                        spacing: 5px;
+                                        alignment: start;
+
+                                        Text {
+                                            text: TwitchChannel.followers;
+                                            color: TwitchTheme.text-primary;
+                                            font-family: TwitchTheme.font-family;
+                                            font-size: 14px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
+
+                                        Text {
+                                            text: "följare";
+                                            color: TwitchTheme.text-secondary;
+                                            font-family: TwitchTheme.font-family;
+                                            font-size: 14px;
+                                            font-weight: 400;
+                                            vertical-alignment: center;
+                                        }
                                     }
 
-                                    Text {
-                                        text: "följare";
+                                    if TwitchChannel.followers != "" && TwitchChannel.team-name != "" : Text {
+                                        text: "·";
                                         color: TwitchTheme.text-secondary;
                                         font-family: TwitchTheme.font-family;
                                         font-size: 14px;
-                                        font-weight: 400;
                                         vertical-alignment: center;
+                                    }
+
+                                    if TwitchChannel.team-name != "" : Rectangle {
+                                        height: 20px;
+                                        width: team-txt.preferred-width;
+                                        background: transparent;
+
+                                        team-txt := Text {
+                                            height: parent.height;
+                                            text: "Team: " + TwitchChannel.team-name;
+                                            color: team-touch.has-hover ? TwitchTheme.link-hover : TwitchTheme.link;
+                                            font-family: TwitchTheme.font-family;
+                                            font-size: 13.5px;
+                                            font-weight: 500;
+                                            vertical-alignment: center;
+                                        }
+
+                                        team-touch := TouchArea {
+                                            mouse-cursor: pointer;
+                                            accessible-role: button;
+                                            accessible-label: "Öppna team " + TwitchChannel.team-name;
+                                            clicked => {
+                                                TwitchChannel.open-web-url("https://www.twitch.tv/team/" + TwitchChannel.team-slug);
+                                            }
+                                        }
                                     }
                                 }
 
@@ -1268,6 +1381,112 @@ export component TwitchChannelPage inherits Rectangle {
                                     font-family: TwitchTheme.font-family;
                                     font-size: 14px;
                                     wrap: word-wrap;
+                                }
+
+                                if TwitchChannel.social-links.length > 0 : Rectangle {
+                                    height: 1px;
+                                    background: TwitchTheme.border-subtle;
+                                }
+
+                                if TwitchChannel.social-links.length > 0 : FlexboxLayout {
+                                    flex-wrap: wrap;
+                                    alignment: start;
+                                    spacing-horizontal: 10px;
+                                    spacing-vertical: 6px;
+
+                                    for soc in TwitchChannel.social-links : Rectangle {
+                                        height: 26px;
+                                        width: soc-lay.preferred-width;
+                                        border-radius: TwitchTheme.radius-sm;
+                                        background: soc-touch.has-hover ? TwitchTheme.bg-hover : TwitchTheme.bg-button-secondary;
+
+                                        soc-lay := HorizontalLayout {
+                                            padding-left: 9px;
+                                            padding-right: 9px;
+                                            spacing: 5px;
+                                            alignment: center;
+
+                                            Image {
+                                                y: (parent.height - self.height) / 2;
+                                                width: 12px;
+                                                height: 12px;
+                                                source: @image-url("icons/external-link.svg");
+                                                colorize: soc-touch.has-hover ? TwitchTheme.link : TwitchTheme.text-secondary;
+                                                image-fit: contain;
+                                            }
+
+                                            Text {
+                                                text: soc.title;
+                                                color: soc-touch.has-hover ? TwitchTheme.link : TwitchTheme.text-primary;
+                                                font-family: TwitchTheme.font-family;
+                                                font-size: 12.5px;
+                                                font-weight: 500;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        soc-touch := TouchArea {
+                                            mouse-cursor: pointer;
+                                            accessible-role: button;
+                                            accessible-label: soc.title;
+                                            clicked => { TwitchChannel.open-web-url(soc.url); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if TwitchChannel.panels.length > 0 : FlexboxLayout {
+                            flex-wrap: wrap;
+                            alignment: start;
+                            spacing-horizontal: 12px;
+                            spacing-vertical: 12px;
+
+                            for panel in TwitchChannel.panels : Rectangle {
+                                width: min(300px, max(200px, (root.column-w - (root.compact-center ? 40px : 52px)) / 2));
+                                height: panel-col.preferred-height;
+                                border-radius: TwitchTheme.radius-md;
+                                background: p-touch.has-hover && panel.link-url != "" ? TwitchTheme.bg-hover : TwitchTheme.bg-surface;
+                                border-width: 1px;
+                                border-color: TwitchTheme.border-subtle;
+
+                                panel-col := VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 6px;
+
+                                    if panel.title != "" : Text {
+                                        text: panel.title;
+                                        color: TwitchTheme.text-primary;
+                                        font-family: TwitchTheme.font-family;
+                                        font-size: 14px;
+                                        font-weight: 600;
+                                        wrap: word-wrap;
+                                    }
+
+                                    if panel.description != "" : Text {
+                                        text: panel.description;
+                                        color: TwitchTheme.text-alt;
+                                        font-family: TwitchTheme.font-family;
+                                        font-size: 13px;
+                                        wrap: word-wrap;
+                                    }
+
+                                    if panel.link-url != "" : Text {
+                                        text: "Öppna länk";
+                                        color: TwitchTheme.link;
+                                        font-family: TwitchTheme.font-family;
+                                        font-size: 12.5px;
+                                        font-weight: 500;
+                                    }
+                                }
+
+                                p-touch := TouchArea {
+                                    visible: panel.link-url != "";
+                                    enabled: panel.link-url != "";
+                                    mouse-cursor: panel.link-url != "" ? pointer : default;
+                                    accessible-role: button;
+                                    accessible-label: panel.title != "" ? panel.title : "Öppna länk";
+                                    clicked => { TwitchChannel.open-web-url(panel.link-url); }
                                 }
                             }
                         }

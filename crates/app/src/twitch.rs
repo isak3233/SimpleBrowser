@@ -22,11 +22,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use sb_twitch::{
-    AnnouncementColor, BadgeMap, Category, ChannelChatCards, ChannelInfo, ChannelPoints,
-    ChatConnection, ChatEvent, ChatMessage, EmoteMap, FollowAge, Fragment, ImageLoader,
-    ImageLookup, Playback, Quality, ResizeMode, RoomState, StreamCard, TwitchClient, TwitchError,
-    TwitchRoute, WebError, apply_third_party, emote_large_url, emote_provider_from_url,
-    extract_chat_link, notice_text_sv, parse_irc_event, twitch_emote_url,
+    AnnouncementColor, BadgeMap, Category, ChannelAbout, ChannelChatCards, ChannelInfo,
+    ChannelPoints, ChatConnection, ChatEvent, ChatMessage, ContentLabel, EmoteMap, FollowAge,
+    Fragment, ImageLoader, ImageLookup, Playback, Quality, ResizeMode, RoomState, StreamCard,
+    TwitchClient, TwitchError, TwitchRoute, WebError, apply_third_party, emote_large_url,
+    emote_provider_from_url, extract_chat_link, notice_text_sv, parse_irc_event, twitch_emote_url,
 };
 use slint::{
     Color, ComponentHandle, Image, Model, ModelExt, ModelRc, Rgba8Pixel, SharedPixelBuffer,
@@ -50,9 +50,9 @@ use crate::twitch_util::{
 };
 use crate::web::PhysicalBounds;
 use crate::{
-    CategoryInfo, ChatBadge, ChatCardOption, ChatHeaderCard, ChatLine, ChatToken, ChatTokenKind,
-    MainWindow, QualityOption, SidebarChannel, StreamCardInfo, TwitchChannel, TwitchHome,
-    TwitchShell, TwitchStatus, TwitchView, window_ops,
+    CategoryInfo, ChannelPanelItem, ChannelSocialLink, ChatBadge, ChatCardOption, ChatHeaderCard,
+    ChatLine, ChatToken, ChatTokenKind, MainWindow, QualityOption, SidebarChannel, StreamCardInfo,
+    TwitchChannel, TwitchHome, TwitchShell, TwitchStatus, TwitchView, window_ops,
 };
 
 const WORKER_STACK_SIZE: usize = 256 * 1024;
@@ -130,6 +130,8 @@ pub enum TwitchEvent {
     RequestEmotePreview(String),
     DismissChatCard(String),
     OpenWebUrl(String),
+    AcknowledgeContentWarning,
+    LeaveContentWarning,
 
     // UI callbacks (navigation and browse pages)
     Open(TwitchRoute),
@@ -211,6 +213,11 @@ pub enum TwitchEvent {
         generation: u64,
         result: Result<Box<ChannelChatCards>, TwitchError>,
     },
+    ChannelAboutLoaded {
+        tab_id: i32,
+        generation: u64,
+        result: Result<Box<ChannelAbout>, TwitchError>,
+    },
     HomeLoaded {
         tab_id: i32,
         generation: u64,
@@ -241,6 +248,7 @@ impl TwitchEvent {
             | Self::BadgesLoaded { tab_id, .. }
             | Self::EmotesLoaded { tab_id, .. }
             | Self::ChatCardsLoaded { tab_id, .. }
+            | Self::ChannelAboutLoaded { tab_id, .. }
             | Self::HomeLoaded { tab_id, .. }
             | Self::Chat { tab_id, .. } => Some(*tab_id),
             Self::SelectQuality(_)
@@ -257,6 +265,8 @@ impl TwitchEvent {
             | Self::RequestEmotePreview(_)
             | Self::DismissChatCard(_)
             | Self::OpenWebUrl(_)
+            | Self::AcknowledgeContentWarning
+            | Self::LeaveContentWarning
             | Self::Open(_)
             | Self::HomeSearch(_)
             | Self::HomeOpenChannel(_)
@@ -401,6 +411,8 @@ struct ChannelTabState {
     chat_cards_in_flight: bool,
     last_cards_poll: Option<Instant>,
     dismissed_cards: HashSet<String>,
+    about: ChannelAbout,
+    warning_paused_player: bool,
     rewards: ChannelRewards,
 }
 
@@ -481,6 +493,8 @@ impl ChannelTabState {
             chat_cards_in_flight: false,
             last_cards_poll: None,
             dismissed_cards: HashSet::new(),
+            about: ChannelAbout::default(),
+            warning_paused_player: false,
             rewards: ChannelRewards::default(),
         }
     }
@@ -639,6 +653,8 @@ pub fn wire_ui(ui: &MainWindow, post: EventPoster) {
     on!(TwitchChannel.on_request_emote_preview(url) => E::RequestEmotePreview(url.into()));
     on!(TwitchChannel.on_dismiss_chat_card(id) => E::DismissChatCard(id.into()));
     on!(TwitchChannel.on_open_web_url(url) => E::OpenWebUrl(url.into()));
+    on!(TwitchChannel.on_acknowledge_content_warning() => E::AcknowledgeContentWarning);
+    on!(TwitchChannel.on_leave_content_warning() => E::LeaveContentWarning);
     on!(TwitchShell.on_open_home() => E::Open(TwitchRoute::Home));
     on!(TwitchShell.on_open_following() => E::Open(TwitchRoute::Following));
     on!(TwitchShell.on_open_browse() => E::Open(TwitchRoute::Categories));
@@ -831,6 +847,7 @@ pub struct TwitchController {
     active_tab_id: Cell<Option<i32>>,
     last_mpv_bounds: Cell<Option<(PhysicalBounds, i32)>>,
     fullscreen_active: Cell<bool>,
+    acknowledged_warnings: RefCell<HashSet<String>>,
 
     // For the account: the images it shows, and whom to tell when new ones have arrived.
     account_images: RefCell<HashSet<String>>,
@@ -898,6 +915,7 @@ impl TwitchController {
             active_tab_id: Cell::new(None),
             last_mpv_bounds: Cell::new(None),
             fullscreen_active: Cell::new(false),
+            acknowledged_warnings: RefCell::new(HashSet::new()),
             account_images: RefCell::new(HashSet::new()),
             account_image_sink: RefCell::new(None),
             web_auth: RefCell::new(None),
@@ -1100,6 +1118,7 @@ impl TwitchController {
         drop(prev);
 
         self.spawn_channel_fetch(client.clone(), tab_id, generation, login.clone(), false, false);
+        self.spawn_channel_about_fetch(client.clone(), tab_id, generation, login.clone());
         if fetch_cards {
             self.spawn_chat_cards_fetch(client, tab_id, generation, login);
         }
@@ -1721,6 +1740,41 @@ impl TwitchController {
                     Vec::new()
                 }
             }
+            TwitchEvent::AcknowledgeContentWarning => {
+                if let Some(tab_id) = self.active_tab_id.get() {
+                    let resume_player = {
+                        let mut channels = self.channels.borrow_mut();
+                        if let Some(ch) = channels.get_mut(&tab_id) {
+                            self.acknowledged_warnings
+                                .borrow_mut()
+                                .insert(ch.login.clone());
+                            let was_paused_by_warning = ch.warning_paused_player;
+                            ch.warning_paused_player = false;
+                            if was_paused_by_warning {
+                                ch.paused = false;
+                            }
+                            was_paused_by_warning
+                        } else {
+                            false
+                        }
+                    };
+                    if let Some(ui) = self.ui.upgrade() {
+                        let tc = ui.global::<TwitchChannel>();
+                        self.sync_channel_about_ui(tab_id, &tc);
+                        if resume_player {
+                            tc.set_paused(false);
+                        }
+                    }
+                    if resume_player
+                        && let Some(player) = self.players.borrow().get(&tab_id).cloned()
+                    {
+                        let _ = player.set_paused(false);
+                    }
+                    self.sync_active_mpv_bounds(parent_hwnd, true);
+                }
+                Vec::new()
+            }
+            TwitchEvent::LeaveContentWarning => self.navigate(TwitchRoute::Home),
             TwitchEvent::LoadMore => self.load_more(),
             TwitchEvent::ImageWanted {
                 kind,
@@ -1863,6 +1917,14 @@ impl TwitchController {
                 result,
             } => {
                 self.handle_chat_cards_loaded(tab_id, generation, result);
+                Vec::new()
+            }
+            TwitchEvent::ChannelAboutLoaded {
+                tab_id,
+                generation,
+                result,
+            } => {
+                self.handle_channel_about_loaded(tab_id, generation, result, parent_hwnd);
                 Vec::new()
             }
             TwitchEvent::HomeLoaded {
@@ -4222,6 +4284,54 @@ impl TwitchController {
         tc.set_following_busy(false);
         tc.set_follow_error(SharedString::default());
         tc.set_theater(ch.theater);
+        drop(channels);
+        self.sync_channel_about_ui(tab_id, tc);
+    }
+
+    fn is_warning_open_for(&self, login: &str, about: &ChannelAbout) -> bool {
+        !about.content_labels.is_empty() && !self.acknowledged_warnings.borrow().contains(login)
+    }
+
+    fn sync_channel_about_ui(&self, tab_id: i32, tc: &TwitchChannel) {
+        let channels = self.channels.borrow();
+        let Some(ch) = channels.get(&tab_id) else {
+            return;
+        };
+        let socials: Vec<ChannelSocialLink> = ch
+            .about
+            .social_links
+            .iter()
+            .map(|s| ChannelSocialLink {
+                title: SharedString::from(s.title.as_str()),
+                url: SharedString::from(s.url.as_str()),
+            })
+            .collect();
+        let panels: Vec<ChannelPanelItem> = ch
+            .about
+            .panels
+            .iter()
+            .map(|p| ChannelPanelItem {
+                title: SharedString::from(p.title.as_str()),
+                description: SharedString::from(p.description.as_str()),
+                link_url: SharedString::from(p.link_url.as_deref().unwrap_or("")),
+            })
+            .collect();
+        let warning_open = self.is_warning_open_for(&ch.login, &ch.about);
+        let warning_labels: Vec<SharedString> = if warning_open {
+            ch.about
+                .content_labels
+                .iter()
+                .map(|l| SharedString::from(localize_content_label_sv(l).as_str()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        tc.set_team_name(SharedString::from(ch.about.team_name.as_str()));
+        tc.set_team_slug(SharedString::from(ch.about.team_slug.as_str()));
+        tc.set_social_links(ModelRc::from(Rc::new(VecModel::from(socials))));
+        tc.set_panels(ModelRc::from(Rc::new(VecModel::from(panels))));
+        tc.set_content_warning_open(warning_open);
+        tc.set_content_warning_labels(ModelRc::from(Rc::new(VecModel::from(warning_labels))));
     }
 
     /// Shows the browse tab. `switched` is set when the lists showed something else before.
@@ -5245,6 +5355,70 @@ impl TwitchController {
         })
     }
 
+    fn spawn_channel_about_fetch(
+        &self,
+        client: TwitchClient,
+        tab_id: i32,
+        generation: u64,
+        login: String,
+    ) {
+        let bg = self.bg_sender();
+        Self::spawn_worker("sb-twitch-about", move || {
+            let result = client.channel_about(&login).map(Box::new);
+            bg(TwitchEvent::ChannelAboutLoaded {
+                tab_id,
+                generation,
+                result,
+            });
+        });
+    }
+
+    fn handle_channel_about_loaded(
+        &self,
+        tab_id: i32,
+        generation: u64,
+        result: Result<Box<ChannelAbout>, TwitchError>,
+        parent_hwnd: Option<isize>,
+    ) {
+        let Ok(about) = result else {
+            return;
+        };
+        let is_active = self.active_tab_id.get() == Some(tab_id);
+        let should_pause = {
+            let mut channels = self.channels.borrow_mut();
+            let Some(ch) = channels.get_mut(&tab_id) else {
+                return;
+            };
+            if ch.generation != generation {
+                return;
+            }
+            let warn = self.is_warning_open_for(&ch.login, &about);
+            ch.about = *about;
+            if warn && !ch.paused {
+                ch.paused = true;
+                ch.warning_paused_player = true;
+                true
+            } else {
+                false
+            }
+        };
+        if should_pause && let Some(player) = self.players.borrow().get(&tab_id).cloned() {
+            let _ = player.set_paused(true);
+        }
+        if is_active {
+            if let Some(ui) = self.ui.upgrade() {
+                let tc = ui.global::<TwitchChannel>();
+                self.sync_channel_about_ui(tab_id, &tc);
+                if should_pause {
+                    tc.set_paused(true);
+                }
+            }
+            if should_pause {
+                self.sync_active_mpv_bounds(parent_hwnd, true);
+            }
+        }
+    }
+
     fn spawn_chat_cards_fetch(
         &self,
         client: TwitchClient,
@@ -5714,6 +5888,20 @@ fn formatted_modes_at(ch: &mut ChannelTabState, now: i64) -> String {
 
 fn formatted_modes_now(ch: &mut ChannelTabState) -> String {
     formatted_modes_at(ch, now_unix_secs())
+}
+
+fn localize_content_label_sv(label: &ContentLabel) -> String {
+    match label.id.as_str() {
+        "ViolentGraphic" => "Våldsamt och grafiskt innehåll".to_string(),
+        "MatureGame" => "Spel för vuxen publik".to_string(),
+        "ProfanityVulgarity" => "Grovt språk och svordomar".to_string(),
+        "SexualThemes" => "Sexuella teman".to_string(),
+        "DrugsIntoxication" => "Droger, berusning eller tobak".to_string(),
+        "Gambling" => "Hasardspel".to_string(),
+        "DebatedSocialIssuesAndPolitics" => "Politik och känsliga samhällsfrågor".to_string(),
+        _ if !label.name.is_empty() => label.name.clone(),
+        _ => label.id.clone(),
+    }
 }
 
 fn sanitize_twitch_action_url(raw: &str) -> Option<String> {
@@ -6451,5 +6639,37 @@ mod tests {
         assert_eq!(sanitize_twitch_action_url("http://www.twitch.tv/subs/demo"), None);
         assert_eq!(sanitize_twitch_action_url("javascript:alert(1)"), None);
         assert_eq!(sanitize_twitch_action_url("https://evil.com/a b"), None);
+    }
+
+    #[test]
+    fn localize_content_label_maps_known_ids_and_falls_back() {
+        assert_eq!(
+            localize_content_label_sv(&ContentLabel {
+                id: "MatureGame".into(),
+                name: "Mature-Rated Game".into(),
+            }),
+            "Spel för vuxen publik"
+        );
+        assert_eq!(
+            localize_content_label_sv(&ContentLabel {
+                id: "DebatedSocialIssuesAndPolitics".into(),
+                name: "Politics".into(),
+            }),
+            "Politik och känsliga samhällsfrågor"
+        );
+        assert_eq!(
+            localize_content_label_sv(&ContentLabel {
+                id: "CustomId".into(),
+                name: "Custom Label".into(),
+            }),
+            "Custom Label"
+        );
+        assert_eq!(
+            localize_content_label_sv(&ContentLabel {
+                id: "OnlyId".into(),
+                name: String::new(),
+            }),
+            "OnlyId"
+        );
     }
 }

@@ -79,6 +79,17 @@ export struct QualityOption {
     name: string,
 }
 
+export struct ChannelSocialLink {
+    title: string,
+    url: string,
+}
+
+export struct ChannelPanelItem {
+    title: string,
+    description: string,
+    link-url: string,
+}
+
 export struct StreamCardInfo {
     login: string,
     name: string,
@@ -234,6 +245,12 @@ export global TwitchChannel {
     in property <string> login: "";
     in property <string> followers: "";
     in property <string> description: "";
+    in property <string> team-name: "";
+    in property <string> team-slug: "";
+    in property <[ChannelSocialLink]> social-links: [];
+    in property <[ChannelPanelItem]> panels: [];
+    in property <bool> content-warning-open: false;
+    in property <[string]> content-warning-labels: [];
     in property <[string]> tags: [];
     in property <bool> partner: false;
     in property <bool> following: false;
@@ -283,6 +300,8 @@ export global TwitchChannel {
     callback request-emote-preview(string);
     callback dismiss-chat-card(string);
     callback open-web-url(string);
+    callback acknowledge-content-warning();
+    callback leave-content-warning();
 
     // Internal helpers used by TwitchChannelPage / TwitchChat to keep `out` properties read-only from Rust.
     // A wheel step over the page or the video; positive is up, as in PointerScrollEvent.
