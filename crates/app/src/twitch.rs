@@ -320,6 +320,9 @@ pub enum TwitchAction {
         url: String,
     },
     OpenExternalWeb(String),
+    PopoutPlayer {
+        url: String,
+    },
     ToggleFullscreen,
     /// A claim waits for a `Client-Integrity` token.
     NeedIntegrity {
@@ -378,6 +381,7 @@ struct ChannelTabState {
     page_scroll: f32,
     qualities: Vec<Quality>,
     selected_quality_id: String,
+    auto_quality: bool,
     paused: bool,
     pub muted: bool,
     vid_enabled: bool,
@@ -464,6 +468,7 @@ impl ChannelTabState {
             page_scroll: 0.0,
             qualities: Vec::new(),
             selected_quality_id: String::new(),
+            auto_quality: true,
             paused: false,
             muted: false,
             vid_enabled: true,
@@ -847,6 +852,8 @@ pub struct TwitchController {
     active_tab_id: Cell<Option<i32>>,
     last_mpv_bounds: Cell<Option<(PhysicalBounds, i32)>>,
     fullscreen_active: Cell<bool>,
+    low_latency: Cell<bool>,
+    show_stats: Cell<bool>,
     acknowledged_warnings: RefCell<HashSet<String>>,
 
     // For the account: the images it shows, and whom to tell when new ones have arrived.
@@ -915,6 +922,8 @@ impl TwitchController {
             active_tab_id: Cell::new(None),
             last_mpv_bounds: Cell::new(None),
             fullscreen_active: Cell::new(false),
+            low_latency: Cell::new(true),
+            show_stats: Cell::new(false),
             acknowledged_warnings: RefCell::new(HashSet::new()),
             account_images: RefCell::new(HashSet::new()),
             account_image_sink: RefCell::new(None),
@@ -2169,6 +2178,12 @@ impl TwitchController {
             tc.set_uptime_chars(uptime_chars_model(&uptime));
         }
 
+        if self.show_stats.get()
+            && let Some(aid) = active_id
+        {
+            self.sync_overlay(aid);
+        }
+
         let client = self.client.borrow().clone();
         if let Some(client) = client {
             for (tab_id, generation, login, sim_fail) in due_playback_retries {
@@ -2534,14 +2549,22 @@ impl TwitchController {
         let Some(tab_id) = self.active_tab_id.get() else {
             return Vec::new();
         };
+        let is_auto = id_or_name.eq_ignore_ascii_case("auto");
+        let video_phys_h = self.current_video_physical_height(parent_hwnd);
         let (chosen, ch_muted) = {
             let mut channels = self.channels.borrow_mut();
             let Some(ch) = channels.get_mut(&tab_id) else {
                 return Vec::new();
             };
-            let Some(q) = match_preferred_quality(&ch.qualities, id_or_name).cloned() else {
+            let picked = if is_auto {
+                pick_quality(&ch.qualities, None, video_phys_h).cloned()
+            } else {
+                match_preferred_quality(&ch.qualities, id_or_name).cloned()
+            };
+            let Some(q) = picked else {
                 return Vec::new();
             };
+            ch.auto_quality = is_auto;
             ch.selected_quality_id = q.id.clone();
             ch.paused = false;
             ch.retry.reset();
@@ -2551,7 +2574,13 @@ impl TwitchController {
             (q, ch.muted)
         };
 
-        self.mutate_settings(|s| s.preferred_quality = Some(chosen.id.clone()));
+        self.mutate_settings(|s| {
+            s.preferred_quality = if is_auto {
+                None
+            } else {
+                Some(chosen.id.clone())
+            };
+        });
 
         if let Some(ui) = self.ui.upgrade() {
             let tc = ui.global::<TwitchChannel>();
@@ -2844,6 +2873,54 @@ impl TwitchController {
             OverlayAction::ToggleMute => self.handle_toggle_mute(),
             OverlayAction::SetVolume(vol) => self.handle_set_volume(vol),
             OverlayAction::SelectQuality(id) => self.handle_select_quality(&id, parent_hwnd),
+            OverlayAction::ToggleLowLatency => {
+                let next = !self.low_latency.get();
+                self.low_latency.set(next);
+                if let Some(tab_id) = self.active_tab_id.get() {
+                    if let Some(player) = self.players.borrow().get(&tab_id).cloned() {
+                        player.set_low_latency(next);
+                    }
+                    self.sync_overlay(tab_id);
+                }
+                Vec::new()
+            }
+            OverlayAction::ToggleVideoStats => {
+                let next = !self.show_stats.get();
+                self.show_stats.set(next);
+                if let Some(tab_id) = self.active_tab_id.get() {
+                    self.sync_overlay(tab_id);
+                }
+                Vec::new()
+            }
+            OverlayAction::PopoutPlayer => {
+                let Some(tab_id) = self.active_tab_id.get() else {
+                    return Vec::new();
+                };
+                let pop = {
+                    let mut channels = self.channels.borrow_mut();
+                    let Some(ch) = channels.get_mut(&tab_id) else {
+                        return Vec::new();
+                    };
+                    ch.paused = true;
+                    let url = ch
+                        .current_quality()
+                        .map(|q| format!("simple://video?{}", q.url))
+                        .unwrap_or_else(|| {
+                            sb_twitch::canonical_url(&TwitchRoute::Channel(ch.login.clone()))
+                        });
+                    (url, ch.display_name.clone())
+                };
+                if let Some(player) = self.players.borrow().get(&tab_id).cloned() {
+                    let _ = player.set_paused(true);
+                }
+                if let Some(ui) = self.ui.upgrade() {
+                    ui.global::<TwitchChannel>().set_paused(true);
+                }
+                self.sync_overlay(tab_id);
+                vec![TwitchAction::PopoutPlayer {
+                    url: pop.0,
+                }]
+            }
             OverlayAction::ToggleFullscreen => vec![TwitchAction::ToggleFullscreen],
             OverlayAction::ToggleTheater => self.toggle_theater(),
             // The menu lives in the overlay itself.
@@ -2863,6 +2940,13 @@ impl TwitchController {
         let Some(player) = self.players.borrow().get(&tab_id).cloned() else {
             return;
         };
+        let show_stats = self.show_stats.get();
+        let low_latency = self.low_latency.get();
+        let video_stats = if show_stats {
+            Some(player.video_stats())
+        } else {
+            None
+        };
         let settings = self.current_settings();
         let state = {
             let channels = self.channels.borrow();
@@ -2880,6 +2964,10 @@ impl TwitchController {
                     .map(|q| (q.id.clone(), quality_label(&ch.qualities, q)))
                     .collect(),
                 quality_id: ch.selected_quality_id.clone(),
+                auto_quality: ch.auto_quality,
+                low_latency,
+                show_stats,
+                video_stats,
                 fullscreen: self.fullscreen_active.get(),
                 theater: ch.theater,
                 live,

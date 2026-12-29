@@ -1657,6 +1657,42 @@ impl MpvPlayer {
         ))
     }
 
+    /// Reads already-observed mpv properties for the in-player video statistics HUD.
+    pub fn video_stats(&self) -> crate::player_overlay::VideoStats {
+        self.pump_events();
+        let resolution = match (self.value("video-params/w"), self.value("video-params/h")) {
+            (Some(w), Some(h)) => format!("{w}×{h}"),
+            _ => "-".to_string(),
+        };
+        let codec = self.value("video-codec").unwrap_or_else(|| "-".to_string());
+        let hwdec = self
+            .value("hwdec-current")
+            .unwrap_or_else(|| "no".to_string());
+        let buffer_secs = self
+            .value("demuxer-cache-duration")
+            .and_then(|s| s.parse::<f64>().ok())
+            .map(|v| format!("{v:.1} s"))
+            .unwrap_or_else(|| "-".to_string());
+        let dropped_frames = self
+            .value("frame-drop-count")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        crate::player_overlay::VideoStats {
+            resolution,
+            codec,
+            hwdec,
+            buffer_secs,
+            dropped_frames,
+        }
+    }
+
+    /// Tunes mpv's cache target for low-latency live playback versus smoother buffering.
+    pub fn set_low_latency(&self, enabled: bool) {
+        let _ = self
+            .core
+            .command_async(&["set", "cache-secs", if enabled { "1.5" } else { "6.0" }]);
+    }
+
     /// The playback status as of the latest events. Never waits for the mpv core.
     pub fn poll_state(&self) -> MpvPlaybackState {
         self.pump_events();

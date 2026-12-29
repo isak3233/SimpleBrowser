@@ -1072,7 +1072,7 @@ pub fn open_browser_window(
     shared: &Rc<SharedApp>,
     placement: MainWindowPlacement,
     is_initial: bool,
-) {
+) -> Rc<crate::app::AppController> {
     let _guard = PendingMainWindowGuard::enter(placement);
     let ui = MainWindow::new().expect("Failed to create MainWindow");
     if shared.is_read_only() {
@@ -1420,7 +1420,7 @@ pub fn open_browser_window(
 
     if let Err(err) = ui.show() {
         eprintln!("Failed to show MainWindow: {err}");
-        return;
+        return controller;
     }
 
     // Extract Win32 HWND synchronously if winit already created the window (true for windows
@@ -1507,8 +1507,8 @@ pub fn open_browser_window(
         .expect("Failed to spawn Slint window setup task");
     }
 
-    // Registry in SharedApp is the sole strong owner of AppController from now on.
-    drop(controller);
+    // Registry in SharedApp is the sole strong owner of AppController once callers drop this.
+    controller
 }
 
 fn main() {

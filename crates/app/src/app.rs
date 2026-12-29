@@ -2975,6 +2975,24 @@ impl AppController {
                         self.navigate_tab_to_web(new_id, url, true, force_twitch_web);
                     }
                 }
+                TwitchAction::PopoutPlayer { url } => {
+                    if need_sync {
+                        self.sync_ui(false);
+                        need_sync = false;
+                    }
+                    let (pos, _) = self.new_window_placement();
+                    let pop_win = crate::open_browser_window(
+                        &self.shared,
+                        crate::MainWindowPlacement {
+                            pos,
+                            size: Some((800, 500)),
+                            no_activate: self.shared.cfg.no_activate,
+                            cloaked: false,
+                        },
+                        false,
+                    );
+                    pop_win.cmd_navigate(&url);
+                }
                 TwitchAction::ToggleFullscreen => {
                     if need_sync {
                         self.sync_ui(false);

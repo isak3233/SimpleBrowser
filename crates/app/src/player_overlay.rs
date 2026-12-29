@@ -21,6 +21,49 @@ const MAX_VIEWERS_CHARS: usize = 32;
 const MAX_QUALITY_LABEL_CHARS: usize = 32;
 const MAX_QUALITY_ITEMS: usize = 16;
 
+/// Compact playback telemetry shown in the video statistics HUD.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VideoStats {
+    pub resolution: String,
+    pub codec: String,
+    pub hwdec: String,
+    pub buffer_secs: String,
+    pub dropped_frames: u64,
+}
+
+/// Active submenu inside the player's settings popup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsView {
+    #[default]
+    Root,
+    Quality,
+    Advanced,
+    Shortcuts,
+}
+
+/// Action triggered by clicking a row inside the settings popup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsRowAction {
+    OpenQuality,
+    OpenAdvanced,
+    OpenShortcuts,
+    PopoutPlayer,
+    SelectQuality(String),
+    ToggleLowLatency,
+    ToggleVideoStats,
+    InfoOnly,
+}
+
+/// One laid-out row inside the settings popup.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SettingsMenuRow {
+    pub rect: Rect,
+    pub label: String,
+    pub value: String,
+    pub checked: bool,
+    pub action: SettingsRowAction,
+}
+
 /// State pushed from the browser / Twitch controller into the player's OSD overlay.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OverlayState {
@@ -29,6 +72,10 @@ pub struct OverlayState {
     pub volume: f32,
     pub qualities: Vec<(String, String)>,
     pub quality_id: String,
+    pub auto_quality: bool,
+    pub low_latency: bool,
+    pub show_stats: bool,
+    pub video_stats: Option<VideoStats>,
     pub fullscreen: bool,
     pub theater: bool,
     pub live: bool,
@@ -45,6 +92,10 @@ impl Default for OverlayState {
             volume: 1.0,
             qualities: Vec::new(),
             quality_id: String::new(),
+            auto_quality: true,
+            low_latency: true,
+            show_stats: false,
+            video_stats: None,
             fullscreen: false,
             theater: false,
             live: false,
@@ -62,6 +113,9 @@ pub enum OverlayAction {
     ToggleMute,
     SetVolume(f32),
     SelectQuality(String),
+    ToggleLowLatency,
+    ToggleVideoStats,
+    PopoutPlayer,
     ToggleFullscreen,
     ToggleTheater,
     OpenQualityMenu(bool),
@@ -162,7 +216,8 @@ pub enum HitTarget {
     Settings,
     Theater,
     Fullscreen,
-    QualityItem(usize),
+    SettingsHeader,
+    SettingsRow(usize),
     QualityMenuBackdrop,
     CenterPlay,
 }
@@ -199,9 +254,11 @@ pub struct OverlayLayout {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct QualityMenuLayout {
+    pub view: SettingsView,
     pub panel: Rect,
     pub header: Rect,
-    pub items: Vec<(usize, Rect)>, // (index in state.qualities, item rect)
+    pub header_back: bool,
+    pub rows: Vec<SettingsMenuRow>,
 }
 
 impl OverlayLayout {
@@ -211,6 +268,24 @@ impl OverlayLayout {
         controls_visible: bool,
         volume_expanded: bool,
         quality_menu_open: bool,
+    ) -> Self {
+        Self::compute_view(
+            viewport,
+            state,
+            controls_visible,
+            volume_expanded,
+            quality_menu_open,
+            SettingsView::Root,
+        )
+    }
+
+    pub fn compute_view(
+        viewport: OverlayViewport,
+        state: &OverlayState,
+        controls_visible: bool,
+        volume_expanded: bool,
+        quality_menu_open: bool,
+        settings_view: SettingsView,
     ) -> Self {
         let scale = viewport.clamped_scale();
         let vw = viewport.width.max(0) as f32;
@@ -278,7 +353,7 @@ impl OverlayLayout {
         // Responsive visibility rules for small windows (>= 300 logical px hides least important).
         let show_fullscreen = logical_w >= 90.0;
         let show_theater = !state.fullscreen && logical_w >= 360.0;
-        let show_settings = !state.qualities.is_empty() && logical_w >= 210.0;
+        let show_settings = logical_w >= 210.0;
         let show_volume = logical_w >= 160.0;
         let slider_logical_w = if logical_w >= 460.0 {
             84.0
@@ -400,23 +475,127 @@ impl OverlayLayout {
             }
         }
 
-        // Quality menu popup anchored above the settings cog.
-        if quality_menu_open
-            && let Some(cog) = layout.settings
-            && !state.qualities.is_empty()
-        {
+        // Settings / quality menu popup anchored above the settings cog.
+        if quality_menu_open && let Some(cog) = layout.settings {
             let margin = px(8.0);
             let header_h = px(28.0);
             let row_h = px(28.0);
             let pad_v = px(4.0);
             let avail_h = (bar_y - margin * 2.0).max(0.0);
             let max_rows = (((avail_h - header_h - pad_v * 2.0) / row_h).floor() as usize)
-                .min(MAX_QUALITY_ITEMS)
-                .min(state.qualities.len());
+                .min(MAX_QUALITY_ITEMS);
 
-            if max_rows > 0 {
-                let panel_w = px(188.0).min((vw - margin * 2.0).max(px(120.0)).min(vw));
-                let panel_h = header_h + pad_v * 2.0 + row_h * (max_rows as f32);
+            let current_q_label = if state.auto_quality {
+                "Automatisk".to_string()
+            } else {
+                state
+                    .qualities
+                    .iter()
+                    .find(|(id, _)| *id == state.quality_id)
+                    .map(|(id, raw)| display_quality_label(id, raw))
+                    .unwrap_or_else(|| "Automatisk".to_string())
+            };
+
+            type RawMenuRow = (String, String, bool, SettingsRowAction);
+            let (panel_logical_w, header_back, raw_rows): (f32, bool, Vec<RawMenuRow>) =
+                match settings_view {
+                SettingsView::Root => (
+                    224.0,
+                    false,
+                    vec![
+                        (
+                            "Kvalitet".into(),
+                            current_q_label,
+                            false,
+                            SettingsRowAction::OpenQuality,
+                        ),
+                        (
+                            "Avancerat".into(),
+                            "›".into(),
+                            false,
+                            SettingsRowAction::OpenAdvanced,
+                        ),
+                        (
+                            "Kortkommandon".into(),
+                            "›".into(),
+                            false,
+                            SettingsRowAction::OpenShortcuts,
+                        ),
+                        (
+                            "Pop-out-spelare".into(),
+                            String::new(),
+                            false,
+                            SettingsRowAction::PopoutPlayer,
+                        ),
+                    ],
+                ),
+                SettingsView::Quality => {
+                    let mut rows = vec![(
+                        "Automatisk".to_string(),
+                        String::new(),
+                        state.auto_quality,
+                        SettingsRowAction::SelectQuality("auto".into()),
+                    )];
+                    let mut non_auto: Vec<(String, String)> = state
+                        .qualities
+                        .iter()
+                        .filter(|(id, _)| !id.eq_ignore_ascii_case("auto"))
+                        .cloned()
+                        .collect();
+                    if max_rows > 1 && non_auto.len() > max_rows - 1 {
+                        let idxs = select_visible_quality_indices(
+                            &non_auto,
+                            &state.quality_id,
+                            max_rows - 1,
+                        );
+                        non_auto = idxs
+                            .into_iter()
+                            .filter_map(|i| non_auto.get(i).cloned())
+                            .collect();
+                    }
+                    for (id, raw) in non_auto {
+                        let label = display_quality_label(&id, &raw);
+                        let checked = !state.auto_quality && id == state.quality_id;
+                        rows.push((label, String::new(), checked, SettingsRowAction::SelectQuality(id)));
+                    }
+                    (208.0, true, rows)
+                }
+                SettingsView::Advanced => (
+                    224.0,
+                    true,
+                    vec![
+                        (
+                            "Låg latens".into(),
+                            if state.low_latency { "På" } else { "Av" }.into(),
+                            state.low_latency,
+                            SettingsRowAction::ToggleLowLatency,
+                        ),
+                        (
+                            "Videostatistik".into(),
+                            if state.show_stats { "På" } else { "Av" }.into(),
+                            state.show_stats,
+                            SettingsRowAction::ToggleVideoStats,
+                        ),
+                    ],
+                ),
+                SettingsView::Shortcuts => (
+                    246.0,
+                    true,
+                    vec![
+                        ("Spela / Pausa".into(), "Mellanslag".into(), false, SettingsRowAction::InfoOnly),
+                        ("Ljud på / av".into(), "M".into(), false, SettingsRowAction::InfoOnly),
+                        ("Helskärm".into(), "F".into(), false, SettingsRowAction::InfoOnly),
+                        ("Teaterläge".into(), "Alt+T".into(), false, SettingsRowAction::InfoOnly),
+                        ("Avsluta läge".into(), "Esc".into(), false, SettingsRowAction::InfoOnly),
+                        ("Volym".into(), "Mushjul".into(), false, SettingsRowAction::InfoOnly),
+                    ],
+                ),
+            };
+
+            let row_count = raw_rows.len().min(max_rows);
+            if row_count > 0 {
+                let panel_w = px(panel_logical_w).min((vw - margin * 2.0).max(px(120.0)).min(vw));
+                let panel_h = header_h + pad_v * 2.0 + row_h * (row_count as f32);
                 let panel_x = (cog.right() - panel_w)
                     .clamp(
                         margin.min((vw - panel_w).max(0.0)),
@@ -429,21 +608,28 @@ impl OverlayLayout {
                 let panel = Rect::new(panel_x, panel_y, panel_w.min(vw), panel_h.min(bar_y));
                 let header = Rect::new(panel.x, panel.y, panel.w, header_h.min(panel.h));
 
-                // Ensure the currently selected quality stays in the visible slice if capped.
-                let indices =
-                    select_visible_quality_indices(&state.qualities, &state.quality_id, max_rows);
-                let mut items = Vec::with_capacity(indices.len());
-                for (slot, orig_idx) in indices.into_iter().enumerate() {
+                let mut rows = Vec::with_capacity(row_count);
+                for (slot, (label, value, checked, action)) in
+                    raw_rows.into_iter().take(row_count).enumerate()
+                {
                     let iy = panel.y + header_h + pad_v + (slot as f32) * row_h;
                     if iy + row_h <= panel.bottom() + 0.5 {
-                        items.push((orig_idx, Rect::new(panel.x, iy, panel.w, row_h)));
+                        rows.push(SettingsMenuRow {
+                            rect: Rect::new(panel.x, iy, panel.w, row_h),
+                            label,
+                            value,
+                            checked,
+                            action,
+                        });
                     }
                 }
 
                 layout.quality_menu = Some(QualityMenuLayout {
+                    view: settings_view,
                     panel,
                     header,
-                    items,
+                    header_back,
+                    rows,
                 });
             }
         }
@@ -461,9 +647,16 @@ impl OverlayLayout {
     /// Hit-tests physical client coordinates `(px, py)`.
     pub fn hit_test(&self, px: f32, py: f32) -> Option<HitTarget> {
         if let Some(qm) = &self.quality_menu {
-            for &(idx, rect) in &qm.items {
-                if rect.contains(px, py) {
-                    return Some(HitTarget::QualityItem(idx));
+            if qm.header_back && qm.header.contains(px, py) {
+                return Some(HitTarget::SettingsHeader);
+            }
+            for (idx, row) in qm.rows.iter().enumerate() {
+                if row.rect.contains(px, py) {
+                    return Some(if row.action == SettingsRowAction::InfoOnly {
+                        HitTarget::QualityMenuBackdrop
+                    } else {
+                        HitTarget::SettingsRow(idx)
+                    });
                 }
             }
             if qm.panel.contains(px, py) {
@@ -542,8 +735,8 @@ impl OverlayLayout {
             out.push(r);
         }
         if let Some(qm) = &self.quality_menu {
-            for &(_, r) in &qm.items {
-                out.push(r);
+            for row in &qm.rows {
+                out.push(row.rect);
             }
         }
         out
@@ -647,6 +840,7 @@ pub struct OverlayController {
     volume_expanded: bool,
     dragging_volume: bool,
     quality_menu_open: bool,
+    settings_view: SettingsView,
     cursor_hidden: bool,
     /// The latest press picked a quality, so the menu under it is gone.
     picked_quality: bool,
@@ -667,6 +861,7 @@ impl OverlayController {
             volume_expanded: false,
             dragging_volume: false,
             quality_menu_open: false,
+            settings_view: SettingsView::Root,
             cursor_hidden: false,
             picked_quality: false,
             last_mouse_pos: None,
@@ -714,12 +909,13 @@ impl OverlayController {
     }
 
     pub fn layout(&self) -> OverlayLayout {
-        OverlayLayout::compute(
+        OverlayLayout::compute_view(
             self.viewport,
             &self.state,
             self.controls_visible,
             self.volume_expanded || self.dragging_volume,
             self.quality_menu_open,
+            self.settings_view,
         )
     }
 
@@ -807,10 +1003,10 @@ impl OverlayController {
         }
         // Item indices refer to the old list.
         if self.state.qualities != state.qualities {
-            if matches!(self.hover_target, Some(HitTarget::QualityItem(_))) {
+            if matches!(self.hover_target, Some(HitTarget::SettingsRow(_))) {
                 self.hover_target = None;
             }
-            if matches!(self.pressed_target, Some(HitTarget::QualityItem(_))) {
+            if matches!(self.pressed_target, Some(HitTarget::SettingsRow(_))) {
                 self.pressed_target = None;
             }
         }
@@ -818,10 +1014,6 @@ impl OverlayController {
 
         if exited_fullscreen && self.cursor_hidden {
             self.cursor_hidden = false;
-        }
-        if self.state.qualities.is_empty() && self.quality_menu_open {
-            self.quality_menu_open = false;
-            out.actions.push(OverlayAction::OpenQualityMenu(false));
         }
 
         if !self.enabled || !self.window_visible {
@@ -902,7 +1094,11 @@ impl OverlayController {
         // keep volume collapsed.
         if matches!(
             self.hover_target,
-            Some(HitTarget::QualityItem(_) | HitTarget::QualityMenuBackdrop)
+            Some(
+                HitTarget::SettingsHeader
+                    | HitTarget::SettingsRow(_)
+                    | HitTarget::QualityMenuBackdrop
+            )
         ) {
             self.volume_expanded = false;
         }
@@ -962,7 +1158,8 @@ impl OverlayController {
             && !matches!(
                 layout.hit_test(px, py),
                 Some(
-                    HitTarget::QualityItem(_)
+                    HitTarget::SettingsHeader
+                        | HitTarget::SettingsRow(_)
                         | HitTarget::QualityMenuBackdrop
                         | HitTarget::VolumeButton
                 )
@@ -979,13 +1176,15 @@ impl OverlayController {
             && !matches!(
                 target,
                 Some(
-                    HitTarget::QualityItem(_)
+                    HitTarget::SettingsHeader
+                        | HitTarget::SettingsRow(_)
                         | HitTarget::QualityMenuBackdrop
                         | HitTarget::Settings
                 )
             )
         {
             self.quality_menu_open = false;
+            self.settings_view = SettingsView::Root;
             out.actions.push(OverlayAction::OpenQualityMenu(false));
         }
 
@@ -1105,7 +1304,11 @@ impl OverlayController {
             && layout.is_in_volume_hover_zone(px, py)
             && !matches!(
                 target,
-                Some(HitTarget::QualityItem(_) | HitTarget::QualityMenuBackdrop)
+                Some(
+                    HitTarget::SettingsHeader
+                        | HitTarget::SettingsRow(_)
+                        | HitTarget::QualityMenuBackdrop
+                )
             );
         if target.is_some() || in_unexpanded_vol_slot {
             // Double-clicking a button/slider/menu item acts like a second click, never fullscreen.
@@ -1248,6 +1451,7 @@ impl OverlayController {
             HitTarget::VolumeSlider | HitTarget::QualityMenuBackdrop => {}
             HitTarget::Settings => {
                 self.quality_menu_open = !self.quality_menu_open;
+                self.settings_view = SettingsView::Root;
                 if self.quality_menu_open {
                     self.volume_expanded = false;
                 }
@@ -1256,6 +1460,7 @@ impl OverlayController {
             HitTarget::Theater => {
                 if self.quality_menu_open {
                     self.quality_menu_open = false;
+                    self.settings_view = SettingsView::Root;
                     actions.push(OverlayAction::OpenQualityMenu(false));
                 }
                 actions.push(OverlayAction::ToggleTheater);
@@ -1263,17 +1468,57 @@ impl OverlayController {
             HitTarget::Fullscreen => {
                 if self.quality_menu_open {
                     self.quality_menu_open = false;
+                    self.settings_view = SettingsView::Root;
                     actions.push(OverlayAction::OpenQualityMenu(false));
                 }
                 actions.push(OverlayAction::ToggleFullscreen);
             }
-            HitTarget::QualityItem(idx) => {
-                if let Some((id, _)) = self.state.qualities.get(idx).cloned() {
-                    self.state.quality_id = id.clone();
-                    self.quality_menu_open = false;
-                    self.picked_quality = true;
-                    actions.push(OverlayAction::SelectQuality(id));
-                    actions.push(OverlayAction::OpenQualityMenu(false));
+            HitTarget::SettingsHeader => {
+                self.settings_view = SettingsView::Root;
+            }
+            HitTarget::SettingsRow(idx) => {
+                let action = self
+                    .layout()
+                    .quality_menu
+                    .and_then(|qm| qm.rows.get(idx).map(|r| r.action.clone()));
+                if let Some(action) = action {
+                    match action {
+                        SettingsRowAction::OpenQuality => {
+                            self.settings_view = SettingsView::Quality;
+                        }
+                        SettingsRowAction::OpenAdvanced => {
+                            self.settings_view = SettingsView::Advanced;
+                        }
+                        SettingsRowAction::OpenShortcuts => {
+                            self.settings_view = SettingsView::Shortcuts;
+                        }
+                        SettingsRowAction::PopoutPlayer => {
+                            self.quality_menu_open = false;
+                            self.settings_view = SettingsView::Root;
+                            actions.push(OverlayAction::OpenQualityMenu(false));
+                            actions.push(OverlayAction::PopoutPlayer);
+                        }
+                        SettingsRowAction::SelectQuality(id) => {
+                            self.state.auto_quality = id.eq_ignore_ascii_case("auto");
+                            if !self.state.auto_quality {
+                                self.state.quality_id = id.clone();
+                            }
+                            self.quality_menu_open = false;
+                            self.settings_view = SettingsView::Root;
+                            self.picked_quality = true;
+                            actions.push(OverlayAction::SelectQuality(id));
+                            actions.push(OverlayAction::OpenQualityMenu(false));
+                        }
+                        SettingsRowAction::ToggleLowLatency => {
+                            self.state.low_latency = !self.state.low_latency;
+                            actions.push(OverlayAction::ToggleLowLatency);
+                        }
+                        SettingsRowAction::ToggleVideoStats => {
+                            self.state.show_stats = !self.state.show_stats;
+                            actions.push(OverlayAction::ToggleVideoStats);
+                        }
+                        SettingsRowAction::InfoOnly => {}
+                    }
                 }
             }
         }
@@ -2179,6 +2424,58 @@ pub fn render_ass_overlay(
         );
     }
 
+    // 2b. Video statistics HUD (stays visible even when controls auto-hide).
+    if state.show_stats {
+        let vw = layout.viewport.width.max(0) as f32;
+        let vh = layout.viewport.height.max(0) as f32;
+        if vw >= 260.0 * scale && vh >= 150.0 * scale {
+            let hud_x = (12.0 * scale).round();
+            let hud_y = if layout.controls_visible {
+                (44.0 * scale).round()
+            } else {
+                (12.0 * scale).round()
+            };
+            let hud_w = (224.0 * scale).round().min((vw - hud_x * 2.0).max(160.0));
+            let hud_h = (116.0 * scale).round();
+            let hud = Rect::new(hud_x, hud_y, hud_w, hud_h);
+            emit_rounded_rect(&mut out, hud, 6.0 * scale, COL_SURFACE, 0x24);
+            let pad_x = (10.0 * scale).round();
+            let line_h = (16.5 * scale).round();
+            let stats = state.video_stats.as_ref();
+            let res = stats.map(|s| s.resolution.as_str()).unwrap_or("-");
+            let codec = stats.map(|s| s.codec.as_str()).unwrap_or("-");
+            let hwdec = stats.map(|s| s.hwdec.as_str()).unwrap_or("no");
+            let buf = stats.map(|s| s.buffer_secs.as_str()).unwrap_or("-");
+            let drops = stats.map(|s| s.dropped_frames).unwrap_or(0);
+            let ll = if state.low_latency { "På" } else { "Av" };
+            let lines = [
+                ("Videostatistik".to_string(), true, COL_ACCENT_BRIGHT),
+                (format!("Upplösning: {res}"), false, COL_WHITE),
+                (format!("Kodek: {codec} ({hwdec})"), false, COL_WHITE),
+                (format!("Buffert / latens: {buf}"), false, COL_WHITE),
+                (format!("Tappade rutor: {drops}"), false, COL_WHITE),
+                (format!("Låg latens: {ll}"), false, COL_WHITE),
+            ];
+            for (i, (text, bold, col)) in lines.iter().enumerate() {
+                let escaped = escape_ass_text(text, 64);
+                let ly = hud.y + (10.0 * scale).round() + (i as f32) * line_h + line_h * 0.5;
+                emit_text(
+                    &mut out,
+                    4,
+                    hud.x + pad_x,
+                    ly,
+                    11.5 * scale,
+                    *bold,
+                    *col,
+                    0x00,
+                    false,
+                    Some(hud),
+                    &escaped,
+                );
+            }
+        }
+    }
+
     if !layout.controls_visible {
         return out;
     }
@@ -2397,7 +2694,7 @@ pub fn render_ass_overlay(
         );
     }
 
-    // 5. Quality menu popup (topmost layer).
+    // 5. Settings / quality menu popup (topmost layer).
     if let Some(qm) = &layout.quality_menu {
         // Subtle 1px outer border + surface card.
         let border_w = (1.0 * scale).max(1.0);
@@ -2410,8 +2707,30 @@ pub fn render_ass_overlay(
         emit_rounded_rect(&mut out, outer, 6.0 * scale, COL_BORDER, 0x20);
         emit_rounded_rect(&mut out, qm.panel, 6.0 * scale, COL_SURFACE, 0x10);
 
-        // Header: "Kvalitet" + divider line.
+        // Header + divider line.
         let pad_x = (12.0 * scale).round();
+        let header_hovered = qm.header_back && hover == Some(HitTarget::SettingsHeader);
+        if header_hovered {
+            let inset = (4.0 * scale).round();
+            emit_rounded_rect(
+                &mut out,
+                Rect::new(
+                    qm.header.x + inset,
+                    qm.header.y + (2.0 * scale).round(),
+                    (qm.header.w - inset * 2.0).max(0.0),
+                    (qm.header.h - (4.0 * scale).round()).max(0.0),
+                ),
+                4.0 * scale,
+                COL_WHITE,
+                0xDC,
+            );
+        }
+        let header_title = match qm.view {
+            SettingsView::Root => "Inställningar",
+            SettingsView::Quality => "‹ Kvalitet",
+            SettingsView::Advanced => "‹ Avancerat",
+            SettingsView::Shortcuts => "‹ Kortkommandon",
+        };
         emit_text(
             &mut out,
             4,
@@ -2419,11 +2738,11 @@ pub fn render_ass_overlay(
             qm.header.center_y(),
             12.0 * scale,
             true,
-            COL_SECONDARY,
+            if header_hovered { COL_WHITE } else { COL_SECONDARY },
             0x00,
             false,
             Some(qm.header),
-            "Kvalitet",
+            header_title,
         );
         emit_rect(
             &mut out,
@@ -2437,15 +2756,13 @@ pub fn render_ass_overlay(
             0x60,
         );
 
-        // Quality item rows.
-        let check_w = (22.0 * scale).round();
-        for &(orig_idx, rect) in &qm.items {
-            let Some((id, raw_label)) = state.qualities.get(orig_idx) else {
-                continue;
-            };
-            let is_selected = *id == state.quality_id;
-            let is_hovered = hover == Some(HitTarget::QualityItem(orig_idx));
-            let is_pressed = pressed == Some(HitTarget::QualityItem(orig_idx));
+        let check_w = (20.0 * scale).round();
+        let has_checks = matches!(qm.view, SettingsView::Quality | SettingsView::Advanced);
+        for (idx, row) in qm.rows.iter().enumerate() {
+            let rect = row.rect;
+            let interactive = row.action != SettingsRowAction::InfoOnly;
+            let is_hovered = interactive && hover == Some(HitTarget::SettingsRow(idx));
+            let is_pressed = interactive && pressed == Some(HitTarget::SettingsRow(idx));
 
             if is_pressed || is_hovered {
                 let inset = (4.0 * scale).round();
@@ -2464,7 +2781,7 @@ pub fn render_ass_overlay(
                 );
             }
 
-            if is_selected {
+            if row.checked {
                 let check_box = Rect::new(rect.x + pad_x - 2.0 * scale, rect.y, check_w, rect.h);
                 emit_checkmark_icon(
                     &mut out,
@@ -2474,32 +2791,53 @@ pub fn render_ass_overlay(
                 );
             }
 
-            let label = display_quality_label(id, raw_label);
-            let escaped = escape_ass_text(&label, MAX_QUALITY_LABEL_CHARS);
-            let text_x = rect.x + pad_x + check_w;
-            let text_clip = Rect::new(
+            let text_x = rect.x + pad_x + if has_checks { check_w } else { 0.0 };
+            let right_reserve = if row.value.is_empty() {
+                pad_x
+            } else {
+                pad_x + (row.value.chars().count() as f32 * 6.5 + 10.0) * scale
+            };
+            let label_clip = Rect::new(
                 text_x,
                 rect.y,
-                (rect.right() - text_x - pad_x).max(0.0),
+                (rect.right() - text_x - right_reserve).max(0.0),
                 rect.h,
             );
+            let escaped = escape_ass_text(&row.label, MAX_QUALITY_LABEL_CHARS);
             emit_text(
                 &mut out,
                 4,
                 text_x,
                 rect.center_y(),
-                13.0 * scale,
-                is_selected,
-                if is_selected {
+                12.5 * scale,
+                row.checked && matches!(qm.view, SettingsView::Quality),
+                if row.checked && matches!(qm.view, SettingsView::Quality) {
                     COL_ACCENT_BRIGHT
                 } else {
                     COL_WHITE
                 },
                 0x00,
                 false,
-                Some(text_clip),
+                Some(label_clip),
                 &escaped,
             );
+
+            if !row.value.is_empty() {
+                let val_escaped = escape_ass_text(&row.value, MAX_QUALITY_LABEL_CHARS);
+                emit_text(
+                    &mut out,
+                    6,
+                    rect.right() - pad_x,
+                    rect.center_y(),
+                    12.0 * scale,
+                    false,
+                    COL_SECONDARY,
+                    0x00,
+                    false,
+                    Some(rect),
+                    &val_escaped,
+                );
+            }
         }
     }
 
@@ -2523,6 +2861,10 @@ mod tests {
                 ("360p".into(), "360p".into()),
             ],
             quality_id: "1080p60".into(),
+            auto_quality: false,
+            low_latency: true,
+            show_stats: false,
+            video_stats: None,
             fullscreen: false,
             theater: false,
             live: true,
@@ -2723,15 +3065,21 @@ mod tests {
         let up = ctrl.on_left_up(play_r.center_x(), play_r.center_y());
         assert_eq!(up.actions, vec![OverlayAction::TogglePause]);
 
-        // Open quality menu, pick 720p60, verify menu closes and emits SelectQuality + OpenQualityMenu(false).
+        // Open settings menu -> Kvalitet -> pick 720p60.
         let cog_r = ctrl.layout().settings.unwrap();
         ctrl.on_left_down(cog_r.center_x(), cog_r.center_y());
         let open = ctrl.on_left_up(cog_r.center_x(), cog_r.center_y());
         assert_eq!(open.actions, vec![OverlayAction::OpenQualityMenu(true)]);
         assert_eq!(open.timer, TimerCommand::Stop);
 
+        let root_menu = ctrl.layout().quality_menu.unwrap();
+        assert_eq!(root_menu.view, SettingsView::Root);
+        let q_row = root_menu.rows[0].rect;
+        click(&mut ctrl, q_row);
         let qm = ctrl.layout().quality_menu.unwrap();
-        let item_720 = qm.items[2].1;
+        assert_eq!(qm.view, SettingsView::Quality);
+        assert_eq!(qm.rows[0].label, "Automatisk");
+        let item_720 = qm.rows[2].rect;
         ctrl.on_left_down(item_720.center_x(), item_720.center_y());
         let picked = ctrl.on_left_up(item_720.center_x(), item_720.center_y());
         assert_eq!(
@@ -2883,12 +3231,19 @@ mod tests {
         let mut st = sample_state();
         st.fullscreen = true;
         st.title = "Hostile {\\fs999}Title\n{\\pos(0,0)}Injected\\NLine".into();
-        let layout = OverlayLayout::compute(vp(1280, 720, 1.0), &st, true, true, true);
+        let layout = OverlayLayout::compute_view(
+            vp(1280, 720, 1.0),
+            &st,
+            true,
+            true,
+            true,
+            SettingsView::Quality,
+        );
         let ass = render_ass_overlay(&layout, &st, Some(HitTarget::Settings), None, true);
 
         assert!(ass.contains("\\fnSegoe UI"));
         assert!(ass.contains("Kvalitet"));
-        assert!(ass.contains("Automatiskt"));
+        assert!(ass.contains("Automatisk"));
         assert!(ass.contains("1080p60 (Källa)"));
         assert!(!ass.contains("{\\fs999}"));
         assert!(!ass.contains("{\\pos(0,0)}Injected"));
@@ -3061,10 +3416,70 @@ mod tests {
         );
 
         click(&mut ctrl, cog);
-        let item = ctrl.layout().quality_menu.unwrap().items[0].1;
+        let q_row = ctrl.layout().quality_menu.unwrap().rows[0].rect;
+        click(&mut ctrl, q_row);
+        let item = ctrl.layout().quality_menu.unwrap().rows[0].rect;
         click(&mut ctrl, item);
         let second = ctrl.on_left_double_click(item.center_x(), item.center_y());
         assert!(second.actions.is_empty());
+    }
+
+    #[test]
+    fn extended_settings_submenus_popout_and_stats_hud() {
+        let mut ctrl = playing_controller();
+        let cog = ctrl.layout().settings.unwrap();
+        click(&mut ctrl, cog);
+
+        // Advanced -> toggle low latency & video stats (menu stays open).
+        let adv_row = ctrl.layout().quality_menu.unwrap().rows[1].rect;
+        click(&mut ctrl, adv_row);
+        assert_eq!(ctrl.layout().quality_menu.unwrap().view, SettingsView::Advanced);
+        let ll_row = ctrl.layout().quality_menu.unwrap().rows[0].rect;
+        assert_eq!(click(&mut ctrl, ll_row), vec![OverlayAction::ToggleLowLatency]);
+        let stats_row = ctrl.layout().quality_menu.unwrap().rows[1].rect;
+        assert_eq!(click(&mut ctrl, stats_row), vec![OverlayAction::ToggleVideoStats]);
+        assert!(ctrl.is_quality_menu_open());
+
+        // Back header returns to Root.
+        let hdr = ctrl.layout().quality_menu.unwrap().header;
+        click(&mut ctrl, hdr);
+        assert_eq!(ctrl.layout().quality_menu.unwrap().view, SettingsView::Root);
+
+        // Shortcuts submenu renders labels.
+        let sc_row = ctrl.layout().quality_menu.unwrap().rows[2].rect;
+        click(&mut ctrl, sc_row);
+        let sc_layout = ctrl.layout();
+        let sc_ass = render_ass_overlay(&sc_layout, &ctrl.state, None, None, true);
+        assert!(sc_ass.contains("Kortkommandon"));
+        assert!(sc_ass.contains("Mellanslag"));
+
+        // Back -> Pop-out closes menu and emits PopoutPlayer.
+        let back_hdr = ctrl.layout().quality_menu.unwrap().header;
+        click(&mut ctrl, back_hdr);
+        let pop_row = ctrl.layout().quality_menu.unwrap().rows[3].rect;
+        assert_eq!(
+            click(&mut ctrl, pop_row),
+            vec![OverlayAction::OpenQualityMenu(false), OverlayAction::PopoutPlayer]
+        );
+        assert!(!ctrl.is_quality_menu_open());
+
+        // Video stats HUD renders even when controls are hidden.
+        let mut st = sample_state();
+        st.show_stats = true;
+        st.low_latency = false;
+        st.video_stats = Some(VideoStats {
+            resolution: "1920×1080".into(),
+            codec: "h264".into(),
+            hwdec: "d3d11va".into(),
+            buffer_secs: "1.4 s".into(),
+            dropped_frames: 3,
+        });
+        let hidden_layout = OverlayLayout::compute(vp(1280, 720, 1.0), &st, false, false, false);
+        let hud_ass = render_ass_overlay(&hidden_layout, &st, None, None, false);
+        assert!(hud_ass.contains("Videostatistik"));
+        assert!(hud_ass.contains("1920×1080"));
+        assert!(hud_ass.contains("h264 (d3d11va)"));
+        assert!(hud_ass.contains("1.4 s"));
     }
 
     #[test]

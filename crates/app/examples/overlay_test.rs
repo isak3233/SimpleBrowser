@@ -264,6 +264,7 @@ fn base_state() -> OverlayState {
         title: "Kvällsström med hög bildfrekvens".into(),
         channel: "NordiskKanal".into(),
         viewers: "12 430 tittare".into(),
+        ..OverlayState::default()
     }
 }
 
@@ -393,7 +394,11 @@ fn main() -> Result<(), String> {
                 OverlayAction::SelectQuality(id) => st.quality_id = id,
                 OverlayAction::ToggleFullscreen => st.fullscreen = !st.fullscreen,
                 OverlayAction::ToggleTheater => st.theater = !st.theater,
-                OverlayAction::OpenQualityMenu(_) | OverlayAction::ScrollPage(_) => {}
+                OverlayAction::OpenQualityMenu(_)
+                | OverlayAction::ScrollPage(_)
+                | OverlayAction::ToggleLowLatency
+                | OverlayAction::ToggleVideoStats
+                | OverlayAction::PopoutPlayer => {}
             }
             let cloned = st.clone();
             drop(st);
@@ -492,8 +497,25 @@ fn main() -> Result<(), String> {
         false,
         true,
     );
-    let qm = layout_menu.quality_menu.expect("quality menu");
-    let item_720 = qm.items[2].1;
+    let root_qm = layout_menu.quality_menu.expect("settings root menu");
+    let q_row = root_qm.rows[0].rect;
+    post_down(player_hwnd, q_row.center_x(), q_row.center_y());
+    post_up(player_hwnd, q_row.center_x(), q_row.center_y());
+    pump_win32_for(Duration::from_millis(120), &player);
+    let q_layout = OverlayLayout::compute_view(
+        OverlayViewport {
+            width: 1280,
+            height: 720,
+            dpi_scale: 1.0,
+        },
+        &state_cell.borrow(),
+        true,
+        false,
+        true,
+        player_overlay::SettingsView::Quality,
+    );
+    let qm = q_layout.quality_menu.expect("quality menu");
+    let item_720 = qm.rows[2].rect;
     post_move(player_hwnd, item_720.center_x(), item_720.center_y());
     pump_win32_for(Duration::from_millis(160), &player);
     capture(&player, &out_dir, "overlay_quality_menu.png")?;
