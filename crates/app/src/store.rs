@@ -888,13 +888,15 @@ fn publish_history(shared: &Shared, path: &Path, outcome: &mut Outcome) {
     };
     let read = needed.then(|| load_history_from_disk(path, now_unix_secs()));
 
-    let (callbacks, ok) = {
+    let (callbacks, ok, new_error) = {
         // Lock order history -> state, as in every Store mutation: nothing can slip in between.
         let mut slot = lock(&shared.history);
         let mut st = lock(&shared.state);
+        let mut new_error = None;
         match read {
             Some(Ok((mut cache, needs_compact))) => {
                 outcome.note(FileKind::History, Ok(()));
+                st.errors[FileKind::History as usize] = None;
                 if slot.wanted {
                     if st.wipe {
                         cache = HistoryCache::default();
@@ -910,13 +912,23 @@ fn publish_history(shared: &Shared, path: &Path, outcome: &mut Outcome) {
                 }
             }
             Some(Err(error)) => {
+                let message = FileKind::History.message(&error);
+                if st.errors[FileKind::History as usize]
+                    .replace(message.clone())
+                    .is_none()
+                {
+                    new_error = Some((message, st.on_error.clone()));
+                }
                 outcome.note(FileKind::History, Err(error));
             }
             None => {}
         }
         slot.attempts += 1;
-        (std::mem::take(&mut slot.callbacks), slot.loaded)
+        (std::mem::take(&mut slot.callbacks), slot.loaded, new_error)
     };
+    if let Some((message, Some(cb))) = new_error {
+        cb(message);
+    }
     shared.history_cv.notify_all();
     for callback in callbacks {
         callback(ok);
