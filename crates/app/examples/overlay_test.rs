@@ -398,7 +398,8 @@ fn main() -> Result<(), String> {
                 | OverlayAction::ScrollPage(_)
                 | OverlayAction::ToggleLowLatency
                 | OverlayAction::ToggleVideoStats
-                | OverlayAction::PopoutPlayer => {}
+                | OverlayAction::PopoutPlayer
+                | OverlayAction::CreateClip => {}
             }
             let cloned = st.clone();
             drop(st);

@@ -90,6 +90,21 @@ export struct ChannelPanelItem {
     link-url: string,
 }
 
+export struct ScheduleItem {
+    title: string,
+    time-label: string,
+}
+
+export struct ChannelMediaItem {
+    title: string,
+    meta: string,
+    duration: string,
+    game: string,
+    url: string,
+    thumbnail: image,
+    has-thumbnail: bool,
+}
+
 export struct StreamCardInfo {
     login: string,
     name: string,
@@ -251,6 +266,17 @@ export global TwitchChannel {
     in property <[ChannelPanelItem]> panels: [];
     in property <bool> content-warning-open: false;
     in property <[string]> content-warning-labels: [];
+    in property <image> offline-image;
+    in property <bool> has-offline-image: false;
+    in property <string> hosted-login: "";
+    in property <string> hosted-name: "";
+    in property <string> hosted-title: "";
+    in property <string> hosted-game: "";
+    in property <string> hosted-viewers: "";
+    in property <[ScheduleItem]> schedule-items: [];
+    in property <[ChannelMediaItem]> video-items: [];
+    in property <[ChannelMediaItem]> clip-items: [];
+    in-out property <int> active-section: 0; // 0 = Om, 1 = Schema, 2 = Videor, 3 = Klipp
     in property <[string]> tags: [];
     in property <bool> partner: false;
     in property <bool> following: false;
@@ -302,6 +328,7 @@ export global TwitchChannel {
     callback open-web-url(string);
     callback acknowledge-content-warning();
     callback leave-content-warning();
+    callback section-changed(int);
 
     // Internal helpers used by TwitchChannelPage / TwitchChat to keep `out` properties read-only from Rust.
     // A wheel step over the page or the video; positive is up, as in PointerScrollEvent.

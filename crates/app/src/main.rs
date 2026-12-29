@@ -1256,10 +1256,15 @@ pub fn open_browser_window(
                             }
                         } else if modifiers.get() == ModifiersState::ALT
                             && let Key::Character(ref ch) = event.logical_key
-                            && ch.eq_ignore_ascii_case("t")
                         {
-                            controller.enqueue_twitch(TwitchEvent::ToggleTheater);
-                            return EventResult::PreventDefault;
+                            if ch.eq_ignore_ascii_case("t") {
+                                controller.enqueue_twitch(TwitchEvent::ToggleTheater);
+                                return EventResult::PreventDefault;
+                            }
+                            if ch.eq_ignore_ascii_case("x") {
+                                controller.enqueue_twitch(TwitchEvent::CreateClip);
+                                return EventResult::PreventDefault;
+                            }
                         }
                     }
                     if let Some(action) = match_winit_shortcut(&event.logical_key, modifiers.get())

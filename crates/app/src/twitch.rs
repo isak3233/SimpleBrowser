@@ -22,11 +22,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use sb_twitch::{
-    AnnouncementColor, BadgeMap, Category, ChannelAbout, ChannelChatCards, ChannelInfo,
-    ChannelPoints, ChatConnection, ChatEvent, ChatMessage, ContentLabel, EmoteMap, FollowAge,
-    Fragment, ImageLoader, ImageLookup, Playback, Quality, ResizeMode, RoomState, StreamCard,
-    TwitchClient, TwitchError, TwitchRoute, WebError, apply_third_party, emote_large_url,
-    emote_provider_from_url, extract_chat_link, notice_text_sv, parse_irc_event, twitch_emote_url,
+    AnnouncementColor, BadgeMap, Category, ChannelAbout, ChannelChatCards, ChannelContent,
+    ChannelInfo, ChannelPoints, ChatConnection, ChatEvent, ChatMessage, ContentLabel, EmoteMap,
+    FollowAge, Fragment, ImageLoader, ImageLookup, Playback, Quality, ResizeMode, RoomState,
+    StreamCard, TwitchClient, TwitchError, TwitchRoute, WebError, apply_third_party,
+    emote_large_url, emote_provider_from_url, extract_chat_link, notice_text_sv, parse_irc_event,
+    twitch_emote_url,
 };
 use slint::{
     Color, ComponentHandle, Image, Model, ModelExt, ModelRc, Rgba8Pixel, SharedPixelBuffer,
@@ -42,7 +43,7 @@ use crate::memory::{self, app_data_dir};
 use crate::player::{
     MpvPlaybackState, MpvPlayer, preload_library, release_preloaded_library, trim_after_teardowns,
 };
-use crate::player_overlay::{OverlayAction, OverlayState};
+use crate::player_overlay::{OverlayAction, OverlayState, StreamMarker};
 use crate::twitch_util::{
     RetryDecision, SettingsWriter, StreamRetryState, TwitchSettings, format_short_sv,
     format_uptime, format_viewers_sv, match_preferred_quality, name_color_rgb,
@@ -50,9 +51,10 @@ use crate::twitch_util::{
 };
 use crate::web::PhysicalBounds;
 use crate::{
-    CategoryInfo, ChannelPanelItem, ChannelSocialLink, ChatBadge, ChatCardOption, ChatHeaderCard,
-    ChatLine, ChatToken, ChatTokenKind, MainWindow, QualityOption, SidebarChannel, StreamCardInfo,
-    TwitchChannel, TwitchHome, TwitchShell, TwitchStatus, TwitchView, window_ops,
+    CategoryInfo, ChannelMediaItem, ChannelPanelItem, ChannelSocialLink, ChatBadge,
+    ChatCardOption, ChatHeaderCard, ChatLine, ChatToken, ChatTokenKind, MainWindow, QualityOption,
+    ScheduleItem, SidebarChannel, StreamCardInfo, TwitchChannel, TwitchHome, TwitchShell,
+    TwitchStatus, TwitchView, window_ops,
 };
 
 const WORKER_STACK_SIZE: usize = 256 * 1024;
@@ -92,6 +94,9 @@ const CARD_THUMB: (f32, f32) = (296.0, 167.0);
 const FEATURED_THUMB: (f32, f32) = (540.0, 304.0);
 const BOX_ART: (f32, f32) = (174.0, 232.0);
 const CATEGORY_HERO_ART: (f32, f32) = (132.0, 176.0);
+const MEDIA_THUMB: (f32, f32) = (256.0, 144.0);
+const OFFLINE_BANNER: (f32, f32) = (640.0, 360.0);
+const MAX_STREAM_MARKERS: usize = 16;
 
 /// Cards that keep their images, more than any window shows at once; the longest unseen go first.
 const STREAM_IMAGE_CAP: usize = 40;
@@ -132,6 +137,8 @@ pub enum TwitchEvent {
     OpenWebUrl(String),
     AcknowledgeContentWarning,
     LeaveContentWarning,
+    ChannelSectionChanged(i32),
+    CreateClip,
 
     // UI callbacks (navigation and browse pages)
     Open(TwitchRoute),
@@ -218,6 +225,11 @@ pub enum TwitchEvent {
         generation: u64,
         result: Result<Box<ChannelAbout>, TwitchError>,
     },
+    ChannelContentLoaded {
+        tab_id: i32,
+        generation: u64,
+        result: Result<Box<ChannelContent>, TwitchError>,
+    },
     HomeLoaded {
         tab_id: i32,
         generation: u64,
@@ -249,6 +261,7 @@ impl TwitchEvent {
             | Self::EmotesLoaded { tab_id, .. }
             | Self::ChatCardsLoaded { tab_id, .. }
             | Self::ChannelAboutLoaded { tab_id, .. }
+            | Self::ChannelContentLoaded { tab_id, .. }
             | Self::HomeLoaded { tab_id, .. }
             | Self::Chat { tab_id, .. } => Some(*tab_id),
             Self::SelectQuality(_)
@@ -267,6 +280,8 @@ impl TwitchEvent {
             | Self::OpenWebUrl(_)
             | Self::AcknowledgeContentWarning
             | Self::LeaveContentWarning
+            | Self::ChannelSectionChanged(_)
+            | Self::CreateClip
             | Self::Open(_)
             | Self::HomeSearch(_)
             | Self::HomeOpenChannel(_)
@@ -416,6 +431,10 @@ struct ChannelTabState {
     last_cards_poll: Option<Instant>,
     dismissed_cards: HashSet<String>,
     about: ChannelAbout,
+    content: ChannelContent,
+    active_section: i32,
+    stream_markers: Vec<(Instant, String)>,
+    seen_marker_events: HashSet<String>,
     warning_paused_player: bool,
     rewards: ChannelRewards,
 }
@@ -499,6 +518,10 @@ impl ChannelTabState {
             last_cards_poll: None,
             dismissed_cards: HashSet::new(),
             about: ChannelAbout::default(),
+            content: ChannelContent::default(),
+            active_section: 0,
+            stream_markers: Vec::new(),
+            seen_marker_events: HashSet::new(),
             warning_paused_player: false,
             rewards: ChannelRewards::default(),
         }
@@ -660,6 +683,7 @@ pub fn wire_ui(ui: &MainWindow, post: EventPoster) {
     on!(TwitchChannel.on_open_web_url(url) => E::OpenWebUrl(url.into()));
     on!(TwitchChannel.on_acknowledge_content_warning() => E::AcknowledgeContentWarning);
     on!(TwitchChannel.on_leave_content_warning() => E::LeaveContentWarning);
+    on!(TwitchChannel.on_section_changed(idx) => E::ChannelSectionChanged(idx));
     on!(TwitchShell.on_open_home() => E::Open(TwitchRoute::Home));
     on!(TwitchShell.on_open_following() => E::Open(TwitchRoute::Following));
     on!(TwitchShell.on_open_browse() => E::Open(TwitchRoute::Categories));
@@ -1128,6 +1152,7 @@ impl TwitchController {
 
         self.spawn_channel_fetch(client.clone(), tab_id, generation, login.clone(), false, false);
         self.spawn_channel_about_fetch(client.clone(), tab_id, generation, login.clone());
+        self.spawn_channel_content_fetch(client.clone(), tab_id, generation, login.clone());
         if fetch_cards {
             self.spawn_chat_cards_fetch(client, tab_id, generation, login);
         }
@@ -1652,6 +1677,17 @@ impl TwitchController {
             tc.set_description(SharedString::default());
             tc.set_followers(SharedString::default());
             tc.set_url(SharedString::default());
+            tc.set_offline_image(Image::default());
+            tc.set_has_offline_image(false);
+            tc.set_hosted_login(SharedString::default());
+            tc.set_hosted_name(SharedString::default());
+            tc.set_hosted_title(SharedString::default());
+            tc.set_hosted_game(SharedString::default());
+            tc.set_hosted_viewers(SharedString::default());
+            tc.set_schedule_items(ModelRc::default());
+            tc.set_video_items(ModelRc::default());
+            tc.set_clip_items(ModelRc::default());
+            tc.set_active_section(0);
             let th = ui.global::<TwitchHome>();
             th.set_loading(false);
             th.set_message(SharedString::default());
@@ -1784,6 +1820,19 @@ impl TwitchController {
                 Vec::new()
             }
             TwitchEvent::LeaveContentWarning => self.navigate(TwitchRoute::Home),
+            TwitchEvent::ChannelSectionChanged(idx) => {
+                if let Some(tab_id) = self.active_tab_id.get() {
+                    if let Some(ch) = self.channels.borrow_mut().get_mut(&tab_id) {
+                        ch.active_section = idx.clamp(0, 3);
+                    }
+                    if let Some(ui) = self.ui.upgrade() {
+                        let tc = ui.global::<TwitchChannel>();
+                        self.sync_channel_content_ui(tab_id, &tc);
+                    }
+                }
+                Vec::new()
+            }
+            TwitchEvent::CreateClip => self.handle_create_clip(),
             TwitchEvent::LoadMore => self.load_more(),
             TwitchEvent::ImageWanted {
                 kind,
@@ -1934,6 +1983,14 @@ impl TwitchController {
                 result,
             } => {
                 self.handle_channel_about_loaded(tab_id, generation, result, parent_hwnd);
+                Vec::new()
+            }
+            TwitchEvent::ChannelContentLoaded {
+                tab_id,
+                generation,
+                result,
+            } => {
+                self.handle_channel_content_loaded(tab_id, generation, result);
                 Vec::new()
             }
             TwitchEvent::HomeLoaded {
@@ -2921,6 +2978,7 @@ impl TwitchController {
                     url: pop.0,
                 }]
             }
+            OverlayAction::CreateClip => self.handle_create_clip(),
             OverlayAction::ToggleFullscreen => vec![TwitchAction::ToggleFullscreen],
             OverlayAction::ToggleTheater => self.toggle_theater(),
             // The menu lives in the overlay itself.
@@ -2933,6 +2991,27 @@ impl TwitchController {
                 }
                 Vec::new()
             }
+        }
+    }
+
+    fn handle_create_clip(&self) -> Vec<TwitchAction> {
+        let Some(tab_id) = self.active_tab_id.get() else {
+            return Vec::new();
+        };
+        let login = {
+            let channels = self.channels.borrow();
+            let Some(ch) = channels.get(&tab_id) else {
+                return Vec::new();
+            };
+            if ch.status != TwitchStatus::Live {
+                return Vec::new();
+            }
+            ch.login.clone()
+        };
+        let url = sb_twitch::canonical_url(&TwitchRoute::Channel(login));
+        match sanitize_twitch_action_url(&url) {
+            Some(valid) => vec![TwitchAction::OpenExternalWeb(valid)],
+            None => Vec::new(),
         }
     }
 
@@ -2954,6 +3033,11 @@ impl TwitchController {
                 return;
             };
             let live = ch.status == TwitchStatus::Live;
+            let markers = if live {
+                build_overlay_markers(&ch.stream_markers)
+            } else {
+                Vec::new()
+            };
             OverlayState {
                 playing: live && !ch.paused,
                 muted: self.env_muted || ch.muted,
@@ -2978,6 +3062,7 @@ impl TwitchController {
                 } else {
                     String::new()
                 },
+                markers,
             }
         };
         player.set_overlay_state(state);
@@ -3041,11 +3126,23 @@ impl TwitchController {
                     }
 
                     if let Some(live) = info.live {
+                        let game_changed = ch.game != live.game && !live.game.trim().is_empty();
                         ch.title = live.title;
                         ch.game = live.game;
                         ch.game_slug = live.game_slug;
                         ch.tags = live.tags;
                         let was_live = ch.status == TwitchStatus::Live;
+                        if !was_live && ch.stream_markers.is_empty() {
+                            let label = if ch.game.is_empty() {
+                                "Sändning live".to_string()
+                            } else {
+                                format!("Start: {}", ch.game)
+                            };
+                            push_stream_marker(ch, "live-start", label);
+                        } else if was_live && game_changed {
+                            let key = format!("game:{}", ch.game);
+                            push_stream_marker(ch, &key, format!("Kategori: {}", ch.game));
+                        }
                         apply_viewer_delta(ch, was_live, live.viewers);
                         ch.started_at = live.started_at;
                         ch.rewards.broadcast_id = live.broadcast_id;
@@ -3098,6 +3195,8 @@ impl TwitchController {
                         ch.prev_viewers_text.clear();
                         ch.viewers_dir = 0;
                         ch.started_at.clear();
+                        ch.stream_markers.clear();
+                        ch.seen_marker_events.clear();
                         ch.rewards.broadcast_id.clear();
                         ch.qualities.clear();
                         ch.selected_quality_id.clear();
@@ -4110,6 +4209,33 @@ impl TwitchController {
 
         // 2. Patch only chat rows whose badges/emotes match `ready_urls`.
         self.rebuild_active_chat_rows_in_place(tab_id, Some(ready_urls));
+
+        // 3. Refresh offline banner / active VOD or clip thumbnails if any arrived.
+        let content_hit = self.channels.borrow().get(&tab_id).is_some_and(|ch| {
+            let offline_hit = ch.status == TwitchStatus::Offline
+                && ch
+                    .content
+                    .offline_image_url
+                    .as_ref()
+                    .is_some_and(|u| ready_urls.contains(u));
+            let videos_hit = ch.active_section == 2
+                && ch.content.videos.iter().any(|v| {
+                    v.thumbnail_url
+                        .as_ref()
+                        .is_some_and(|u| ready_urls.contains(u))
+                });
+            let clips_hit = ch.active_section == 3
+                && ch.content.clips.iter().any(|c| {
+                    c.thumbnail_url
+                        .as_ref()
+                        .is_some_and(|u| ready_urls.contains(u))
+                });
+            offline_hit || videos_hit || clips_hit
+        });
+        if content_hit && let Some(ui) = self.ui.upgrade() {
+            let tc = ui.global::<TwitchChannel>();
+            self.sync_channel_content_ui(tab_id, &tc);
+        }
     }
 
     fn flush_avatar_if_ready(&self) -> Vec<TwitchAction> {
@@ -4374,6 +4500,134 @@ impl TwitchController {
         tc.set_theater(ch.theater);
         drop(channels);
         self.sync_channel_about_ui(tab_id, tc);
+        self.sync_channel_content_ui(tab_id, tc);
+    }
+
+    fn sync_channel_content_ui(&self, tab_id: i32, tc: &TwitchChannel) {
+        let snap = {
+            let channels = self.channels.borrow();
+            let Some(ch) = channels.get(&tab_id) else {
+                return;
+            };
+            (
+                ch.status == TwitchStatus::Offline,
+                ch.active_section,
+                ch.content.clone(),
+            )
+        };
+        let (is_offline, active_section, content) = snap;
+
+        // Only decode offline banner when channel is actually offline.
+        if is_offline {
+            let (img, has_img) = self.image_or_blank_mode(
+                content.offline_image_url.as_deref(),
+                self.physical_size(OFFLINE_BANNER),
+                ResizeMode::Cover,
+            );
+            tc.set_offline_image(img);
+            tc.set_has_offline_image(has_img);
+        } else {
+            tc.set_offline_image(Image::default());
+            tc.set_has_offline_image(false);
+        }
+
+        if let Some(host) = &content.hosting {
+            tc.set_hosted_login(SharedString::from(host.login.as_str()));
+            tc.set_hosted_name(SharedString::from(host.display_name.as_str()));
+            tc.set_hosted_title(SharedString::from(host.title.as_str()));
+            tc.set_hosted_game(SharedString::from(host.game.as_str()));
+            tc.set_hosted_viewers(SharedString::from(if host.viewers > 0 {
+                format_viewers_sv(host.viewers)
+            } else {
+                String::new()
+            }));
+        } else {
+            tc.set_hosted_login(SharedString::default());
+            tc.set_hosted_name(SharedString::default());
+            tc.set_hosted_title(SharedString::default());
+            tc.set_hosted_game(SharedString::default());
+            tc.set_hosted_viewers(SharedString::default());
+        }
+
+        let schedule_items: Vec<ScheduleItem> = content
+            .schedule
+            .iter()
+            .map(|s| ScheduleItem {
+                title: SharedString::from(s.title.as_str()),
+                time_label: SharedString::from(format_schedule_time_sv(&s.start_at, &s.end_at).as_str()),
+            })
+            .collect();
+        tc.set_schedule_items(ModelRc::from(Rc::new(VecModel::from(schedule_items))));
+
+        // Only decode VOD / clip thumbnails when that tab is currently selected.
+        let load_video_thumbs = active_section == 2;
+        let video_items: Vec<ChannelMediaItem> = content
+            .videos
+            .iter()
+            .map(|v| {
+                let (thumbnail, has_thumbnail) = if load_video_thumbs {
+                    self.image_or_blank_mode(
+                        v.thumbnail_url.as_deref(),
+                        self.physical_size(MEDIA_THUMB),
+                        ResizeMode::Cover,
+                    )
+                } else {
+                    (Image::default(), false)
+                };
+                let date = format_date_short(&v.published_at);
+                let views = format!("{} visningar", format_short_sv(v.views));
+                let meta = if date.is_empty() {
+                    views
+                } else {
+                    format!("{views} · {date}")
+                };
+                ChannelMediaItem {
+                    title: SharedString::from(v.title.as_str()),
+                    meta: SharedString::from(meta.as_str()),
+                    duration: SharedString::from(format_duration_hms(v.length_secs).as_str()),
+                    game: SharedString::from(v.game.as_str()),
+                    url: SharedString::from(v.url.as_str()),
+                    thumbnail,
+                    has_thumbnail,
+                }
+            })
+            .collect();
+        tc.set_video_items(ModelRc::from(Rc::new(VecModel::from(video_items))));
+
+        let load_clip_thumbs = active_section == 3;
+        let clip_items: Vec<ChannelMediaItem> = content
+            .clips
+            .iter()
+            .map(|c| {
+                let (thumbnail, has_thumbnail) = if load_clip_thumbs {
+                    self.image_or_blank_mode(
+                        c.thumbnail_url.as_deref(),
+                        self.physical_size(MEDIA_THUMB),
+                        ResizeMode::Cover,
+                    )
+                } else {
+                    (Image::default(), false)
+                };
+                let date = format_date_short(&c.created_at);
+                let views = format!("{} visningar", format_short_sv(c.views));
+                let meta = if date.is_empty() {
+                    views
+                } else {
+                    format!("{views} · {date}")
+                };
+                ChannelMediaItem {
+                    title: SharedString::from(c.title.as_str()),
+                    meta: SharedString::from(meta.as_str()),
+                    duration: SharedString::from(format_duration_hms(c.duration_secs).as_str()),
+                    game: SharedString::from(c.game.as_str()),
+                    url: SharedString::from(c.url.as_str()),
+                    thumbnail,
+                    has_thumbnail,
+                }
+            })
+            .collect();
+        tc.set_clip_items(ModelRc::from(Rc::new(VecModel::from(clip_items))));
+        tc.set_active_section(active_section);
     }
 
     fn is_warning_open_for(&self, login: &str, about: &ChannelAbout) -> bool {
@@ -5507,6 +5761,50 @@ impl TwitchController {
         }
     }
 
+    fn spawn_channel_content_fetch(
+        &self,
+        client: TwitchClient,
+        tab_id: i32,
+        generation: u64,
+        login: String,
+    ) {
+        let bg = self.bg_sender();
+        Self::spawn_worker("sb-twitch-content", move || {
+            let result = client.channel_content(&login).map(Box::new);
+            bg(TwitchEvent::ChannelContentLoaded {
+                tab_id,
+                generation,
+                result,
+            });
+        });
+    }
+
+    fn handle_channel_content_loaded(
+        &self,
+        tab_id: i32,
+        generation: u64,
+        result: Result<Box<ChannelContent>, TwitchError>,
+    ) {
+        let Ok(content) = result else {
+            return;
+        };
+        let is_active = self.active_tab_id.get() == Some(tab_id);
+        {
+            let mut channels = self.channels.borrow_mut();
+            let Some(ch) = channels.get_mut(&tab_id) else {
+                return;
+            };
+            if ch.generation != generation {
+                return;
+            }
+            ch.content = *content;
+        }
+        if is_active && let Some(ui) = self.ui.upgrade() {
+            let tc = ui.global::<TwitchChannel>();
+            self.sync_channel_content_ui(tab_id, &tc);
+        }
+    }
+
     fn spawn_chat_cards_fetch(
         &self,
         client: TwitchClient,
@@ -5532,7 +5830,7 @@ impl TwitchController {
         result: Result<Box<ChannelChatCards>, TwitchError>,
     ) {
         let is_active = self.active_tab_id.get() == Some(tab_id);
-        let updated = {
+        let (updated, marker_added) = {
             let mut channels = self.channels.borrow_mut();
             let Some(ch) = channels.get_mut(&tab_id) else {
                 return;
@@ -5543,15 +5841,44 @@ impl TwitchController {
             ch.chat_cards_in_flight = false;
             match result {
                 Ok(cards) => {
+                    let mut added = false;
+                    if let Some(pred) = &cards.prediction
+                        && pred.status == "ACTIVE"
+                    {
+                        let key = format!("pred:{}", pred.id);
+                        added |= push_stream_marker(
+                            ch,
+                            &key,
+                            format!("Förutsägelse: {}", pred.title),
+                        );
+                    }
+                    if let Some(poll) = &cards.poll
+                        && poll.status == "ACTIVE"
+                    {
+                        let key = format!("poll:{}", poll.id);
+                        added |=
+                            push_stream_marker(ch, &key, format!("Omröstning: {}", poll.title));
+                    }
+                    if let Some(ht) = &cards.hype_train {
+                        let key = format!("ht:{}:{}", ht.id, ht.level);
+                        added |= push_stream_marker(
+                            ch,
+                            &key,
+                            format!("Hype Train nivå {}", ht.level),
+                        );
+                    }
                     ch.chat_cards = *cards;
                     ch.chat_cards_fetched_at = Some(Instant::now());
-                    true
+                    (true, added)
                 }
-                Err(_) => false,
+                Err(_) => (false, false),
             }
         };
         if updated && is_active {
             self.sync_chat_cards_ui(tab_id);
+            if marker_added {
+                self.sync_overlay(tab_id);
+            }
         }
     }
 
@@ -5990,6 +6317,104 @@ fn localize_content_label_sv(label: &ContentLabel) -> String {
         _ if !label.name.is_empty() => label.name.clone(),
         _ => label.id.clone(),
     }
+}
+
+fn format_duration_hms(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+fn format_date_short(iso: &str) -> String {
+    let s = iso.trim();
+    if s.len() >= 10
+        && s.as_bytes()[4] == b'-'
+        && s.as_bytes()[7] == b'-'
+        && s[..4].bytes().all(|b| b.is_ascii_digit())
+        && s[5..7].bytes().all(|b| b.is_ascii_digit())
+        && s[8..10].bytes().all(|b| b.is_ascii_digit())
+    {
+        s[..10].to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn format_hm_utc(iso: &str) -> Option<&str> {
+    let s = iso.trim();
+    let t_idx = s.find('T')?;
+    let hm = s.get(t_idx + 1..t_idx + 6)?;
+    if hm.as_bytes()[2] == b':'
+        && hm[..2].bytes().all(|b| b.is_ascii_digit())
+        && hm[3..5].bytes().all(|b| b.is_ascii_digit())
+    {
+        Some(hm)
+    } else {
+        None
+    }
+}
+
+fn format_schedule_time_sv(start_at: &str, end_at: &str) -> String {
+    let date = format_date_short(start_at);
+    let start_hm = format_hm_utc(start_at);
+    let end_hm = format_hm_utc(end_at);
+    match (date.is_empty(), start_hm, end_hm) {
+        (false, Some(s), Some(e)) => format!("{date} · {s}–{e} UTC"),
+        (false, Some(s), None) => format!("{date} · {s} UTC"),
+        (false, None, _) => date,
+        _ => start_at.trim().to_string(),
+    }
+}
+
+fn push_stream_marker(ch: &mut ChannelTabState, key: &str, label: String) -> bool {
+    if !ch.seen_marker_events.insert(key.to_string()) {
+        return false;
+    }
+    let clean: String = label.trim().chars().take(64).collect();
+    if clean.is_empty() {
+        return false;
+    }
+    ch.stream_markers.push((Instant::now(), clean));
+    if ch.stream_markers.len() > MAX_STREAM_MARKERS {
+        ch.stream_markers.remove(0);
+    }
+    true
+}
+
+fn build_overlay_markers(events: &[(Instant, String)]) -> Vec<StreamMarker> {
+    if events.is_empty() {
+        return Vec::new();
+    }
+    if events.len() == 1 {
+        return vec![StreamMarker {
+            label: events[0].1.clone(),
+            position: 0.95,
+        }];
+    }
+    let first = events[0].0;
+    let last = events[events.len() - 1].0;
+    let total_secs = last.saturating_duration_since(first).as_secs_f32();
+    let count = events.len();
+    events
+        .iter()
+        .enumerate()
+        .map(|(i, (t, label))| {
+            let frac = if total_secs >= 1.0 {
+                t.saturating_duration_since(first).as_secs_f32() / total_secs
+            } else {
+                i as f32 / (count - 1) as f32
+            };
+            StreamMarker {
+                label: label.clone(),
+                position: (0.08 + frac * 0.87).clamp(0.08, 0.95),
+            }
+        })
+        .collect()
 }
 
 fn sanitize_twitch_action_url(raw: &str) -> Option<String> {
@@ -6759,5 +7184,41 @@ mod tests {
             }),
             "OnlyId"
         );
+    }
+
+    #[test]
+    fn formats_media_durations_dates_and_schedule_times() {
+        assert_eq!(format_duration_hms(29), "0:29");
+        assert_eq!(format_duration_hms(754), "12:34");
+        assert_eq!(format_duration_hms(3661), "1:01:01");
+        assert_eq!(format_date_short("2026-12-29T19:00:00Z"), "2026-12-29");
+        assert_eq!(format_date_short("bad"), "");
+        assert_eq!(
+            format_schedule_time_sv("2026-12-29T19:00:00Z", "2026-12-30T07:00:00Z"),
+            "2026-12-29 · 19:00–07:00 UTC"
+        );
+        assert_eq!(
+            format_schedule_time_sv("2026-12-29T19:00:00Z", ""),
+            "2026-12-29 · 19:00 UTC"
+        );
+    }
+
+    #[test]
+    fn stream_markers_deduplicate_cap_and_normalize_positions() {
+        let mut ch = ChannelTabState::new("demo".into(), 1);
+        assert!(push_stream_marker(&mut ch, "live-start", "Sändning live".into()));
+        assert!(!push_stream_marker(&mut ch, "live-start", "Duplicate".into()));
+        let single = build_overlay_markers(&ch.stream_markers);
+        assert_eq!(single.len(), 1);
+        assert!((single[0].position - 0.95).abs() < 0.001);
+
+        for i in 0..20 {
+            push_stream_marker(&mut ch, &format!("ev-{i}"), format!("Event {i}"));
+        }
+        assert_eq!(ch.stream_markers.len(), MAX_STREAM_MARKERS);
+        let multi = build_overlay_markers(&ch.stream_markers);
+        assert_eq!(multi.len(), MAX_STREAM_MARKERS);
+        assert!(multi[0].position >= 0.08 && multi[0].position <= 0.95);
+        assert!(multi.last().unwrap().position >= multi[0].position);
     }
 }

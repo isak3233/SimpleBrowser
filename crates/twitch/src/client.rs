@@ -208,6 +208,62 @@ pub struct ChannelAbout {
     pub content_labels: Vec<ContentLabel>,
 }
 
+/// Upcoming broadcast entry in a channel's schedule.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScheduleSegment {
+    pub id: String,
+    pub title: String,
+    pub start_at: String,
+    pub end_at: String,
+}
+
+/// Recent archived broadcast (VOD) on a channel page.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChannelVideo {
+    pub id: String,
+    pub title: String,
+    pub length_secs: u64,
+    pub views: u64,
+    pub published_at: String,
+    pub game: String,
+    pub thumbnail_url: Option<String>,
+    pub url: String,
+}
+
+/// Popular recent clip on a channel page.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChannelClip {
+    pub id: String,
+    pub slug: String,
+    pub title: String,
+    pub duration_secs: u64,
+    pub views: u64,
+    pub created_at: String,
+    pub game: String,
+    pub thumbnail_url: Option<String>,
+    pub url: String,
+}
+
+/// Live channel currently hosted by an offline channel.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostedChannel {
+    pub login: String,
+    pub display_name: String,
+    pub title: String,
+    pub game: String,
+    pub viewers: u64,
+}
+
+/// Extra channel page content fetched with separate small anonymous GQL queries.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChannelContent {
+    pub offline_image_url: Option<String>,
+    pub hosting: Option<HostedChannel>,
+    pub schedule: Vec<ScheduleSegment>,
+    pub videos: Vec<ChannelVideo>,
+    pub clips: Vec<ChannelClip>,
+}
+
 /// Summary card for the Twitch home page, directory, following, or search results.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamCard {
@@ -659,6 +715,97 @@ impl TwitchClient {
         }
 
         Ok(about)
+    }
+
+    /// Fetches offline banner, live host target, schedule segments, recent VODs, and recent clips
+    /// using four separate small anonymous GQL queries to stay inside Twitch's complexity budget.
+    pub fn channel_content(&self, login: &str) -> Result<ChannelContent, TwitchError> {
+        let login = normalize_login(login)?;
+        const OFFLINE_HOST_QUERY: &str = "query($login: String!) { \
+            user(login: $login) { \
+                offlineImageURL \
+                hosting { login displayName stream { title viewersCount game { name } } } \
+            } \
+        }";
+        // Do not request `categories` inside `segments`: Twitch's anonymous budget returns empty data.
+        const SCHEDULE_QUERY: &str = "query($login: String!) { \
+            user(login: $login) { \
+                channel { schedule { segments { id title startAt endAt } } } \
+            } \
+        }";
+        const VIDEOS_QUERY: &str = "query($login: String!) { \
+            user(login: $login) { \
+                videos(first: 8, type: ARCHIVE) { \
+                    edges { node { id title lengthSeconds viewCount publishedAt previewThumbnailURL(width: 320, height: 180) game { name } } } \
+                } \
+            } \
+        }";
+        const CLIPS_QUERY: &str = "query($login: String!) { \
+            user(login: $login) { \
+                clips(first: 8, criteria: { period: LAST_MONTH }) { \
+                    edges { node { id slug title durationSeconds viewCount createdAt thumbnailURL url game { name } } } \
+                } \
+            } \
+        }";
+
+        let mut content = ChannelContent::default();
+        let vars = json!({ "login": login });
+        let mut any_ok = false;
+        let mut first_err: Option<TwitchError> = None;
+
+        match self.gql_query::<Value>(OFFLINE_HOST_QUERY, vars.clone()) {
+            Ok(resp) => {
+                any_ok = true;
+                parse_channel_offline_host_payload(
+                    &resp.data.unwrap_or(Value::Null),
+                    &mut content,
+                );
+            }
+            Err(err) => first_err = Some(err),
+        }
+
+        match self.gql_query::<Value>(SCHEDULE_QUERY, vars.clone()) {
+            Ok(resp) => {
+                any_ok = true;
+                content.schedule =
+                    parse_channel_schedule_payload(&resp.data.unwrap_or(Value::Null));
+            }
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+
+        match self.gql_query::<Value>(VIDEOS_QUERY, vars.clone()) {
+            Ok(resp) => {
+                any_ok = true;
+                content.videos = parse_channel_videos_payload(&resp.data.unwrap_or(Value::Null));
+            }
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+
+        match self.gql_query::<Value>(CLIPS_QUERY, vars) {
+            Ok(resp) => {
+                any_ok = true;
+                content.clips = parse_channel_clips_payload(&resp.data.unwrap_or(Value::Null));
+            }
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+
+        if any_ok {
+            Ok(content)
+        } else {
+            Err(first_err.unwrap_or(TwitchError::NotFound))
+        }
     }
 
     /// Searches channels by query term.
@@ -2162,6 +2309,273 @@ pub(crate) fn parse_content_labels_payload(data: &Value) -> Vec<ContentLabel> {
     out
 }
 
+fn valid_https_url(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.starts_with("https://") && trimmed.len() <= 2048 {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn valid_clip_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= 200
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn truncate_chars(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        trimmed.chars().take(max_chars).collect()
+    }
+}
+
+pub(crate) fn parse_channel_offline_host_payload(data: &Value, content: &mut ChannelContent) {
+    let Some(user) = data.get("user") else {
+        return;
+    };
+    content.offline_image_url = valid_https_url(user.get("offlineImageURL").and_then(Value::as_str));
+
+    if let Some(hosting) = user.get("hosting")
+        && let Some(stream) = hosting.get("stream").filter(|s| !s.is_null())
+        && let Some(login) = hosting
+            .get("login")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|l| is_valid_channel_login(l))
+    {
+        let display_name = hosting
+            .get("displayName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(login)
+            .to_string();
+        let title = stream
+            .get("title")
+            .and_then(Value::as_str)
+            .map(|s| truncate_chars(s, 140))
+            .unwrap_or_default();
+        let game = stream
+            .get("game")
+            .and_then(|g| g.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        let viewers = stream
+            .get("viewersCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        content.hosting = Some(HostedChannel {
+            login: login.to_ascii_lowercase(),
+            display_name,
+            title,
+            game,
+            viewers,
+        });
+    } else {
+        content.hosting = None;
+    }
+}
+
+pub(crate) fn parse_channel_schedule_payload(data: &Value) -> Vec<ScheduleSegment> {
+    let Some(segments) = data
+        .get("user")
+        .and_then(|u| u.get("channel"))
+        .and_then(|c| c.get("schedule"))
+        .and_then(|s| s.get("segments"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for seg in segments {
+        if out.len() >= 7 {
+            break;
+        }
+        let start_at = seg
+            .get("startAt")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        if start_at.is_empty() {
+            continue;
+        }
+        let id = seg
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        let title = seg
+            .get("title")
+            .and_then(Value::as_str)
+            .map(|s| truncate_chars(s, 120))
+            .unwrap_or_default();
+        let end_at = seg
+            .get("endAt")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        out.push(ScheduleSegment {
+            id,
+            title,
+            start_at,
+            end_at,
+        });
+    }
+    out
+}
+
+pub(crate) fn parse_channel_videos_payload(data: &Value) -> Vec<ChannelVideo> {
+    let Some(edges) = data
+        .get("user")
+        .and_then(|u| u.get("videos"))
+        .and_then(|v| v.get("edges"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for edge in edges {
+        if out.len() >= 8 {
+            break;
+        }
+        let Some(node) = edge.get("node") else {
+            continue;
+        };
+        let Some(id) = node
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| is_numeric_id(id))
+        else {
+            continue;
+        };
+        let title = node
+            .get("title")
+            .and_then(Value::as_str)
+            .map(|s| truncate_chars(s, 140))
+            .unwrap_or_default();
+        let length_secs = node
+            .get("lengthSeconds")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let views = node.get("viewCount").and_then(Value::as_u64).unwrap_or(0);
+        let published_at = node
+            .get("publishedAt")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        let game = node
+            .get("game")
+            .and_then(|g| g.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        let thumbnail_url =
+            valid_https_url(node.get("previewThumbnailURL").and_then(Value::as_str))
+                .filter(|u| !u.contains("_404/404_processing"));
+        out.push(ChannelVideo {
+            id: id.to_string(),
+            title,
+            length_secs,
+            views,
+            published_at,
+            game,
+            thumbnail_url,
+            url: format!("https://www.twitch.tv/videos/{id}"),
+        });
+    }
+    out
+}
+
+pub(crate) fn parse_channel_clips_payload(data: &Value) -> Vec<ChannelClip> {
+    let Some(edges) = data
+        .get("user")
+        .and_then(|u| u.get("clips"))
+        .and_then(|c| c.get("edges"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for edge in edges {
+        if out.len() >= 8 {
+            break;
+        }
+        let Some(node) = edge.get("node") else {
+            continue;
+        };
+        let Some(slug) = node
+            .get("slug")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| valid_clip_slug(s))
+        else {
+            continue;
+        };
+        let id = node
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        let title = node
+            .get("title")
+            .and_then(Value::as_str)
+            .map(|s| truncate_chars(s, 140))
+            .unwrap_or_default();
+        let duration_secs = node
+            .get("durationSeconds")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let views = node.get("viewCount").and_then(Value::as_u64).unwrap_or(0);
+        let created_at = node
+            .get("createdAt")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        let game = node
+            .get("game")
+            .and_then(|g| g.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        let thumbnail_url = valid_https_url(node.get("thumbnailURL").and_then(Value::as_str));
+        let url = valid_https_url(node.get("url").and_then(Value::as_str))
+            .filter(|u| {
+                u.starts_with("https://clips.twitch.tv/")
+                    || u.starts_with("https://www.twitch.tv/")
+            })
+            .unwrap_or_else(|| format!("https://clips.twitch.tv/{slug}"));
+        out.push(ChannelClip {
+            id,
+            slug: slug.to_string(),
+            title,
+            duration_secs,
+            views,
+            created_at,
+            game,
+            thumbnail_url,
+            url,
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2518,5 +2932,120 @@ mod tests {
         let labels = parse_content_labels_payload(&labels_payload);
         assert_eq!(labels.len(), 1);
         assert_eq!(labels[0].id, "MatureGame");
+    }
+
+    #[test]
+    fn parses_channel_offline_host_schedule_videos_and_clips() {
+        let mut content = ChannelContent::default();
+        let offline_payload = serde_json::json!({
+            "user": {
+                "offlineImageURL": "https://static-cdn.jtvnw.net/offline.png",
+                "hosting": {
+                    "login": "Friend_TV",
+                    "displayName": "FriendTV",
+                    "stream": {
+                        "title": "Late night stream",
+                        "viewersCount": 321,
+                        "game": { "name": "Just Chatting" }
+                    }
+                }
+            }
+        });
+        parse_channel_offline_host_payload(&offline_payload, &mut content);
+        assert_eq!(
+            content.offline_image_url.as_deref(),
+            Some("https://static-cdn.jtvnw.net/offline.png")
+        );
+        let host = content.hosting.clone().unwrap();
+        assert_eq!(host.login, "friend_tv");
+        assert_eq!(host.display_name, "FriendTV");
+        assert_eq!(host.game, "Just Chatting");
+        assert_eq!(host.viewers, 321);
+
+        // Non-https offline image and offline hosted channel are rejected.
+        let bad_offline = serde_json::json!({
+            "user": {
+                "offlineImageURL": "http://insecure.example/a.png",
+                "hosting": { "login": "friend_tv", "displayName": "FriendTV", "stream": null }
+            }
+        });
+        parse_channel_offline_host_payload(&bad_offline, &mut content);
+        assert!(content.offline_image_url.is_none());
+        assert!(content.hosting.is_none());
+
+        // Schedule caps at 7 and skips missing startAt.
+        let mut segs = vec![serde_json::json!({ "id": "skip", "title": "No start" })];
+        for i in 0..9 {
+            segs.push(serde_json::json!({
+                "id": format!("s{i}"),
+                "title": format!("Show {i}"),
+                "startAt": "2026-12-29T19:00:00Z",
+                "endAt": "2026-12-29T22:00:00Z"
+            }));
+        }
+        let schedule = parse_channel_schedule_payload(&serde_json::json!({
+            "user": { "channel": { "schedule": { "segments": segs } } }
+        }));
+        assert_eq!(schedule.len(), 7);
+        assert_eq!(schedule[0].title, "Show 0");
+
+        // Videos validate numeric IDs, cap at 8, and ignore 404 processing thumbnails.
+        let mut v_edges = vec![serde_json::json!({
+            "node": { "id": "not-numeric", "title": "Bad" }
+        })];
+        for i in 0..10 {
+            let thumb = if i == 0 {
+                "https://vod-secure.twitch.tv/_404/404_processing_320x180.png"
+            } else {
+                "https://static-cdn.jtvnw.net/thumb.jpg"
+            };
+            v_edges.push(serde_json::json!({
+                "node": {
+                    "id": format!("29000{i}"),
+                    "title": format!("VOD {i}"),
+                    "lengthSeconds": 3661,
+                    "viewCount": 1200,
+                    "publishedAt": "2026-12-28T19:00:00Z",
+                    "previewThumbnailURL": thumb,
+                    "game": { "name": "Counter-Strike" }
+                }
+            }));
+        }
+        let videos = parse_channel_videos_payload(&serde_json::json!({
+            "user": { "videos": { "edges": v_edges } }
+        }));
+        assert_eq!(videos.len(), 8);
+        assert_eq!(videos[0].url, "https://www.twitch.tv/videos/290000");
+        assert!(videos[0].thumbnail_url.is_none());
+        assert_eq!(
+            videos[1].thumbnail_url.as_deref(),
+            Some("https://static-cdn.jtvnw.net/thumb.jpg")
+        );
+
+        // Clips validate slug and URL host, falling back to canonical clips.twitch.tv URL.
+        let c_edges = vec![
+            serde_json::json!({
+                "node": { "id": "1", "slug": "bad/slug!", "title": "Ignored" }
+            }),
+            serde_json::json!({
+                "node": {
+                    "id": "2",
+                    "slug": "AwesomeClip-123",
+                    "title": "Big play",
+                    "durationSeconds": 29,
+                    "viewCount": 420,
+                    "createdAt": "2026-12-27T12:00:00Z",
+                    "thumbnailURL": "https://clips-media-assets2.twitch.tv/clip.jpg",
+                    "url": "https://evil.example/phish",
+                    "game": { "name": "Valorant" }
+                }
+            }),
+        ];
+        let clips = parse_channel_clips_payload(&serde_json::json!({
+            "user": { "clips": { "edges": c_edges } }
+        }));
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].url, "https://clips.twitch.tv/AwesomeClip-123");
+        assert_eq!(clips[0].game, "Valorant");
     }
 }

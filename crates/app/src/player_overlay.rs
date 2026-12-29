@@ -64,6 +64,14 @@ pub struct SettingsMenuRow {
     pub action: SettingsRowAction,
 }
 
+/// Observed stream event marker displayed along the bottom timeline strip.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamMarker {
+    pub label: String,
+    /// Normalized position in `0.0..=1.0` along the stream timeline strip.
+    pub position: f32,
+}
+
 /// State pushed from the browser / Twitch controller into the player's OSD overlay.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OverlayState {
@@ -82,6 +90,7 @@ pub struct OverlayState {
     pub title: String,
     pub channel: String,
     pub viewers: String,
+    pub markers: Vec<StreamMarker>,
 }
 
 impl Default for OverlayState {
@@ -102,6 +111,7 @@ impl Default for OverlayState {
             title: String::new(),
             channel: String::new(),
             viewers: String::new(),
+            markers: Vec::new(),
         }
     }
 }
@@ -116,6 +126,7 @@ pub enum OverlayAction {
     ToggleLowLatency,
     ToggleVideoStats,
     PopoutPlayer,
+    CreateClip,
     ToggleFullscreen,
     ToggleTheater,
     OpenQualityMenu(bool),
@@ -213,9 +224,11 @@ pub enum HitTarget {
     PlayPause,
     VolumeButton,
     VolumeSlider,
+    Clip,
     Settings,
     Theater,
     Fullscreen,
+    Marker(usize),
     SettingsHeader,
     SettingsRow(usize),
     QualityMenuBackdrop,
@@ -225,7 +238,7 @@ pub enum HitTarget {
 impl HitTarget {
     /// True when the pointer should switch to the hand cursor.
     pub fn is_clickable(self) -> bool {
-        !matches!(self, Self::QualityMenuBackdrop)
+        !matches!(self, Self::QualityMenuBackdrop | Self::Marker(_))
     }
 }
 
@@ -242,9 +255,12 @@ pub struct OverlayLayout {
     pub volume_slider_hit: Option<Rect>,
     pub volume_slider_track: Option<Rect>,
     pub volume_hover_zone: Option<Rect>,
+    pub clip: Option<Rect>,
     pub settings: Option<Rect>,
     pub theater: Option<Rect>,
     pub fullscreen: Option<Rect>,
+    pub marker_track: Option<Rect>,
+    pub marker_dots: Vec<(Rect, usize)>,
     pub center_play: Option<Rect>,
     pub live_badge: Option<Rect>,
     pub viewers_anchor: Option<(f32, f32, f32)>, // (x, center_y, max_w)
@@ -302,9 +318,12 @@ impl OverlayLayout {
             volume_slider_hit: None,
             volume_slider_track: None,
             volume_hover_zone: None,
+            clip: None,
             settings: None,
             theater: None,
             fullscreen: None,
+            marker_track: None,
+            marker_dots: Vec::new(),
             center_play: None,
             live_badge: None,
             viewers_anchor: None,
@@ -354,6 +373,7 @@ impl OverlayLayout {
         let show_fullscreen = logical_w >= 90.0;
         let show_theater = !state.fullscreen && logical_w >= 360.0;
         let show_settings = logical_w >= 210.0;
+        let show_clip = state.live && logical_w >= 420.0;
         let show_volume = logical_w >= 160.0;
         let slider_logical_w = if logical_w >= 460.0 {
             84.0
@@ -381,6 +401,33 @@ impl OverlayLayout {
             let x = (right_cursor - btn_size).max(0.0);
             layout.settings = Some(Rect::new(x, bar_y, btn_size, btn_size));
             right_cursor = x - gap;
+        }
+        if show_clip && right_cursor >= btn_size {
+            let x = (right_cursor - btn_size).max(0.0);
+            layout.clip = Some(Rect::new(x, bar_y, btn_size, btn_size));
+            right_cursor = x - gap;
+        }
+
+        // Stream markers strip directly above the bottom control row.
+        if state.live && !state.markers.is_empty() && logical_w >= 260.0 && logical_h >= 120.0 {
+            let track_h = px(3.0).max(2.0);
+            let track_y = (bar_y - px(9.0) - track_h).max(0.0);
+            let track_w = (vw - pad_x * 2.0).max(1.0);
+            layout.marker_track = Some(Rect::new(pad_x, track_y, track_w, track_h));
+            let dot_sz = px(10.0).max(6.0);
+            for (idx, m) in state.markers.iter().take(16).enumerate() {
+                let pos = if m.position.is_finite() {
+                    m.position.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let cx = pad_x + track_w * pos;
+                let cy = track_y + track_h * 0.5;
+                let max_x = (vw - pad_x - dot_sz).max(pad_x);
+                let dx = (cx - dot_sz * 0.5).clamp(pad_x, max_x);
+                let dy = (cy - dot_sz * 0.5).max(0.0);
+                layout.marker_dots.push((Rect::new(dx, dy, dot_sz, dot_sz), idx));
+            }
         }
 
         // Left-aligned controls (placed left-to-right, guaranteed never to overlap right group).
@@ -586,6 +633,7 @@ impl OverlayLayout {
                         ("Ljud på / av".into(), "M".into(), false, SettingsRowAction::InfoOnly),
                         ("Helskärm".into(), "F".into(), false, SettingsRowAction::InfoOnly),
                         ("Teaterläge".into(), "Alt+T".into(), false, SettingsRowAction::InfoOnly),
+                        ("Skapa klipp".into(), "Alt+X".into(), false, SettingsRowAction::InfoOnly),
                         ("Avsluta läge".into(), "Esc".into(), false, SettingsRowAction::InfoOnly),
                         ("Volym".into(), "Mushjul".into(), false, SettingsRowAction::InfoOnly),
                     ],
@@ -679,6 +727,11 @@ impl OverlayLayout {
         {
             return Some(HitTarget::VolumeSlider);
         }
+        if let Some(r) = self.clip
+            && r.contains(px, py)
+        {
+            return Some(HitTarget::Clip);
+        }
         if let Some(r) = self.settings
             && r.contains(px, py)
         {
@@ -693,6 +746,11 @@ impl OverlayLayout {
             && r.contains(px, py)
         {
             return Some(HitTarget::Fullscreen);
+        }
+        for &(r, idx) in &self.marker_dots {
+            if r.contains(px, py) {
+                return Some(HitTarget::Marker(idx));
+            }
         }
         if let Some(r) = self.center_play
             && r.contains(px, py)
@@ -724,6 +782,7 @@ impl OverlayLayout {
             self.play_pause,
             self.volume_button,
             self.volume_slider_hit,
+            self.clip,
             self.settings,
             self.theater,
             self.fullscreen,
@@ -1448,7 +1507,15 @@ impl OverlayController {
             HitTarget::VolumeButton => {
                 actions.push(OverlayAction::ToggleMute);
             }
-            HitTarget::VolumeSlider | HitTarget::QualityMenuBackdrop => {}
+            HitTarget::VolumeSlider | HitTarget::QualityMenuBackdrop | HitTarget::Marker(_) => {}
+            HitTarget::Clip => {
+                if self.quality_menu_open {
+                    self.quality_menu_open = false;
+                    self.settings_view = SettingsView::Root;
+                    actions.push(OverlayAction::OpenQualityMenu(false));
+                }
+                actions.push(OverlayAction::CreateClip);
+            }
             HitTarget::Settings => {
                 self.quality_menu_open = !self.quality_menu_open;
                 self.settings_view = SettingsView::Root;
@@ -2107,6 +2174,40 @@ fn emit_cog_icon(out: &mut String, btn: Rect, icon_px: f32, color: u32) {
     emit_shape(out, color, 0x00, &path);
 }
 
+fn emit_clip_icon(out: &mut String, btn: Rect, icon_px: f32, color: u32) {
+    let b = IconBox::centered(btn, icon_px);
+    let mut path = String::with_capacity(256);
+    // Clapperboard body (rounded rect).
+    push_rounded_rect_cw(
+        &mut path,
+        b.x(3.0),
+        b.y(9.2),
+        18.0 * b.unit,
+        11.0 * b.unit,
+        1.4 * b.unit,
+    );
+    // Slight hollow play triangle cutout inside the body.
+    b.poly_cw(
+        &mut path,
+        &[
+            (10.0, 12.2),
+            (10.0, 17.2),
+            (15.2, 14.7),
+        ],
+    );
+    // Angled top clapper bar.
+    b.poly_cw(
+        &mut path,
+        &[
+            (3.0, 6.2),
+            (19.8, 3.3),
+            (20.6, 7.6),
+            (3.8, 9.2),
+        ],
+    );
+    emit_shape(out, color, 0x00, &path);
+}
+
 fn emit_theater_icon(out: &mut String, btn: Rect, icon_px: f32, theater: bool, color: u32) {
     let b = IconBox::centered(btn, icon_px);
     let mut path = String::with_capacity(256);
@@ -2344,6 +2445,7 @@ pub fn tooltip_text_for(target: HitTarget, state: &OverlayState) -> Option<&'sta
         } else {
             "Stäng av ljud (M)"
         }),
+        HitTarget::Clip => Some("Skapa klipp (Alt+X)"),
         HitTarget::Settings => Some("Inställningar"),
         HitTarget::Theater => Some(if state.theater {
             "Avsluta teaterläge (Alt+T)"
@@ -2369,6 +2471,7 @@ pub fn tooltip_rect_for(layout: &OverlayLayout, target: HitTarget, text: &str) -
     let btn = match target {
         HitTarget::PlayPause => layout.play_pause?,
         HitTarget::VolumeButton => layout.volume_button?,
+        HitTarget::Clip => layout.clip?,
         HitTarget::Settings => layout.settings?,
         HitTarget::Theater => layout.theater?,
         HitTarget::Fullscreen => layout.fullscreen?,
@@ -2616,6 +2719,38 @@ pub fn render_ass_overlay(
         emit_shape(&mut out, COL_WHITE, 0x00, &thumb);
     }
 
+    if let Some(btn) = layout.clip {
+        emit_button_bg(
+            &mut out,
+            btn,
+            scale,
+            hover == Some(HitTarget::Clip),
+            pressed == Some(HitTarget::Clip),
+            false,
+        );
+        emit_clip_icon(&mut out, btn, icon_px, COL_WHITE);
+    }
+
+    if let Some(track) = layout.marker_track {
+        emit_rounded_rect(&mut out, track, track.h * 0.5, COL_WHITE, 0xC8);
+        for &(dot, idx) in &layout.marker_dots {
+            let is_hovered = hover == Some(HitTarget::Marker(idx));
+            let r = if is_hovered {
+                dot.w * 0.5
+            } else {
+                dot.w * 0.36
+            };
+            let mut path = String::with_capacity(140);
+            push_circle_cw(&mut path, dot.center_x(), dot.center_y(), r);
+            emit_shape(
+                &mut out,
+                if is_hovered { COL_WHITE } else { COL_ACCENT_BRIGHT },
+                0x00,
+                &path,
+            );
+        }
+    }
+
     if let Some(btn) = layout.settings {
         emit_button_bg(
             &mut out,
@@ -2671,27 +2806,60 @@ pub fn render_ass_overlay(
         emit_fullscreen_icon(&mut out, btn, icon_px, state.fullscreen, COL_WHITE);
     }
 
-    // 4b. Hover tooltip above bottom control buttons (hidden while quality menu is open).
-    if !quality_menu_open
-        && let Some(h) = hover
-        && let Some(text) = tooltip_text_for(h, state)
-        && let Some(rect) = tooltip_rect_for(layout, h, text)
-    {
-        let escaped = escape_ass_text(text, 64);
-        emit_rounded_rect(&mut out, rect, 4.0 * scale, COL_SURFACE, 0x14);
-        emit_text(
-            &mut out,
-            5,
-            rect.center_x(),
-            rect.center_y(),
-            11.5 * scale,
-            false,
-            COL_WHITE,
-            0x00,
-            false,
-            Some(rect),
-            &escaped,
-        );
+    // 4b. Hover tooltip above bottom control buttons or hovered stream marker.
+    if !quality_menu_open && let Some(h) = hover {
+        if let HitTarget::Marker(idx) = h {
+            if let Some(marker) = state.markers.get(idx)
+                && let Some(&(dot, _)) = layout.marker_dots.iter().find(|&&(_, i)| i == idx)
+            {
+                let escaped = escape_ass_text(&marker.label, 48);
+                if !escaped.is_empty() {
+                    let vw = layout.viewport.width.max(0) as f32;
+                    let tip_h = (24.0 * scale).round();
+                    let est_w = (marker.label.chars().count() as f32 * 6.4 + 18.0) * scale;
+                    let margin = (6.0 * scale).round();
+                    let tip_w = est_w.round().min((vw - margin * 2.0).max(24.0));
+                    let tip_y = dot.y - (8.0 * scale).round() - tip_h;
+                    if tip_y >= 0.0 {
+                        let max_x = (vw - tip_w - margin).max(margin);
+                        let tip_x = (dot.center_x() - tip_w * 0.5).clamp(margin, max_x).round();
+                        let rect = Rect::new(tip_x, tip_y.round(), tip_w, tip_h);
+                        emit_rounded_rect(&mut out, rect, 4.0 * scale, COL_SURFACE, 0x14);
+                        emit_text(
+                            &mut out,
+                            5,
+                            rect.center_x(),
+                            rect.center_y(),
+                            11.5 * scale,
+                            false,
+                            COL_WHITE,
+                            0x00,
+                            false,
+                            Some(rect),
+                            &escaped,
+                        );
+                    }
+                }
+            }
+        } else if let Some(text) = tooltip_text_for(h, state)
+            && let Some(rect) = tooltip_rect_for(layout, h, text)
+        {
+            let escaped = escape_ass_text(text, 64);
+            emit_rounded_rect(&mut out, rect, 4.0 * scale, COL_SURFACE, 0x14);
+            emit_text(
+                &mut out,
+                5,
+                rect.center_x(),
+                rect.center_y(),
+                11.5 * scale,
+                false,
+                COL_WHITE,
+                0x00,
+                false,
+                Some(rect),
+                &escaped,
+            );
+        }
     }
 
     // 5. Settings / quality menu popup (topmost layer).
@@ -2871,6 +3039,7 @@ mod tests {
             title: "Spelar spel i hög fart!".into(),
             channel: "TestKanal".into(),
             viewers: "12 340 tittare".into(),
+            markers: Vec::new(),
         }
     }
 
@@ -3576,5 +3745,65 @@ mod tests {
 
         let ass_menu = render_ass_overlay(&layout, &st, Some(HitTarget::PlayPause), None, true);
         assert!(!ass_menu.contains("Spela (Mellanslag)"));
+    }
+
+    #[test]
+    fn clip_button_layout_tooltip_and_action() {
+        let mut st = sample_state();
+        st.live = true;
+        let narrow = OverlayLayout::compute(vp(360, 240, 1.0), &st, true, false, false);
+        assert!(narrow.clip.is_none());
+
+        let wide = OverlayLayout::compute(vp(1280, 720, 1.0), &st, true, false, false);
+        let clip_rect = wide.clip.expect("clip button visible on wide live viewport");
+        let settings_rect = wide.settings.expect("settings cog visible");
+        assert!(!clip_rect.intersects(settings_rect));
+        assert_eq!(
+            tooltip_text_for(HitTarget::Clip, &st),
+            Some("Skapa klipp (Alt+X)")
+        );
+
+        st.live = false;
+        let offline = OverlayLayout::compute(vp(1280, 720, 1.0), &st, true, false, false);
+        assert!(offline.clip.is_none());
+
+        let mut ctrl = OverlayController::new(vp(1280, 720, 1.0));
+        ctrl.set_enabled(true);
+        ctrl.set_state(sample_state());
+        ctrl.on_mouse_move(clip_rect.center_x(), clip_rect.center_y());
+        assert_eq!(ctrl.cursor_state(), CursorState::Hand);
+        ctrl.on_left_down(clip_rect.center_x(), clip_rect.center_y());
+        let out = ctrl.on_left_up(clip_rect.center_x(), clip_rect.center_y());
+        assert_eq!(out.actions, vec![OverlayAction::CreateClip]);
+    }
+
+    #[test]
+    fn stream_markers_render_and_escape_tooltip() {
+        let mut st = sample_state();
+        st.markers = vec![
+            StreamMarker {
+                label: "{\\fs99}Hostile\nMarker".into(),
+                position: 0.25,
+            },
+            StreamMarker {
+                label: "Kategori: Valorant".into(),
+                position: 0.85,
+            },
+        ];
+        let layout = OverlayLayout::compute(vp(1280, 720, 1.0), &st, true, false, false);
+        assert!(layout.marker_track.is_some());
+        assert_eq!(layout.marker_dots.len(), 2);
+        let (dot0, idx0) = layout.marker_dots[0];
+        assert_eq!(idx0, 0);
+        assert_eq!(
+            layout.hit_test(dot0.center_x(), dot0.center_y()),
+            Some(HitTarget::Marker(0))
+        );
+        assert!(!HitTarget::Marker(0).is_clickable());
+
+        let ass = render_ass_overlay(&layout, &st, Some(HitTarget::Marker(0)), None, false);
+        assert!(ass.contains("\\{"));
+        assert!(!ass.contains("{\\fs99}"));
+        assert!(ass.contains("Hostile Marker"));
     }
 }
