@@ -1318,6 +1318,8 @@ pub fn open_browser_window(
     on_ui!(on_address_key_up() => UiCommand::AddressKeyUp);
     on_ui!(on_address_shift_delete() => UiCommand::AddressShiftDelete);
     on_ui!(on_address_dismiss_suggestions() => UiCommand::AddressDismissSuggestions);
+    on_ui!(on_address_accept_inline() => UiCommand::AddressAcceptInline);
+    on_ui!(on_address_clear_inline() => UiCommand::AddressClearInline);
     on_ui!(on_toggle_bookmark() => UiCommand::ToggleBookmark);
     on_ui!(on_toggle_menu() => UiCommand::ToggleMenu);
     on_ui!(on_open_url(u) => UiCommand::OpenUrl(u.to_string()));
@@ -1361,6 +1363,7 @@ pub fn open_browser_window(
     on_ui!(on_settings_set_adblock_enabled(v) => UiCommand::SettingsSetAdblockEnabled(v));
     on_ui!(on_settings_remove_adblock_site(s) => UiCommand::SettingsRemoveAdblockSite(s.to_string()));
     on_ui!(on_settings_set_bookmark_bar_visible(v) => UiCommand::SettingsSetBookmarkBarVisible(v));
+    on_ui!(on_settings_set_light_theme(v) => UiCommand::SettingsSetLightTheme(v));
     on_ui!(on_settings_pick_download_dir() => UiCommand::SettingsPickDownloadDir);
     on_ui!(on_settings_reset_download_dir() => UiCommand::SettingsResetDownloadDir);
     on_ui!(on_settings_set_ask_where_to_save(v) => UiCommand::SettingsSetAskWhereToSave(v));

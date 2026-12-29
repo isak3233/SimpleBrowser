@@ -167,6 +167,8 @@ pub struct Settings {
     pub default_zoom_percent: i32,
     /// Enable unpacked WebView2 browser extensions (off by default = zero overhead).
     pub extensions_enabled: bool,
+    /// Use light color theme across browser chrome, native pages, popups, and Twitch UI.
+    pub light_theme: bool,
 }
 
 impl Default for Settings {
@@ -188,6 +190,7 @@ impl Default for Settings {
             suspend_after_minutes: 5,
             default_zoom_percent: 100,
             extensions_enabled: false,
+            light_theme: false,
         }
     }
 }
@@ -302,6 +305,7 @@ impl Settings {
             "extensions_enabled".to_string(),
             Value::Bool(self.extensions_enabled),
         );
+        map.insert("light_theme".to_string(), Value::Bool(self.light_theme));
         Value::Object(map)
     }
 }
@@ -543,6 +547,9 @@ pub fn parse_settings_json(raw: &str) -> Settings {
     }
     if let Some(b) = map.get("extensions_enabled").and_then(Value::as_bool) {
         out.extensions_enabled = b;
+    }
+    if let Some(b) = map.get("light_theme").and_then(Value::as_bool) {
+        out.light_theme = b;
     }
 
     out
@@ -923,9 +930,11 @@ mod tests {
             suspend_after_minutes: 15,
             default_zoom_percent: 125,
             extensions_enabled: true,
+            light_theme: true,
         };
 
         assert!(!Settings::default().extensions_enabled);
+        assert!(!Settings::default().light_theme);
 
         writer.save(&s);
         writer.flush();

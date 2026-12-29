@@ -16,6 +16,7 @@ export struct SettingsData {
     adblock-enabled: bool,
     adblock-env-locked: bool,
     bookmark-bar-visible: bool,
+    light-theme: bool,
     download-dir: string,
     download-dir-is-custom: bool,
     ask-where-to-save: bool,
@@ -96,7 +97,7 @@ component ChoicePill inherits Rectangle {
             text: root.label;
             color: !root.enabled
                 ? Theme.text-disabled
-                : (root.active ? #ffffff : Theme.text-secondary);
+                : (root.active ? Theme.text-primary : Theme.text-secondary);
             font-family: Theme.font-family;
             font-size: 12px;
             font-weight: root.active ? 600 : 400;
@@ -341,6 +342,7 @@ export component SettingsPage inherits Rectangle {
     callback set-twitch-block-ads(bool);
     callback remove-adblock-paused-site(string);
     callback set-bookmark-bar-visible(bool);
+    callback set-light-theme(bool);
     callback pick-download-dir();
     callback reset-download-dir();
     callback set-ask-where-to-save(bool);
@@ -641,6 +643,39 @@ export component SettingsPage inherits Rectangle {
                 // 3. Utseende och zoom
                 SettingsCard {
                     heading: "Utseende och visning";
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        alignment: stretch;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+
+                            Text {
+                                text: "Ljust tema";
+                                color: Theme.text-primary;
+                                font-family: Theme.font-family;
+                                font-size: 13px;
+                            }
+                            Text {
+                                text: "Byter mellan mörkt och ljust färgtema för webbläsaren och Twitch-sidorna.";
+                                color: Theme.text-muted;
+                                font-family: Theme.font-family;
+                                font-size: 11.5px;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        ToggleSwitch {
+                            y: (parent.height - self.height) / 2;
+                            checked: root.data.light-theme;
+                            accessible-name: "Ljust tema";
+                            toggled(v) => { root.set-light-theme(v); }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
 
                     HorizontalLayout {
                         spacing: 12px;

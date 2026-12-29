@@ -25,6 +25,73 @@ pub enum AddressAction {
     Empty,
 }
 
+/// Returns the remaining suffix to show inline inside the address bar when `typed` is a
+/// case-insensitive prefix of `candidate_url` (or of the URL without scheme / `www.`).
+/// Multi-word inputs (containing whitespace) are never autocompleted.
+pub fn compute_inline_autocomplete(typed: &str, candidate_url: &str) -> Option<String> {
+    if typed.is_empty() || typed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let typed_lower = typed.to_lowercase();
+    let cand = candidate_url.trim();
+    if cand.is_empty() {
+        return None;
+    }
+
+    let without_scheme = cand
+        .strip_prefix("https://")
+        .or_else(|| cand.strip_prefix("http://"))
+        .unwrap_or(cand);
+    let without_www = without_scheme
+        .strip_prefix("www.")
+        .unwrap_or(without_scheme);
+
+    for raw in [cand, without_scheme, without_www] {
+        // Strip a lone trailing slash on a bare host (`example.com/` -> `example.com`).
+        let normalized = match raw.strip_suffix('/') {
+            Some(stripped)
+                if !stripped.contains('/')
+                    || (stripped.starts_with("https://")
+                        && !stripped["https://".len()..].contains('/'))
+                    || (stripped.starts_with("http://")
+                        && !stripped["http://".len()..].contains('/')) =>
+            {
+                stripped
+            }
+            _ => raw,
+        };
+        if let Some(rest) = strip_prefix_case_insensitive(normalized, &typed_lower)
+            && !rest.is_empty()
+        {
+            return Some(rest.to_string());
+        }
+    }
+    None
+}
+
+fn strip_prefix_case_insensitive<'a>(haystack: &'a str, lower_prefix: &str) -> Option<&'a str> {
+    let mut h_idx = 0;
+    let mut p_chars = lower_prefix.chars();
+    let mut next_p = p_chars.next()?;
+    for (byte_idx, ch) in haystack.char_indices() {
+        let mut ch_lower = ch.to_lowercase();
+        for lc in ch_lower.by_ref() {
+            if lc != next_p {
+                return None;
+            }
+            match p_chars.next() {
+                Some(np) => next_p = np,
+                None => {
+                    h_idx = byte_idx + ch.len_utf8();
+                    return Some(&haystack[h_idx..]);
+                }
+            }
+        }
+    }
+    let _ = h_idx;
+    None
+}
+
 /// Returns `true` if the input starts with the internal `simple:` scheme
 /// (ignoring surrounding whitespace and ASCII control characters, case-insensitively).
 pub fn is_simple_scheme(raw: &str) -> bool {
@@ -693,6 +760,38 @@ mod tests {
         assert_ne!(
             url_origin_and_path("https://example.com/page1"),
             url_origin_and_path("https://example.com/page2")
+        );
+    }
+
+    #[test]
+    fn computes_inline_autocomplete_suffixes() {
+        assert_eq!(
+            compute_inline_autocomplete("x", "https://x.com/home"),
+            Some(".com/home".into())
+        );
+        assert_eq!(
+            compute_inline_autocomplete("x.c", "https://x.com/home"),
+            Some("om/home".into())
+        );
+        assert_eq!(
+            compute_inline_autocomplete("https://x", "https://x.com/home"),
+            Some(".com/home".into())
+        );
+        assert_eq!(
+            compute_inline_autocomplete("www.ex", "https://www.example.com/"),
+            Some("ample.com".into())
+        );
+        assert_eq!(
+            compute_inline_autocomplete("hello world", "https://hello.com"),
+            None
+        );
+        assert_eq!(
+            compute_inline_autocomplete("z", "https://x.com/home"),
+            None
+        );
+        assert_eq!(
+            compute_inline_autocomplete("", "https://x.com/home"),
+            None
         );
     }
 }

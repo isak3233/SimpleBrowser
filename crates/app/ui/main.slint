@@ -72,6 +72,7 @@ import {
 } from "extensions_page.slint";
 
 export {
+    Theme,
     TabInfo,
     PageKind,
     TwitchTheme,
@@ -130,6 +131,7 @@ export component MainWindow inherits Window {
     in property <[TabInfo]> tabs;
     in property <int> active-tab-id: -1;
     in-out property <string> address-text: "";
+    in-out property <string> address-inline-suffix: "";
     in property <PageKind> page-kind: PageKind.new-tab;
     in property <bool> can-go-back: false;
     in property <bool> can-go-forward: false;
@@ -251,6 +253,8 @@ export component MainWindow inherits Window {
     callback address-shift-delete();
     callback address-dismiss-suggestions();
     callback address-cancelled();
+    callback address-accept-inline();
+    callback address-clear-inline();
     callback go-back();
     callback go-forward();
     callback reload();
@@ -297,6 +301,7 @@ export component MainWindow inherits Window {
     callback settings-set-adblock-enabled(bool);
     callback settings-remove-adblock-site(string);
     callback settings-set-bookmark-bar-visible(bool);
+    callback settings-set-light-theme(bool);
     callback settings-pick-download-dir();
     callback settings-reset-download-dir();
     callback settings-set-ask-where-to-save(bool);
@@ -361,6 +366,7 @@ export component MainWindow inherits Window {
             height: root.fullscreen ? 0px : Theme.toolbar-height;
             clip: true;
             address-text <=> root.address-text;
+            address-inline-suffix <=> root.address-inline-suffix;
             can-go-back: root.can-go-back;
             can-go-forward: root.can-go-forward;
             loading: root.loading;
@@ -389,6 +395,8 @@ export component MainWindow inherits Window {
             address-shift-delete => { root.address-shift-delete(); }
             address-dismiss-suggestions => { root.address-dismiss-suggestions(); }
             address-cancelled => { root.address-cancelled(); }
+            address-accept-inline => { root.address-accept-inline(); }
+            address-clear-inline => { root.address-clear-inline(); }
             go-back => { root.go-back(); }
             go-forward => { root.go-forward(); }
             reload => { root.reload(); }
@@ -585,6 +593,7 @@ export component MainWindow inherits Window {
                 set-twitch-block-ads(v) => { root.settings-set-twitch-block-ads(v); }
                 remove-adblock-paused-site(s) => { root.settings-remove-adblock-site(s); }
                 set-bookmark-bar-visible(v) => { root.settings-set-bookmark-bar-visible(v); }
+                set-light-theme(v) => { root.settings-set-light-theme(v); }
                 pick-download-dir => { root.settings-pick-download-dir(); }
                 reset-download-dir => { root.settings-reset-download-dir(); }
                 set-ask-where-to-save(v) => { root.settings-set-ask-where-to-save(v); }

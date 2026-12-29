@@ -561,13 +561,13 @@ export component TwitchActionButton inherits Rectangle {
             height: 16px;
             y: 8px;
             source: root.icon;
-            colorize: #ffffff;
+            colorize: root.primary ? #ffffff : TwitchTheme.text-primary;
             image-fit: contain;
         }
 
         if root.label != "" : Text {
             text: root.label;
-            color: TwitchTheme.text-primary;
+            color: root.primary ? #ffffff : TwitchTheme.text-primary;
             font-family: TwitchTheme.font-family;
             font-size: 14px;
             font-weight: 600;

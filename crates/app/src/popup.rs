@@ -528,6 +528,7 @@ struct PopupInner {
     menu_state: MenuState,
     idle_destroy_delay: Duration,
     idle_timer: Timer,
+    light_theme: bool,
     /// Temporary thread-local `WH_MOUSE` hook handle, installed ONLY while `visible == true`.
     mouse_hook: Option<isize>,
     on_created: Option<CreatedCb>,
@@ -564,6 +565,7 @@ impl PopupInner {
             },
             idle_destroy_delay: Duration::from_secs(DEFAULT_IDLE_DESTROY_SECS),
             idle_timer: Timer::default(),
+            light_theme: false,
             mouse_hook: None,
             on_created: None,
             on_suggestion_activate: None,
@@ -647,6 +649,13 @@ impl PopupController {
     #[allow(dead_code)] // Used by fas5_preview and tests; GLUE uses the 10 s default.
     pub fn set_idle_destroy_delay(&self, delay: Duration) {
         self.inner.borrow_mut().idle_destroy_delay = delay;
+    }
+
+    pub fn set_light_theme(&self, light: bool) {
+        self.inner.borrow_mut().light_theme = light;
+        if let Some(popup) = self.inner.borrow().window.as_ref() {
+            popup.global::<crate::Theme>().set_light(light);
+        }
     }
 
     pub fn on_created(&self, cb: impl Fn(&PopupWindow) + 'static) {
@@ -1294,6 +1303,9 @@ impl PopupController {
         });
 
         let popup = PopupWindow::new().expect("Failed to create PopupWindow");
+        popup
+            .global::<crate::Theme>()
+            .set_light(self.inner.borrow().light_theme);
         if let Some(cb) = self.inner.borrow().on_created.as_ref() {
             cb(&popup);
         }

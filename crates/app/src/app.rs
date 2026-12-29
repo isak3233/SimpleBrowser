@@ -29,8 +29,9 @@ use crate::adblock::{
     registrable_domain, trim_process_memory,
 };
 use crate::address::{
-    AddressAction, fallback_title_from_url, has_url_userinfo, is_dangerous_scheme,
-    is_simple_scheme, resolve_address_with_search, url_origin_and_path, validate_mpv_stream_url,
+    AddressAction, compute_inline_autocomplete, fallback_title_from_url, has_url_userinfo,
+    is_dangerous_scheme, is_simple_scheme, resolve_address_with_search, url_origin_and_path,
+    validate_mpv_stream_url,
 };
 use crate::downloads::{
     DownloadItem, DownloadState, DownloadStore, choose_download_filename, default_downloads_dir,
@@ -325,6 +326,8 @@ pub enum UiCommand {
     AddressKeyUp,
     AddressShiftDelete,
     AddressDismissSuggestions,
+    AddressAcceptInline,
+    AddressClearInline,
     AddressCancelled,
     ActivateSuggestion(String),
     DeleteHistorySuggestion(String),
@@ -377,6 +380,7 @@ pub enum UiCommand {
     SettingsSetAdblockEnabled(bool),
     SettingsRemoveAdblockSite(String),
     SettingsSetBookmarkBarVisible(bool),
+    SettingsSetLightTheme(bool),
     SettingsPickDownloadDir,
     SettingsResetDownloadDir,
     SettingsSetAskWhereToSave(bool),
@@ -865,6 +869,8 @@ pub struct AppController {
     history_load_gen: Cell<u64>,
     history_load_in_flight: Cell<Option<u64>>,
     pending_suggest_query: RefCell<Option<String>>,
+    last_address_typed: RefCell<String>,
+    inline_autocomplete_url: RefCell<Option<String>>,
     title_writes: RefCell<TitleWriteCoalescer>,
     title_flush_timer: RefCell<Timer>,
     spa_visits: RefCell<SpaVisitCoalescer>,
@@ -1164,6 +1170,8 @@ impl SharedApp {
             history_load_gen: Cell::new(0),
             history_load_in_flight: Cell::new(None),
             pending_suggest_query: RefCell::new(None),
+            last_address_typed: RefCell::new(String::new()),
+            inline_autocomplete_url: RefCell::new(None),
             title_writes: RefCell::new(TitleWriteCoalescer::default()),
             title_flush_timer: RefCell::new(Timer::default()),
             spa_visits: RefCell::new(SpaVisitCoalescer::default()),
@@ -1219,6 +1227,7 @@ impl SharedApp {
             }
         });
         controller.wire_popup_callbacks();
+        controller.apply_theme(self.settings.borrow().light_theme);
 
         if let Some(restore) = self.next_window.borrow_mut().take() {
             controller.take_restore(restore);
@@ -1345,7 +1354,9 @@ impl SharedApp {
     }
 
     fn broadcast_settings_changed(&self) {
+        let light = self.settings.borrow().light_theme;
         for win in self.windows_snapshot() {
+            win.apply_theme(light);
             if win
                 .tabs
                 .borrow()
@@ -3039,6 +3050,8 @@ impl AppController {
             UiCommand::AddressKeyUp => self.cmd_address_key_up(),
             UiCommand::AddressShiftDelete => self.cmd_address_shift_delete(),
             UiCommand::AddressDismissSuggestions => self.cmd_address_dismiss_suggestions(),
+            UiCommand::AddressAcceptInline => self.cmd_address_accept_inline(),
+            UiCommand::AddressClearInline => self.cmd_address_clear_inline(),
             UiCommand::AddressCancelled => self.cmd_address_cancelled(),
             UiCommand::ActivateSuggestion(url) => self.cmd_activate_suggestion(url),
             UiCommand::DeleteHistorySuggestion(url) => self.cmd_delete_history_suggestion(&url),
@@ -3128,6 +3141,7 @@ impl AppController {
             UiCommand::SettingsSetBookmarkBarVisible(v) => {
                 self.cmd_settings_set_bookmark_bar_visible(v)
             }
+            UiCommand::SettingsSetLightTheme(v) => self.cmd_settings_set_light_theme(v),
             UiCommand::SettingsPickDownloadDir => self.cmd_settings_pick_download_dir(),
             UiCommand::SettingsResetDownloadDir => self.cmd_settings_reset_download_dir(),
             UiCommand::SettingsSetAskWhereToSave(v) => self.cmd_settings_set_ask_where_to_save(v),
@@ -4328,6 +4342,7 @@ impl AppController {
         // If a suggestion row is explicitly selected via Up/Down, Enter opens that suggestion.
         // Without a selection (selected_index == -1), Enter behaves identically to today.
         *self.pending_suggest_query.borrow_mut() = None;
+        self.clear_inline_autocomplete();
         let selected_url = self
             .popup
             .selected_suggestion()
@@ -4345,6 +4360,7 @@ impl AppController {
 
     fn cmd_address_cancelled(self: &Rc<Self>) {
         *self.pending_suggest_query.borrow_mut() = None;
+        self.clear_inline_autocomplete();
         self.hide_popup();
         self.clear_address_focus();
         self.sync_ui(true);
@@ -7269,7 +7285,7 @@ impl AppController {
             self.popup.selected_index(),
             self.popup.mode(),
         ) {
-            self.show_suggestions_for_query(&current_text, -1);
+            self.show_suggestions_for_query(&current_text, -1, false);
         }
     }
 
@@ -7416,6 +7432,7 @@ impl AppController {
             }
         } else {
             *self.pending_suggest_query.borrow_mut() = None;
+            self.clear_inline_autocomplete();
             if self.popup.mode() == Some(PopupMode::Suggestions) {
                 self.hide_popup();
             }
@@ -7426,20 +7443,58 @@ impl AppController {
     fn cmd_address_edited(&self, text: &str) {
         if self.shared.exiting.get() || self.is_fullscreen() {
             *self.pending_suggest_query.borrow_mut() = None;
+            self.clear_inline_autocomplete();
             self.hide_popup();
             return;
         }
+        let allow_inline = {
+            let mut prev = self.last_address_typed.borrow_mut();
+            let growing = text.chars().count() > prev.chars().count()
+                || (!prev.is_empty() && !prev.starts_with(text));
+            prev.clear();
+            prev.push_str(text);
+            growing
+        };
         if text.trim().is_empty() {
             *self.pending_suggest_query.borrow_mut() = None;
+            self.clear_inline_autocomplete();
             if self.popup.mode() == Some(PopupMode::Suggestions) {
                 self.hide_popup();
             }
             return;
         }
-        self.show_suggestions_for_query(text, -1);
+        self.show_suggestions_for_query(text, -1, allow_inline);
     }
 
-    fn show_suggestions_for_query(&self, query: &str, selected_index: i32) {
+    fn clear_inline_autocomplete(&self) {
+        *self.inline_autocomplete_url.borrow_mut() = None;
+        if let Some(ui) = self.ui.upgrade()
+            && !ui.get_address_inline_suffix().is_empty()
+        {
+            ui.set_address_inline_suffix(SharedString::default());
+        }
+    }
+
+    fn cmd_address_accept_inline(&self) {
+        let Some(ui) = self.ui.upgrade() else {
+            return;
+        };
+        let suffix = ui.get_address_inline_suffix().to_string();
+        if suffix.is_empty() {
+            return;
+        }
+        let full = format!("{}{}", ui.get_address_text(), suffix);
+        self.clear_inline_autocomplete();
+        *self.last_address_typed.borrow_mut() = full.clone();
+        ui.invoke_set_address_typed(SharedString::from(full.as_str()));
+        self.show_suggestions_for_query(&full, -1, false);
+    }
+
+    fn cmd_address_clear_inline(&self) {
+        self.clear_inline_autocomplete();
+    }
+
+    fn show_suggestions_for_query(&self, query: &str, selected_index: i32, allow_inline: bool) {
         if self.shared.exiting.get() {
             return;
         }
@@ -7463,8 +7518,30 @@ impl AppController {
             self.shared.store
                 .suggest_with_search(query, crate::popup::MAX_SUGGESTIONS, &search_template);
         if suggestions.is_empty() {
+            self.clear_inline_autocomplete();
             self.hide_popup();
             return;
+        }
+        if allow_inline && selected_index < 0 {
+            let inline = suggestions.iter().find_map(|s| {
+                if matches!(s.kind, StoreSuggestionKind::Bookmark | StoreSuggestionKind::History) {
+                    compute_inline_autocomplete(query, &s.url)
+                        .map(|suffix| (suffix, s.url.clone()))
+                } else {
+                    None
+                }
+            });
+            match inline {
+                Some((suffix, url)) => {
+                    *self.inline_autocomplete_url.borrow_mut() = Some(url);
+                    if let Some(ui) = self.ui.upgrade() {
+                        ui.set_address_inline_suffix(SharedString::from(suffix.as_str()));
+                    }
+                }
+                None => self.clear_inline_autocomplete(),
+            }
+        } else {
+            self.clear_inline_autocomplete();
         }
         let items = suggestions
             .into_iter()
@@ -7492,6 +7569,7 @@ impl AppController {
         if self.is_fullscreen() {
             return;
         }
+        self.clear_inline_autocomplete();
         if self.popup.mode() == Some(PopupMode::Suggestions) {
             let _ = self.popup.select_next();
             return;
@@ -7501,10 +7579,11 @@ impl AppController {
             .upgrade()
             .map(|u| u.get_address_text().to_string())
             .unwrap_or_default();
-        self.show_suggestions_for_query(&query, 0);
+        self.show_suggestions_for_query(&query, 0, false);
     }
 
     fn cmd_address_key_up(&self) {
+        self.clear_inline_autocomplete();
         if self.popup.mode() == Some(PopupMode::Suggestions) {
             let _ = self.popup.select_prev();
         }
@@ -7532,6 +7611,7 @@ impl AppController {
 
     fn cmd_address_dismiss_suggestions(&self) {
         *self.pending_suggest_query.borrow_mut() = None;
+        self.clear_inline_autocomplete();
         if self.popup.mode() == Some(PopupMode::Suggestions) {
             self.hide_popup();
         }
@@ -10546,6 +10626,7 @@ impl AppController {
             adblock_enabled: self.shared.adblock_runtime.is_enabled(),
             adblock_env_locked: self.shared.cfg.adblock_env_override.is_some(),
             bookmark_bar_visible: self.bookmark_bar_visible.get(),
+            light_theme: s.light_theme,
             download_dir: effective_dl.into(),
             download_dir_is_custom: s.download_dir.is_some(),
             ask_where_to_save: s.ask_where_to_save,
@@ -10699,6 +10780,20 @@ impl AppController {
         self.shared.settings.borrow_mut().bookmark_bar = Some(visible);
         self.save_settings_now();
         self.shared.broadcast_bookmark_bar_visible(visible);
+    }
+
+    fn apply_theme(&self, light: bool) {
+        if let Some(ui) = self.ui.upgrade() {
+            ui.global::<crate::Theme>().set_light(light);
+            ui.global::<crate::TwitchTheme>().set_light(light);
+        }
+        self.popup.set_light_theme(light);
+    }
+
+    fn cmd_settings_set_light_theme(self: &Rc<Self>, light: bool) {
+        self.shared.settings.borrow_mut().light_theme = light;
+        self.save_settings_now();
+        self.shared.broadcast_settings_changed();
     }
 
     fn cmd_settings_pick_download_dir(&self) {

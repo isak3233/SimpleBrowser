@@ -3,46 +3,48 @@ import "../fonts/Inter-SemiBold.ttf";
 import "../fonts/Inter-Bold.ttf";
 
 export global TwitchTheme {
-    // Core Twitch dark-theme palette
-    out property <color> bg-page: #0e0e10;
-    out property <color> bg-surface: #18181b;
-    out property <color> bg-sidebar: #1f1f23;
-    out property <color> bg-elevated: #1f1f23;
-    out property <color> bg-hover: #26262c;
-    out property <color> bg-active: #323239;
-    out property <color> bg-button-secondary: #2f2f35;
-    out property <color> bg-button-secondary-hover: #3c3c44;
-    out property <color> bg-button-secondary-active: #46464f;
-    out property <color> bg-tag: #323239;
-    out property <color> bg-tag-hover: #3f3f46;
-    out property <color> bg-input: #0e0e10;
-    out property <color> bg-overlay: #0e0e10cc;
-    out property <color> bg-viewer-pill: #00000099;
+    in-out property <bool> light: false;
+
+    // Core Twitch palette (dark by default, light matching twitch.tv when toggled)
+    out property <color> bg-page: root.light ? #f7f7f8 : #0e0e10;
+    out property <color> bg-surface: root.light ? #ffffff : #18181b;
+    out property <color> bg-sidebar: root.light ? #efeff1 : #1f1f23;
+    out property <color> bg-elevated: root.light ? #ffffff : #1f1f23;
+    out property <color> bg-hover: root.light ? #e5e5e9 : #26262c;
+    out property <color> bg-active: root.light ? #d9d9df : #323239;
+    out property <color> bg-button-secondary: root.light ? #e6e6ea : #2f2f35;
+    out property <color> bg-button-secondary-hover: root.light ? #d8d8de : #3c3c44;
+    out property <color> bg-button-secondary-active: root.light ? #cacad2 : #46464f;
+    out property <color> bg-tag: root.light ? #e6e6ea : #323239;
+    out property <color> bg-tag-hover: root.light ? #d8d8de : #3f3f46;
+    out property <color> bg-input: root.light ? #ffffff : #0e0e10;
+    out property <color> bg-overlay: root.light ? #0e0e1099 : #0e0e10cc;
+    out property <color> bg-viewer-pill: root.light ? #000000aa : #00000099;
 
     // Borders & dividers
-    out property <color> border-subtle: #2f2f35;
-    out property <color> border-divider: #26262c;
-    out property <color> border-input: #53535f7a;
-    out property <color> border-input-hover: #7a7a8899;
+    out property <color> border-subtle: root.light ? #dedee3 : #2f2f35;
+    out property <color> border-divider: root.light ? #e5e5e9 : #26262c;
+    out property <color> border-input: root.light ? #adadb8 : #53535f7a;
+    out property <color> border-input-hover: root.light ? #848494 : #7a7a8899;
     out property <color> border-focus: #a970ff;
 
     // Text
-    out property <color> text-primary: #efeff1;
-    out property <color> text-alt: #dedee3;
-    out property <color> text-secondary: #adadb8;
-    out property <color> text-muted: #848494;
-    out property <color> text-disabled: #53535f;
+    out property <color> text-primary: root.light ? #0e0e10 : #efeff1;
+    out property <color> text-alt: root.light ? #1f1f23 : #dedee3;
+    out property <color> text-secondary: root.light ? #53535f : #adadb8;
+    out property <color> text-muted: root.light ? #6c6c78 : #848494;
+    out property <color> text-disabled: root.light ? #a1a1ad : #53535f;
 
     // Brand-inspired purple accent & semantic colours
     out property <color> accent: #9147ff;
     out property <color> accent-hover: #772ce8;
     out property <color> accent-pressed: #5c16c5;
-    out property <color> link: #bf94ff;
-    out property <color> link-hover: #a970ff;
+    out property <color> link: root.light ? #772ce8 : #bf94ff;
+    out property <color> link-hover: root.light ? #5c16c5 : #a970ff;
     out property <color> live-red: #eb0400;
-    out property <color> viewer-red: #ff8280;
-    out property <color> success: #00db84;
-    out property <color> danger: #ff4f4d;
+    out property <color> viewer-red: root.light ? #c90000 : #ff8280;
+    out property <color> success: root.light ? #008a52 : #00db84;
+    out property <color> danger: root.light ? #cc0000 : #ff4f4d;
 
     // Typography
     out property <string> font-family: "Inter";

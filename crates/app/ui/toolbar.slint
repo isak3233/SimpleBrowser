@@ -49,6 +49,7 @@ component NavIconButton inherits Rectangle {
 
 export component Toolbar inherits Rectangle {
     in-out property <string> address-text;
+    in-out property <string> address-inline-suffix: "";
     in property <bool> can-go-back: false;
     in property <bool> can-go-forward: false;
     in property <bool> loading: false;
@@ -86,6 +87,8 @@ export component Toolbar inherits Rectangle {
     callback address-shift-delete();
     callback address-dismiss-suggestions();
     callback address-cancelled();
+    callback address-accept-inline();
+    callback address-clear-inline();
     callback go-back();
     callback go-forward();
     callback reload();
@@ -230,14 +233,52 @@ export component Toolbar inherits Rectangle {
                 overflow: elide;
             }
 
-            // FocusScope catches suggestion navigation keys and Escape bubbled from TextInput
+            // FocusScope catches suggestion navigation keys, inline autocomplete keys, and Escape
             FocusScope {
                 x: 32px;
                 y: 0px;
                 width: max(0px, parent.width - (root.bookmarkable ? 64px : 46px));
                 height: parent.height;
 
+                prefix-measure := Text {
+                    visible: false;
+                    text: root.address-text;
+                    font-family: Theme.font-family;
+                    font-size: 13px;
+                }
+
+                // Inline URL autocomplete suffix (selected look like Chromium/Brave)
+                if address-input.has-focus && root.address-text != "" && root.address-inline-suffix != "" : Rectangle {
+                    x: prefix-measure.preferred-width;
+                    y: (parent.height - 19px) / 2;
+                    width: max(0px, min(inline-txt.preferred-width + 2px, parent.width - prefix-measure.preferred-width));
+                    height: 19px;
+                    border-radius: 2px;
+                    background: #fb542b47;
+                    clip: true;
+
+                    inline-txt := Text {
+                        x: 0px;
+                        y: 0px;
+                        height: parent.height;
+                        text: root.address-inline-suffix;
+                        color: Theme.text-primary;
+                        font-family: Theme.font-family;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
                 key-pressed(ev) => {
+                    if (ev.text == Key.Tab && root.address-inline-suffix != "") {
+                        root.address-accept-inline();
+                        return accept;
+                    }
+                    if ((ev.text == Key.Backspace || ev.text == Key.Delete) && root.address-inline-suffix != "") {
+                        root.address-clear-inline();
+                        return accept;
+                    }
                     if (ev.text == Key.DownArrow) {
                         root.address-key-down();
                         return accept;
@@ -251,6 +292,9 @@ export component Toolbar inherits Rectangle {
                         return accept;
                     }
                     if (ev.text == Key.Escape) {
+                        if (root.address-inline-suffix != "") {
+                            root.address-clear-inline();
+                        }
                         if (root.suggestions-open) {
                             root.address-dismiss-suggestions();
                             return accept;
@@ -285,6 +329,8 @@ export component Toolbar inherits Rectangle {
                             if (!root.suppress-focus-select) {
                                 self.select-all();
                             }
+                        } else {
+                            root.address-inline-suffix = "";
                         }
                         root.address-focus-changed(self.has-focus);
                     }
@@ -294,8 +340,12 @@ export component Toolbar inherits Rectangle {
                     }
 
                     accepted => {
-                        root.saved-url = self.text;
-                        root.navigate(root.saved-url);
+                        let target = root.address-inline-suffix != ""
+                            ? (root.address-text + root.address-inline-suffix)
+                            : self.text;
+                        root.address-inline-suffix = "";
+                        root.saved-url = target;
+                        root.navigate(target);
                         self.clear-focus();
                     }
                 }
