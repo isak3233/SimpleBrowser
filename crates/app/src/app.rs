@@ -2959,6 +2959,22 @@ impl AppController {
                     }
                     self.open_twitch_tab_as_web(tab_id, url);
                 }
+                TwitchAction::OpenExternalWeb(url) => {
+                    if need_sync {
+                        self.sync_ui(false);
+                        need_sync = false;
+                    }
+                    if url.starts_with("https://") {
+                        let force_twitch_web = crate::router::is_twitch_domain(&url);
+                        let prev_active = self.tabs.borrow().active_id();
+                        let new_id = self
+                            .tabs
+                            .borrow_mut()
+                            .open_tab_for_page(OpenPosition::End, true);
+                        self.hide_tab_view(prev_active, false);
+                        self.navigate_tab_to_web(new_id, url, true, force_twitch_web);
+                    }
+                }
                 TwitchAction::ToggleFullscreen => {
                     if need_sync {
                         self.sync_ui(false);

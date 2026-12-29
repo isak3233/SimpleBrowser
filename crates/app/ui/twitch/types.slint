@@ -185,6 +185,9 @@ export global TwitchChannel {
     in property <string> title: "";
     in property <string> game: "";
     in property <string> viewers: "";
+    in property <string> prev-viewers: "";
+    in property <int> viewers-dir: 0;
+    in property <int> viewers-seq: 0;
     in property <string> uptime: "";
     in property <[string]> uptime-chars: [];
     in property <image> avatar;
@@ -279,6 +282,7 @@ export global TwitchChannel {
     callback claim-points();
     callback request-emote-preview(string);
     callback dismiss-chat-card(string);
+    callback open-web-url(string);
 
     // Internal helpers used by TwitchChannelPage / TwitchChat to keep `out` properties read-only from Rust.
     // A wheel step over the page or the video; positive is up, as in PointerScrollEvent.

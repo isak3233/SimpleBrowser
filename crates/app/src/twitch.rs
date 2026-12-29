@@ -129,6 +129,7 @@ pub enum TwitchEvent {
     OpenGame,
     RequestEmotePreview(String),
     DismissChatCard(String),
+    OpenWebUrl(String),
 
     // UI callbacks (navigation and browse pages)
     Open(TwitchRoute),
@@ -255,6 +256,7 @@ impl TwitchEvent {
             | Self::OpenGame
             | Self::RequestEmotePreview(_)
             | Self::DismissChatCard(_)
+            | Self::OpenWebUrl(_)
             | Self::Open(_)
             | Self::HomeSearch(_)
             | Self::HomeOpenChannel(_)
@@ -307,6 +309,7 @@ pub enum TwitchAction {
         tab_id: i32,
         url: String,
     },
+    OpenExternalWeb(String),
     ToggleFullscreen,
     /// A claim waits for a `Client-Integrity` token.
     NeedIntegrity {
@@ -351,6 +354,9 @@ struct ChannelTabState {
     game: String,
     game_slug: String,
     viewers: u64,
+    prev_viewers_text: String,
+    viewers_dir: i32,
+    viewers_seq: i32,
     started_at: String,
     followers: String,
     description: String,
@@ -434,6 +440,9 @@ impl ChannelTabState {
             game: String::new(),
             game_slug: String::new(),
             viewers: 0,
+            prev_viewers_text: String::new(),
+            viewers_dir: 0,
+            viewers_seq: 0,
             started_at: String::new(),
             followers: String::new(),
             description: String::new(),
@@ -629,6 +638,7 @@ pub fn wire_ui(ui: &MainWindow, post: EventPoster) {
     on!(TwitchChannel.on_open_game() => E::OpenGame);
     on!(TwitchChannel.on_request_emote_preview(url) => E::RequestEmotePreview(url.into()));
     on!(TwitchChannel.on_dismiss_chat_card(id) => E::DismissChatCard(id.into()));
+    on!(TwitchChannel.on_open_web_url(url) => E::OpenWebUrl(url.into()));
     on!(TwitchShell.on_open_home() => E::Open(TwitchRoute::Home));
     on!(TwitchShell.on_open_following() => E::Open(TwitchRoute::Following));
     on!(TwitchShell.on_open_browse() => E::Open(TwitchRoute::Categories));
@@ -1703,6 +1713,13 @@ impl TwitchController {
                     }
                 }
                 Vec::new()
+            }
+            TwitchEvent::OpenWebUrl(url) => {
+                if let Some(valid) = sanitize_twitch_action_url(&url) {
+                    vec![TwitchAction::OpenExternalWeb(valid)]
+                } else {
+                    Vec::new()
+                }
             }
             TwitchEvent::LoadMore => self.load_more(),
             TwitchEvent::ImageWanted {
@@ -2878,7 +2895,8 @@ impl TwitchController {
                         ch.game = live.game;
                         ch.game_slug = live.game_slug;
                         ch.tags = live.tags;
-                        ch.viewers = live.viewers;
+                        let was_live = ch.status == TwitchStatus::Live;
+                        apply_viewer_delta(ch, was_live, live.viewers);
                         ch.started_at = live.started_at;
                         ch.rewards.broadcast_id = live.broadcast_id;
 
@@ -2927,6 +2945,8 @@ impl TwitchController {
                         ch.game_slug.clear();
                         ch.tags.clear();
                         ch.viewers = 0;
+                        ch.prev_viewers_text.clear();
+                        ch.viewers_dir = 0;
                         ch.started_at.clear();
                         ch.rewards.broadcast_id.clear();
                         ch.qualities.clear();
@@ -4051,7 +4071,7 @@ impl TwitchController {
         }
 
         let settings = self.current_settings();
-        let snapshot = {
+        let (snapshot, viewer_meta) = {
             let mut channels = self.channels.borrow_mut();
             let Some(ch) = channels.get_mut(&tab_id) else {
                 return;
@@ -4065,29 +4085,37 @@ impl TwitchController {
                 })
                 .collect();
             (
-                ch.status,
-                ch.message.clone(),
-                ch.display_name.clone(),
-                ch.title.clone(),
-                ch.game.clone(),
-                if ch.status == TwitchStatus::Live {
-                    format_viewers_sv(ch.viewers)
-                } else {
-                    String::new()
-                },
-                if ch.status == TwitchStatus::Live {
-                    format_uptime(&ch.started_at)
-                } else {
-                    String::new()
-                },
-                ch.avatar_url.clone(),
-                quals,
-                ch.selected_quality_id.clone(),
-                ch.paused,
-                ch.muted,
-                ch.chat_status.clone(),
-                formatted_modes_now(ch),
-                ch.awaiting_play,
+                (
+                    ch.status,
+                    ch.message.clone(),
+                    ch.display_name.clone(),
+                    ch.title.clone(),
+                    ch.game.clone(),
+                    if ch.status == TwitchStatus::Live {
+                        format_viewers_sv(ch.viewers)
+                    } else {
+                        String::new()
+                    },
+                    if ch.status == TwitchStatus::Live {
+                        format_uptime(&ch.started_at)
+                    } else {
+                        String::new()
+                    },
+                    ch.avatar_url.clone(),
+                    quals,
+                    ch.selected_quality_id.clone(),
+                    ch.paused,
+                    ch.muted,
+                    ch.chat_status.clone(),
+                    formatted_modes_now(ch),
+                    ch.awaiting_play,
+                ),
+                (
+                    ch.login.clone(),
+                    ch.prev_viewers_text.clone(),
+                    ch.viewers_dir,
+                    ch.viewers_seq,
+                ),
             )
         };
 
@@ -4108,13 +4136,18 @@ impl TwitchController {
             chat_modes,
             awaiting_play,
         ) = snapshot;
+        let (login, prev_viewers, viewers_dir, viewers_seq) = viewer_meta;
 
         tc.set_status(status);
         tc.set_message(SharedString::from(message.as_str()));
         tc.set_name(SharedString::from(name.as_str()));
+        tc.set_login(SharedString::from(login.as_str()));
         tc.set_title(SharedString::from(title.as_str()));
         tc.set_game(SharedString::from(game.as_str()));
         tc.set_viewers(SharedString::from(viewers.as_str()));
+        tc.set_prev_viewers(SharedString::from(prev_viewers.as_str()));
+        tc.set_viewers_dir(viewers_dir);
+        tc.set_viewers_seq(viewers_seq);
         tc.set_uptime(SharedString::from(uptime.as_str()));
         tc.set_uptime_chars(uptime_chars_model(&uptime));
         tc.set_qualities(ModelRc::from(Rc::new(VecModel::from(quals))));
@@ -5683,6 +5716,32 @@ fn formatted_modes_now(ch: &mut ChannelTabState) -> String {
     formatted_modes_at(ch, now_unix_secs())
 }
 
+fn sanitize_twitch_action_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() > 2000
+        || !trimmed.starts_with("https://")
+        || trimmed
+            .chars()
+            .any(|c| c.is_ascii_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn apply_viewer_delta(ch: &mut ChannelTabState, was_live: bool, new_viewers: u64) {
+    let old = ch.viewers;
+    if was_live && old > 0 && new_viewers != old {
+        ch.prev_viewers_text = format_viewers_sv(old);
+        ch.viewers_dir = if new_viewers > old { 1 } else { -1 };
+        ch.viewers_seq = ch.viewers_seq.wrapping_add(1);
+    } else if !was_live {
+        ch.prev_viewers_text.clear();
+        ch.viewers_dir = 0;
+    }
+    ch.viewers = new_viewers;
+}
+
 fn format_countdown_sv(remaining_secs: u64) -> String {
     let mins = remaining_secs / 60;
     let secs = remaining_secs % 60;
@@ -6350,5 +6409,47 @@ mod tests {
         assert!(!poll_opt.percent.is_nan());
         assert_eq!(built[2].progress, 0.0);
         assert!(!built[2].progress.is_nan());
+    }
+
+    #[test]
+    fn viewer_delta_tracks_increases_decreases_and_resets() {
+        let mut ch = ChannelTabState::new("demo".into(), 1);
+        // Initial live load sets count without animating.
+        apply_viewer_delta(&mut ch, false, 100);
+        assert_eq!(ch.viewers, 100);
+        assert_eq!(ch.viewers_dir, 0);
+        assert_eq!(ch.viewers_seq, 0);
+
+        // Increase animates upward.
+        apply_viewer_delta(&mut ch, true, 150);
+        assert_eq!(ch.prev_viewers_text, "100");
+        assert_eq!(ch.viewers_dir, 1);
+        assert_eq!(ch.viewers_seq, 1);
+
+        // Same count does not bump sequence.
+        apply_viewer_delta(&mut ch, true, 150);
+        assert_eq!(ch.viewers_seq, 1);
+
+        // Decrease animates downward.
+        apply_viewer_delta(&mut ch, true, 90);
+        assert_eq!(ch.prev_viewers_text, "150");
+        assert_eq!(ch.viewers_dir, -1);
+        assert_eq!(ch.viewers_seq, 2);
+
+        // Transition back from offline clears delta.
+        apply_viewer_delta(&mut ch, false, 50);
+        assert_eq!(ch.viewers_dir, 0);
+        assert!(ch.prev_viewers_text.is_empty());
+    }
+
+    #[test]
+    fn sanitize_twitch_action_url_allows_only_clean_https() {
+        assert_eq!(
+            sanitize_twitch_action_url("https://www.twitch.tv/subs/demo?gift=5").as_deref(),
+            Some("https://www.twitch.tv/subs/demo?gift=5")
+        );
+        assert_eq!(sanitize_twitch_action_url("http://www.twitch.tv/subs/demo"), None);
+        assert_eq!(sanitize_twitch_action_url("javascript:alert(1)"), None);
+        assert_eq!(sanitize_twitch_action_url("https://evil.com/a b"), None);
     }
 }

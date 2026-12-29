@@ -370,30 +370,30 @@ impl OverlayLayout {
                 layout.top_scrim = Some(Rect::new(0.0, 0.0, vw, top_scrim_h));
             }
 
-            let mut top_x = top_pad_x;
+            let mut right_limit = vw - top_pad_x;
             let row_h = px(20.0);
             if has_live {
                 let badge_w = px(42.0).min((vw - top_pad_x * 2.0).max(24.0));
-                let badge = Rect::new(top_x, top_pad_y, badge_w, row_h);
+                let badge_x = (vw - top_pad_x - badge_w).max(top_pad_x);
+                let badge = Rect::new(badge_x, top_pad_y, badge_w, row_h);
                 layout.live_badge = Some(badge);
-                top_x = badge.right() + px(8.0);
+                right_limit = (badge.x - px(10.0)).max(top_pad_x);
             }
 
             if has_viewers {
-                let max_w = (vw - top_x - top_pad_x).max(0.0);
+                let max_w = (right_limit - top_pad_x).max(0.0);
                 if max_w >= px(40.0) {
-                    layout.viewers_anchor = Some((top_x, top_pad_y + row_h * 0.5, max_w));
+                    layout.viewers_anchor = Some((top_pad_x, top_pad_y + row_h * 0.5, max_w));
                 }
             }
 
             if has_fs_meta {
-                let title_y = if has_live {
-                    top_pad_y + row_h + px(6.0)
+                let (title_y, title_w) = if has_viewers {
+                    (top_pad_y + row_h + px(6.0), (vw - top_pad_x * 2.0).max(0.0))
                 } else {
-                    top_pad_y
+                    (top_pad_y, (right_limit - top_pad_x).max(0.0))
                 };
                 let title_h = px(22.0);
-                let title_w = (vw - top_pad_x * 2.0).max(0.0);
                 if title_w >= px(80.0) && title_y + title_h < bar_y {
                     layout.top_title_area = Some(Rect::new(top_pad_x, title_y, title_w, title_h));
                 }
@@ -2086,6 +2086,63 @@ fn emit_text(
     }
 }
 
+/// Swedish tooltip label (with keyboard shortcut) for a player control button.
+pub fn tooltip_text_for(target: HitTarget, state: &OverlayState) -> Option<&'static str> {
+    match target {
+        HitTarget::PlayPause => Some(if state.playing {
+            "Pausa (Mellanslag)"
+        } else {
+            "Spela (Mellanslag)"
+        }),
+        HitTarget::VolumeButton => Some(if state.muted || state.volume <= 0.001 {
+            "Slå på ljud (M)"
+        } else {
+            "Stäng av ljud (M)"
+        }),
+        HitTarget::Settings => Some("Inställningar"),
+        HitTarget::Theater => Some(if state.theater {
+            "Avsluta teaterläge (Alt+T)"
+        } else {
+            "Teaterläge (Alt+T)"
+        }),
+        HitTarget::Fullscreen => Some(if state.fullscreen {
+            "Avsluta helskärm (F)"
+        } else {
+            "Helskärm (F)"
+        }),
+        _ => None,
+    }
+}
+
+/// Computes the clamped pill rect above the hovered button for a tooltip.
+pub fn tooltip_rect_for(layout: &OverlayLayout, target: HitTarget, text: &str) -> Option<Rect> {
+    let scale = layout.scale;
+    let vw = layout.viewport.width.max(0) as f32;
+    if vw < 160.0 * scale {
+        return None;
+    }
+    let btn = match target {
+        HitTarget::PlayPause => layout.play_pause?,
+        HitTarget::VolumeButton => layout.volume_button?,
+        HitTarget::Settings => layout.settings?,
+        HitTarget::Theater => layout.theater?,
+        HitTarget::Fullscreen => layout.fullscreen?,
+        _ => return None,
+    };
+    let h = (24.0 * scale).round();
+    let est_w = (text.chars().count() as f32 * 6.4 + 18.0) * scale;
+    let margin = (6.0 * scale).round();
+    let w = est_w.round().min((vw - margin * 2.0).max(24.0));
+    let y = btn.y - (6.0 * scale).round() - h;
+    if y < 0.0 {
+        return None;
+    }
+    let desired_x = btn.center_x() - w * 0.5;
+    let max_x = (vw - w - margin).max(margin);
+    let x = desired_x.clamp(margin, max_x).round();
+    Some(Rect::new(x, y.round(), w, h))
+}
+
 /// Renders the entire visible overlay into an ASS `ass-events` payload for mpv `osd-overlay`.
 pub fn render_ass_overlay(
     layout: &OverlayLayout,
@@ -2315,6 +2372,29 @@ pub fn render_ass_overlay(
             false,
         );
         emit_fullscreen_icon(&mut out, btn, icon_px, state.fullscreen, COL_WHITE);
+    }
+
+    // 4b. Hover tooltip above bottom control buttons (hidden while quality menu is open).
+    if !quality_menu_open
+        && let Some(h) = hover
+        && let Some(text) = tooltip_text_for(h, state)
+        && let Some(rect) = tooltip_rect_for(layout, h, text)
+    {
+        let escaped = escape_ass_text(text, 64);
+        emit_rounded_rect(&mut out, rect, 4.0 * scale, COL_SURFACE, 0x14);
+        emit_text(
+            &mut out,
+            5,
+            rect.center_x(),
+            rect.center_y(),
+            11.5 * scale,
+            false,
+            COL_WHITE,
+            0x00,
+            false,
+            Some(rect),
+            &escaped,
+        );
     }
 
     // 5. Quality menu popup (topmost layer).
@@ -2985,5 +3065,101 @@ mod tests {
         click(&mut ctrl, item);
         let second = ctrl.on_left_double_click(item.center_x(), item.center_y());
         assert!(second.actions.is_empty());
+    }
+
+    #[test]
+    fn live_badge_is_top_right_and_never_overlaps_viewers_or_title() {
+        for width in [300, 640, 1280, 1920] {
+            let mut st = sample_state();
+            st.fullscreen = true;
+            st.live = true;
+            st.viewers = "12 345".into();
+            st.channel = "Kanal".into();
+            st.title = "En mycket lång sändningstitel".into();
+            let layout = OverlayLayout::compute(vp(width, 720, 1.0), &st, true, false, false);
+            let badge = layout.live_badge.expect("live_badge must exist");
+            assert!(
+                badge.right() > (width as f32) * 0.75,
+                "width={width}: badge should be top-right, got {badge:?}"
+            );
+            if let Some((vx, vy, max_w)) = layout.viewers_anchor {
+                assert!(
+                    vx + max_w <= badge.x,
+                    "width={width}: viewers overlapped badge (vx={vx}, max_w={max_w}, badge={badge:?}, vy={vy})"
+                );
+            }
+            if let Some(title_area) = layout.top_title_area {
+                assert!(
+                    !title_area.intersects(badge),
+                    "width={width}: title overlapped badge"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tooltip_labels_clamping_and_ass_rendering() {
+        let mut st = sample_state();
+        st.playing = true;
+        st.muted = false;
+        st.volume = 0.8;
+        st.theater = false;
+        st.fullscreen = false;
+        assert_eq!(
+            tooltip_text_for(HitTarget::PlayPause, &st),
+            Some("Pausa (Mellanslag)")
+        );
+        assert_eq!(
+            tooltip_text_for(HitTarget::VolumeButton, &st),
+            Some("Stäng av ljud (M)")
+        );
+        assert_eq!(
+            tooltip_text_for(HitTarget::Settings, &st),
+            Some("Inställningar")
+        );
+        assert_eq!(
+            tooltip_text_for(HitTarget::Theater, &st),
+            Some("Teaterläge (Alt+T)")
+        );
+        assert_eq!(
+            tooltip_text_for(HitTarget::Fullscreen, &st),
+            Some("Helskärm (F)")
+        );
+
+        st.playing = false;
+        st.muted = true;
+        st.theater = true;
+        st.fullscreen = true;
+        assert_eq!(
+            tooltip_text_for(HitTarget::PlayPause, &st),
+            Some("Spela (Mellanslag)")
+        );
+        assert_eq!(
+            tooltip_text_for(HitTarget::VolumeButton, &st),
+            Some("Slå på ljud (M)")
+        );
+        assert_eq!(
+            tooltip_text_for(HitTarget::Theater, &st),
+            Some("Avsluta teaterläge (Alt+T)")
+        );
+        assert_eq!(
+            tooltip_text_for(HitTarget::Fullscreen, &st),
+            Some("Avsluta helskärm (F)")
+        );
+
+        st.fullscreen = false;
+        let layout = OverlayLayout::compute(vp(640, 360, 1.0), &st, true, false, false);
+        let play_rect =
+            tooltip_rect_for(&layout, HitTarget::PlayPause, "Spela (Mellanslag)").unwrap();
+        assert!(play_rect.x >= 6.0 && play_rect.y >= 0.0);
+        let fs_rect =
+            tooltip_rect_for(&layout, HitTarget::Fullscreen, "Helskärm (F)").unwrap();
+        assert!(fs_rect.right() <= 634.0 && fs_rect.y >= 0.0);
+
+        let ass_hover = render_ass_overlay(&layout, &st, Some(HitTarget::PlayPause), None, false);
+        assert!(ass_hover.contains("Spela (Mellanslag)"));
+
+        let ass_menu = render_ass_overlay(&layout, &st, Some(HitTarget::PlayPause), None, true);
+        assert!(!ass_menu.contains("Spela (Mellanslag)"));
     }
 }

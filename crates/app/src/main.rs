@@ -1231,21 +1231,34 @@ pub fn open_browser_window(
                             return EventResult::PreventDefault;
                         }
                     }
-                    // Twitch channel single-key controls: F (fullscreen) and M (mute) when address bar is unfocused.
-                    if modifiers.get().is_empty()
-                        && controller.is_active_twitch_channel()
+                    // Twitch channel single-key controls: F (fullscreen), M (mute), Space (play/pause),
+                    // and Alt+T (theater) when address bar and Twitch inputs are unfocused.
+                    if controller.is_active_twitch_channel()
                         && !ui_weak.upgrade().is_some_and(|u| {
                             u.get_address_focused()
                                 || u.global::<TwitchShell>().get_text_focused()
                         })
-                        && let Key::Character(ref ch) = event.logical_key
                     {
-                        if ch.eq_ignore_ascii_case("f") {
-                            controller.enqueue_twitch(TwitchEvent::ToggleFullscreen);
-                            return EventResult::PreventDefault;
-                        }
-                        if ch.eq_ignore_ascii_case("m") {
-                            controller.enqueue_twitch(TwitchEvent::ToggleMute);
+                        if modifiers.get().is_empty() {
+                            if matches!(event.logical_key, Key::Named(NamedKey::Space)) {
+                                controller.enqueue_twitch(TwitchEvent::TogglePause);
+                                return EventResult::PreventDefault;
+                            }
+                            if let Key::Character(ref ch) = event.logical_key {
+                                if ch.eq_ignore_ascii_case("f") {
+                                    controller.enqueue_twitch(TwitchEvent::ToggleFullscreen);
+                                    return EventResult::PreventDefault;
+                                }
+                                if ch.eq_ignore_ascii_case("m") {
+                                    controller.enqueue_twitch(TwitchEvent::ToggleMute);
+                                    return EventResult::PreventDefault;
+                                }
+                            }
+                        } else if modifiers.get() == ModifiersState::ALT
+                            && let Key::Character(ref ch) = event.logical_key
+                            && ch.eq_ignore_ascii_case("t")
+                        {
+                            controller.enqueue_twitch(TwitchEvent::ToggleTheater);
                             return EventResult::PreventDefault;
                         }
                     }

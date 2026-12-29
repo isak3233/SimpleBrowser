@@ -134,6 +134,92 @@ component VolumeSlider inherits Rectangle {
     }
 }
 
+component AnimatedViewerCounter inherits Rectangle {
+    in property <string> viewers: "";
+    in property <string> prev-viewers: "";
+    in property <int> dir: 0;
+    in property <int> seq: 0;
+
+    property <float> anim: 1.0;
+    property <int> last-seq: 0;
+    property <bool> show-anim: root.dir != 0 && root.prev-viewers != "" && root.anim < 0.99;
+
+    animate anim { duration: 240ms; easing: ease-out; }
+
+    changed seq => {
+        if (root.seq != root.last-seq) {
+            root.last-seq = root.seq;
+            if (root.dir != 0 && root.prev-viewers != "") {
+                root.anim = 0.0;
+                root.anim = 1.0;
+            }
+        }
+    }
+
+    height: 20px;
+    width: max(cur-txt.preferred-width, root.show-anim ? prev-txt.preferred-width : 0px);
+    clip: true;
+    background: transparent;
+
+    prev-txt := Text {
+        visible: root.show-anim;
+        x: 0px;
+        y: -root.dir * root.anim * 16px;
+        height: parent.height;
+        opacity: 1.0 - root.anim;
+        text: root.prev-viewers;
+        color: TwitchTheme.viewer-red;
+        font-family: TwitchTheme.font-family;
+        font-size: 14px;
+        font-weight: 600;
+        vertical-alignment: top;
+    }
+
+    cur-txt := Text {
+        x: 0px;
+        y: root.show-anim ? (root.dir * (1.0 - root.anim) * 16px) : 0px;
+        height: parent.height;
+        opacity: root.show-anim ? root.anim : 1.0;
+        text: root.viewers;
+        color: TwitchTheme.viewer-red;
+        font-family: TwitchTheme.font-family;
+        font-size: 14px;
+        font-weight: 600;
+        vertical-alignment: top;
+    }
+}
+
+component ChannelMenuItem inherits Rectangle {
+    in property <string> label;
+    callback clicked();
+
+    height: 32px;
+    border-radius: TwitchTheme.radius-sm;
+    background: touch.pressed
+        ? TwitchTheme.bg-active
+        : (touch.has-hover ? TwitchTheme.bg-hover : transparent);
+
+    Text {
+        x: 10px;
+        y: 0px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.label;
+        color: TwitchTheme.text-primary;
+        font-family: TwitchTheme.font-family;
+        font-size: 13px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        accessible-role: button;
+        accessible-label: root.label;
+        clicked => { root.clicked(); }
+    }
+}
+
 export component TwitchChannelPage inherits Rectangle {
     background: TwitchTheme.bg-page;
     clip: true;
@@ -235,6 +321,15 @@ export component TwitchChannelPage inherits Rectangle {
         height: 0px;
     }
     property <bool> link-copied: false;
+    // 0 = none, 1 = gift, 2 = sub, 3 = share, 4 = more
+    property <int> open-menu: 0;
+    changed bare => {
+        if (root.bare) {
+            root.open-menu = 0;
+        }
+    }
+    changed url-key => { root.open-menu = 0; }
+    property <string> url-key: TwitchChannel.url;
     Timer {
         interval: 2s;
         running: root.link-copied;
@@ -903,12 +998,26 @@ export component TwitchChannelPage inherits Rectangle {
                                         }
                                     }
 
+                                    TwitchActionButton {
+                                        label: root.compact-center ? "" : "Ge bort";
+                                        icon: @image-url("icons/gift.svg");
+                                        has-icon: true;
+                                        clicked => { root.open-menu = root.open-menu == 1 ? 0 : 1; }
+                                    }
+
+                                    TwitchActionButton {
+                                        label: root.compact-center ? "Pren." : "Prenumerera";
+                                        icon: @image-url("icons/star.svg");
+                                        has-icon: true;
+                                        clicked => { root.open-menu = root.open-menu == 2 ? 0 : 2; }
+                                    }
+
                                     Rectangle {
                                         width: 32px;
                                         height: 32px;
                                         y: 0px;
                                         border-radius: TwitchTheme.radius-sm;
-                                        background: share-touch.pressed
+                                        background: (share-touch.pressed || root.open-menu == 3)
                                             ? TwitchTheme.bg-active
                                             : (share-touch.has-hover ? TwitchTheme.bg-hover : transparent);
 
@@ -926,12 +1035,34 @@ export component TwitchChannelPage inherits Rectangle {
                                             mouse-cursor: pointer;
                                             accessible-role: button;
                                             accessible-label: "Dela kanal";
-                                            clicked => {
-                                                share-link.text = TwitchChannel.url;
-                                                share-link.select-all();
-                                                share-link.copy();
-                                                root.link-copied = true;
-                                            }
+                                            clicked => { root.open-menu = root.open-menu == 3 ? 0 : 3; }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        width: 32px;
+                                        height: 32px;
+                                        y: 0px;
+                                        border-radius: TwitchTheme.radius-sm;
+                                        background: (more-touch.pressed || root.open-menu == 4)
+                                            ? TwitchTheme.bg-active
+                                            : (more-touch.has-hover ? TwitchTheme.bg-hover : transparent);
+
+                                        Image {
+                                            x: 7px;
+                                            y: 7px;
+                                            width: 18px;
+                                            height: 18px;
+                                            source: @image-url("icons/more-vertical.svg");
+                                            colorize: TwitchTheme.text-primary;
+                                            image-fit: contain;
+                                        }
+
+                                        more-touch := TouchArea {
+                                            mouse-cursor: pointer;
+                                            accessible-role: button;
+                                            accessible-label: "Fler alternativ";
+                                            clicked => { root.open-menu = root.open-menu == 4 ? 0 : 4; }
                                         }
                                     }
 
@@ -1006,13 +1137,11 @@ export component TwitchChannelPage inherits Rectangle {
                                             image-fit: contain;
                                         }
 
-                                        Text {
-                                            text: TwitchChannel.viewers;
-                                            color: TwitchTheme.viewer-red;
-                                            font-family: TwitchTheme.font-family;
-                                            font-size: 14px;
-                                            font-weight: 600;
-                                            vertical-alignment: top;
+                                        AnimatedViewerCounter {
+                                            viewers: TwitchChannel.viewers;
+                                            prev-viewers: TwitchChannel.prev-viewers;
+                                            dir: TwitchChannel.viewers-dir;
+                                            seq: TwitchChannel.viewers-seq;
                                         }
                                     }
 
@@ -1145,6 +1274,172 @@ export component TwitchChannelPage inherits Rectangle {
                     }
                 }
     }
+        }
+
+        // Dropdown menu rendered strictly below the video stage so mpv never covers it.
+        if !root.bare && root.open-menu != 0 : TouchArea {
+            x: 0px;
+            y: max(0px, root.stage-video-h - root.offset);
+            width: root.column-w;
+            height: max(0px, root.page-h - max(0px, root.stage-video-h - root.offset));
+            clicked => { root.open-menu = 0; }
+        }
+
+        if !root.bare && root.open-menu != 0 : Rectangle {
+            width: min(250px, max(180px, root.column-w - 24px));
+            height: menu-lay.preferred-height;
+            x: max(12px, root.column-w - self.width - (root.compact-center ? 14px : 20px));
+            y: root.stage-video-h - root.offset + root.control-bar-h + root.quality-bar-h + (root.narrow-layout ? 46px : 52px);
+            border-radius: TwitchTheme.radius-md;
+            background: TwitchTheme.bg-surface;
+            border-width: 1px;
+            border-color: TwitchTheme.border-subtle;
+
+            menu-lay := VerticalLayout {
+                padding: 6px;
+                spacing: 2px;
+
+                if root.open-menu == 1 : VerticalLayout {
+                    spacing: 2px;
+                    ChannelMenuItem {
+                        label: "Ge bort 1 prenumeration";
+                        clicked => {
+                            root.open-menu = 0;
+                            TwitchChannel.open-web-url("https://www.twitch.tv/subs/" + TwitchChannel.login + "?gift=1");
+                        }
+                    }
+                    ChannelMenuItem {
+                        label: "Ge bort 5 prenumerationer";
+                        clicked => {
+                            root.open-menu = 0;
+                            TwitchChannel.open-web-url("https://www.twitch.tv/subs/" + TwitchChannel.login + "?gift=5");
+                        }
+                    }
+                    ChannelMenuItem {
+                        label: "Ge bort 10 prenumerationer";
+                        clicked => {
+                            root.open-menu = 0;
+                            TwitchChannel.open-web-url("https://www.twitch.tv/subs/" + TwitchChannel.login + "?gift=10");
+                        }
+                    }
+                    ChannelMenuItem {
+                        label: "Fler gåvoalternativ på Twitch";
+                        clicked => {
+                            root.open-menu = 0;
+                            TwitchChannel.open-web-url("https://www.twitch.tv/subs/" + TwitchChannel.login);
+                        }
+                    }
+                }
+
+                if root.open-menu == 2 : VerticalLayout {
+                    spacing: 2px;
+                    ChannelMenuItem {
+                        label: "Prenumerera · Nivå 1";
+                        clicked => {
+                            root.open-menu = 0;
+                            TwitchChannel.open-web-url("https://www.twitch.tv/subs/" + TwitchChannel.login);
+                        }
+                    }
+                    ChannelMenuItem {
+                        label: "Prenumerera · Nivå 2";
+                        clicked => {
+                            root.open-menu = 0;
+                            TwitchChannel.open-web-url("https://www.twitch.tv/subs/" + TwitchChannel.login + "?tier=2");
+                        }
+                    }
+                    ChannelMenuItem {
+                        label: "Prenumerera · Nivå 3";
+                        clicked => {
+                            root.open-menu = 0;
+                            TwitchChannel.open-web-url("https://www.twitch.tv/subs/" + TwitchChannel.login + "?tier=3");
+                        }
+                    }
+                    ChannelMenuItem {
+                        label: "Använd Prime-prenumeration";
+                        clicked => {
+                            root.open-menu = 0;
+                            TwitchChannel.open-web-url("https://www.twitch.tv/subs/" + TwitchChannel.login);
+                        }
+                    }
+                }
+
+                if root.open-menu == 3 : VerticalLayout {
+                    spacing: 2px;
+                    ChannelMenuItem {
+                        label: "Kopiera kanallänk";
+                        clicked => {
+                            share-link.text = TwitchChannel.url;
+                            share-link.select-all();
+                            share-link.copy();
+                            root.link-copied = true;
+                            root.open-menu = 0;
+                        }
+                    }
+                    ChannelMenuItem {
+                        label: "Kopiera inbäddningslänk";
+                        clicked => {
+                            share-link.text = "https://player.twitch.tv/?channel=" + TwitchChannel.login;
+                            share-link.select-all();
+                            share-link.copy();
+                            root.link-copied = true;
+                            root.open-menu = 0;
+                        }
+                    }
+                    ChannelMenuItem {
+                        label: "Dela på X";
+                        clicked => {
+                            root.open-menu = 0;
+                            TwitchChannel.open-web-url("https://x.com/intent/tweet?url=https://www.twitch.tv/" + TwitchChannel.login);
+                        }
+                    }
+                    ChannelMenuItem {
+                        label: "Dela på Reddit";
+                        clicked => {
+                            root.open-menu = 0;
+                            TwitchChannel.open-web-url("https://www.reddit.com/submit?url=https://www.twitch.tv/" + TwitchChannel.login);
+                        }
+                    }
+                }
+
+                if root.open-menu == 4 : VerticalLayout {
+                    spacing: 2px;
+                    ChannelMenuItem {
+                        label: "Öppna som webbsida";
+                        clicked => {
+                            root.open-menu = 0;
+                            TwitchChannel.open-as-web();
+                        }
+                    }
+                    ChannelMenuItem {
+                        label: "Pop-out-chatt";
+                        clicked => {
+                            root.open-menu = 0;
+                            TwitchChannel.open-web-url("https://www.twitch.tv/popout/" + TwitchChannel.login + "/chat");
+                        }
+                    }
+                    ChannelMenuItem {
+                        label: "Videor (VOD)";
+                        clicked => {
+                            root.open-menu = 0;
+                            TwitchChannel.open-web-url("https://www.twitch.tv/" + TwitchChannel.login + "/videos");
+                        }
+                    }
+                    ChannelMenuItem {
+                        label: "Klipp";
+                        clicked => {
+                            root.open-menu = 0;
+                            TwitchChannel.open-web-url("https://www.twitch.tv/" + TwitchChannel.login + "/clips");
+                        }
+                    }
+                    ChannelMenuItem {
+                        label: "Anmäl kanal";
+                        clicked => {
+                            root.open-menu = 0;
+                            TwitchChannel.open-web-url("https://www.twitch.tv/" + TwitchChannel.login);
+                        }
+                    }
+                }
+            }
         }
 
         // Scroll bar in the gutter beside the video, which covers everything Slint draws.
