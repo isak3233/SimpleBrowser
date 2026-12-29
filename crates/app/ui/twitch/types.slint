@@ -56,6 +56,7 @@ export struct ChatHeaderCard {
 
 export struct ChatLine {
     id: string,
+    timestamp: string,
     name: string,
     name-color: color,
     badges: [ChatBadge],
@@ -180,6 +181,15 @@ export struct EmoteItem {
     name: string,
     image: image,
     has-image: bool,
+    owner: string,
+    source: string,
+    locked: bool,
+}
+
+export struct ChatSuggestion {
+    label: string,
+    insert: string,
+    detail: string,
 }
 
 export enum TwitchView {
@@ -348,6 +358,16 @@ export global TwitchChannel {
     in property <[EmoteItem]> emotes: [];
     // The picker's group: 0 = all, 1 = this channel, 2 = global.
     in-out property <int> emote-group: 0;
+    // 0 = Alla, 1 = Används ofta, 2 = Twitch, 3 = 7TV, 4 = BetterTTV, 5 = FrankerFaceZ
+    in-out property <int> emote-source: 0;
+    in property <[ChatSuggestion]> chat-suggestions: [];
+    in-out property <bool> chat-timestamps: false;
+    in-out property <length> chat-font-size: 14px;
+    in-out property <bool> chat-animated-emotes: true;
+    in-out property <bool> chat-readable-colors: true;
+    in-out property <bool> chat-pause-on-hover: false;
+    in-out property <string> chat-filter-words: "";
+    in property <[string]> chat-rules: [];
 
     // --- Existing Phase 3 callbacks ---
     callback select-quality(string);
@@ -380,6 +400,11 @@ export global TwitchChannel {
     callback open-reply-thread(string);
     callback close-reply-thread();
     callback toggle-viewer-list(bool);
+    callback update-chat-settings(bool, int, bool, bool, bool, string);
+    callback popout-chat();
+    callback record-emote-used(string);
+    callback chat-input-edited(string);
+    callback apply-chat-suggestion(string);
 
     // Internal helpers used by TwitchChannelPage / TwitchChat to keep `out` properties read-only from Rust.
     // A wheel step over the page or the video; positive is up, as in PointerScrollEvent.

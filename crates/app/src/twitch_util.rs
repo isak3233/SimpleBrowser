@@ -49,6 +49,13 @@ pub struct TwitchSettings {
     pub preferred_quality: Option<String>,
     pub chat_visible: bool,
     pub sidebar_collapsed: bool,
+    pub chat_timestamps: bool,
+    pub chat_font_size: u8,
+    pub chat_animated_emotes: bool,
+    pub chat_readable_colors: bool,
+    pub chat_pause_on_hover: bool,
+    pub chat_filter_words: String,
+    pub frequent_emotes: Vec<String>,
 }
 
 fn read_device_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
@@ -67,6 +74,13 @@ impl Default for TwitchSettings {
             preferred_quality: None,
             chat_visible: true,
             sidebar_collapsed: false,
+            chat_timestamps: false,
+            chat_font_size: 14,
+            chat_animated_emotes: true,
+            chat_readable_colors: true,
+            chat_pause_on_hover: false,
+            chat_filter_words: String::new(),
+            frequent_emotes: Vec::new(),
         }
     }
 }
@@ -95,6 +109,24 @@ impl TwitchSettings {
         {
             self.preferred_quality = None;
         }
+        if self.chat_font_size == 0 {
+            self.chat_font_size = 14;
+        }
+        self.chat_font_size = self.chat_font_size.clamp(12, 18);
+        if self.chat_filter_words.chars().count() > 256 {
+            self.chat_filter_words = self.chat_filter_words.chars().take(256).collect();
+        }
+        let mut seen = Vec::with_capacity(self.frequent_emotes.len().min(24));
+        for e in &self.frequent_emotes {
+            let trimmed = e.trim();
+            if !trimmed.is_empty()
+                && !seen.iter().any(|x: &String| x == trimmed)
+                && seen.len() < 24
+            {
+                seen.push(trimmed.to_string());
+            }
+        }
+        self.frequent_emotes = seen;
     }
 
     /// Atomically writes settings JSON via a temporary file in the same directory.
@@ -354,6 +386,26 @@ pub fn name_color_rgb(login: &str, twitch_color: Option<[u8; 3]>) -> [u8; 3] {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     DEFAULT_NAME_PALETTE[(hash as usize) % DEFAULT_NAME_PALETTE.len()]
+}
+
+/// Returns the username color respecting `readable` (WCAG AA contrast adjustment on dark bg).
+pub fn name_color_rgb_opt(login: &str, twitch_color: Option<[u8; 3]>, readable: bool) -> [u8; 3] {
+    if readable {
+        name_color_rgb(login, twitch_color)
+    } else {
+        twitch_color.unwrap_or_else(|| name_color_rgb(login, None))
+    }
+}
+
+/// Formats the current wall-clock time as `HH:MM` (UTC).
+pub fn local_hhmm() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let day_secs = secs % 86_400;
+    let h = day_secs / 3_600;
+    let m = (day_secs % 3_600) / 60;
+    format!("{h:02}:{m:02}")
 }
 
 /// Lightens `rgb` if necessary so its contrast against `#18191c` is at least WCAG AA (~4.6:1).
@@ -832,9 +884,28 @@ mod tests {
             preferred_quality: Some("720p60".into()),
             chat_visible: false,
             sidebar_collapsed: true,
+            chat_timestamps: true,
+            chat_font_size: 16,
+            chat_animated_emotes: false,
+            chat_readable_colors: false,
+            chat_pause_on_hover: true,
+            chat_filter_words: "spam,bad".into(),
+            frequent_emotes: vec!["KEKW".into(), "Kappa".into()],
         };
         custom.save_atomic(&path).unwrap();
         assert!(TwitchSettings::load(&path) == custom);
+
+        let mut clamped = custom.clone();
+        clamped.chat_font_size = 99;
+        clamped.sanitize();
+        assert_eq!(clamped.chat_font_size, 18);
+
+        assert_eq!(name_color_rgb_opt("u", Some([10, 10, 10]), false), [10, 10, 10]);
+        assert_ne!(name_color_rgb_opt("u", Some([10, 10, 10]), true), [10, 10, 10]);
+
+        let hhmm = local_hhmm();
+        assert_eq!(hhmm.len(), 5);
+        assert_eq!(hhmm.as_bytes()[2], b':');
 
         let _ = fs::remove_dir_all(&dir);
     }

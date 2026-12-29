@@ -46,16 +46,16 @@ use crate::player::{
 use crate::player_overlay::{OverlayAction, OverlayState, StreamMarker};
 use crate::twitch_util::{
     RetryDecision, SettingsWriter, StreamRetryState, TwitchSettings, format_short_sv,
-    format_uptime, format_viewers_sv, match_preferred_quality, name_color_rgb,
-    parse_rfc3339_utc_secs, pick_quality, quality_label,
+    format_uptime, format_viewers_sv, local_hhmm, match_preferred_quality, name_color_rgb,
+    name_color_rgb_opt, parse_rfc3339_utc_secs, pick_quality, quality_label,
 };
 use crate::web::PhysicalBounds;
 use crate::{
     CategoryInfo, ChannelMediaItem, ChannelPanelItem, ChannelSocialLink, ChatBadge,
-    ChatCardOption, ChatHeaderCard, ChatLeaderboardEntry, ChatLine, ChatThreadMessage, ChatToken,
-    ChatTokenKind, ChatUserCard, ChatViewerGroup, MainWindow, QualityOption, ScheduleItem,
-    SidebarChannel, StreamCardInfo, TwitchChannel, TwitchHome, TwitchShell, TwitchStatus,
-    TwitchView, window_ops,
+    ChatCardOption, ChatHeaderCard, ChatLeaderboardEntry, ChatLine, ChatSuggestion,
+    ChatThreadMessage, ChatToken, ChatTokenKind, ChatUserCard, ChatViewerGroup, MainWindow,
+    QualityOption, ScheduleItem, SidebarChannel, StreamCardInfo, TwitchChannel, TwitchHome,
+    TwitchShell, TwitchStatus, TwitchView, window_ops,
 };
 
 const WORKER_STACK_SIZE: usize = 256 * 1024;
@@ -153,6 +153,18 @@ pub enum TwitchEvent {
     OpenReplyThread(String),
     CloseReplyThread,
     ToggleViewerList(bool),
+    UpdateChatSettings {
+        timestamps: bool,
+        font_size: i32,
+        animated_emotes: bool,
+        readable_colors: bool,
+        pause_on_hover: bool,
+        filter_words: String,
+    },
+    PopoutChat,
+    RecordEmoteUsed(String),
+    ChatInputEdited(String),
+    ApplyChatSuggestion(String),
 
     // UI callbacks (navigation and browse pages)
     Open(TwitchRoute),
@@ -313,6 +325,11 @@ impl TwitchEvent {
             | Self::OpenReplyThread(_)
             | Self::CloseReplyThread
             | Self::ToggleViewerList(_)
+            | Self::UpdateChatSettings { .. }
+            | Self::PopoutChat
+            | Self::RecordEmoteUsed(_)
+            | Self::ChatInputEdited(_)
+            | Self::ApplyChatSuggestion(_)
             | Self::Open(_)
             | Self::HomeSearch(_)
             | Self::HomeOpenChannel(_)
@@ -369,6 +386,9 @@ pub enum TwitchAction {
     PopoutPlayer {
         url: String,
     },
+    PopoutChat {
+        url: String,
+    },
     ToggleFullscreen,
     /// A claim waits for a `Client-Integrity` token.
     NeedIntegrity {
@@ -392,6 +412,7 @@ struct PendingChatEvent {
 
 struct StoredChatLine {
     msg: ChatMessage,
+    timestamp: String,
     is_notice: bool,
     deleted: bool,
     third_party_applied: bool,
@@ -769,6 +790,18 @@ pub fn wire_ui(ui: &MainWindow, post: EventPoster) {
     on!(TwitchChannel.on_open_reply_thread(id) => E::OpenReplyThread(id.into()));
     on!(TwitchChannel.on_close_reply_thread() => E::CloseReplyThread);
     on!(TwitchChannel.on_toggle_viewer_list(open) => E::ToggleViewerList(open));
+    on!(TwitchChannel.on_update_chat_settings(ts, fs, anim, read, pause, filt) => E::UpdateChatSettings {
+        timestamps: ts,
+        font_size: fs,
+        animated_emotes: anim,
+        readable_colors: read,
+        pause_on_hover: pause,
+        filter_words: filt.into(),
+    });
+    on!(TwitchChannel.on_popout_chat() => E::PopoutChat);
+    on!(TwitchChannel.on_record_emote_used(name) => E::RecordEmoteUsed(name.into()));
+    on!(TwitchChannel.on_chat_input_edited(text) => E::ChatInputEdited(text.into()));
+    on!(TwitchChannel.on_apply_chat_suggestion(ins) => E::ApplyChatSuggestion(ins.into()));
     on!(TwitchShell.on_open_home() => E::Open(TwitchRoute::Home));
     on!(TwitchShell.on_open_following() => E::Open(TwitchRoute::Following));
     on!(TwitchShell.on_open_browse() => E::Open(TwitchRoute::Categories));
@@ -2074,6 +2107,97 @@ impl TwitchController {
                         let tc = ui.global::<TwitchChannel>();
                         self.sync_viewer_list_ui(tab_id, &tc);
                     }
+                }
+                Vec::new()
+            }
+            TwitchEvent::UpdateChatSettings {
+                timestamps,
+                font_size,
+                animated_emotes,
+                readable_colors,
+                pause_on_hover,
+                filter_words,
+            } => {
+                let fs = font_size.clamp(12, 18) as u8;
+                self.mutate_settings(|s| {
+                    s.chat_timestamps = timestamps;
+                    s.chat_font_size = fs;
+                    s.chat_animated_emotes = animated_emotes;
+                    s.chat_readable_colors = readable_colors;
+                    s.chat_pause_on_hover = pause_on_hover;
+                    s.chat_filter_words = filter_words.clone();
+                });
+                if !animated_emotes {
+                    self.animation_timer.stop();
+                }
+                if let Some(tab_id) = self.active_tab_id.get()
+                    && self.channels.borrow().contains_key(&tab_id)
+                {
+                    if let Some(ui) = self.ui.upgrade() {
+                        let tc = ui.global::<TwitchChannel>();
+                        tc.set_chat_timestamps(timestamps);
+                        tc.set_chat_font_size(fs as f32);
+                        tc.set_chat_animated_emotes(animated_emotes);
+                        tc.set_chat_readable_colors(readable_colors);
+                        tc.set_chat_pause_on_hover(pause_on_hover);
+                        tc.set_chat_filter_words(SharedString::from(filter_words.as_str()));
+                    }
+                    self.repopulate_chat_model_for_tab(tab_id);
+                    if let Some(ui) = self.ui.upgrade() {
+                        self.bump_chat_revision(&ui);
+                    }
+                }
+                Vec::new()
+            }
+            TwitchEvent::PopoutChat => {
+                let Some(tab_id) = self.active_tab_id.get() else {
+                    return Vec::new();
+                };
+                let login = self
+                    .channels
+                    .borrow()
+                    .get(&tab_id)
+                    .map(|ch| ch.login.clone());
+                match login {
+                    Some(login) => vec![TwitchAction::PopoutChat {
+                        url: format!("https://www.twitch.tv/popout/{login}/chat?popout="),
+                    }],
+                    None => Vec::new(),
+                }
+            }
+            TwitchEvent::RecordEmoteUsed(name) => {
+                let trimmed = name.trim().to_string();
+                if !trimmed.is_empty() {
+                    self.mutate_settings(|s| {
+                        s.frequent_emotes.retain(|e| e != &trimmed);
+                        s.frequent_emotes.insert(0, trimmed);
+                        s.frequent_emotes.truncate(24);
+                    });
+                }
+                Vec::new()
+            }
+            TwitchEvent::ChatInputEdited(text) => {
+                if let Some(tab_id) = self.active_tab_id.get()
+                    && let Some(ui) = self.ui.upgrade()
+                {
+                    let sugs = self
+                        .channels
+                        .borrow()
+                        .get(&tab_id)
+                        .map(|ch| compute_chat_suggestions(&text, &ch.chatters, &ch.emotes))
+                        .unwrap_or_default();
+                    ui.global::<TwitchChannel>()
+                        .set_chat_suggestions(ModelRc::from(Rc::new(VecModel::from(sugs))));
+                }
+                Vec::new()
+            }
+            TwitchEvent::ApplyChatSuggestion(insert) => {
+                if let Some(ui) = self.ui.upgrade() {
+                    let tc = ui.global::<TwitchChannel>();
+                    let cur = tc.get_chat_input().to_string();
+                    let next = apply_suggestion_to_input(&cur, &insert);
+                    tc.set_chat_input(SharedString::from(next.as_str()));
+                    tc.set_chat_suggestions(ModelRc::default());
                 }
                 Vec::new()
             }
@@ -4337,6 +4461,7 @@ impl TwitchController {
                         gift_count: 0,
                         announcement: None,
                     },
+                    timestamp: local_hhmm(),
                     is_notice: true,
                     deleted: false,
                     third_party_applied: true,
@@ -4404,6 +4529,7 @@ impl TwitchController {
                 }
                 ch.stored_chat.push_back(StoredChatLine {
                     msg,
+                    timestamp: local_hhmm(),
                     is_notice: false,
                     deleted: false,
                     third_party_applied: applied,
@@ -4602,9 +4728,13 @@ impl TwitchController {
                 }
 
                 if !need_full_refresh && appended_count > 0 {
+                    let settings = self.current_settings();
                     let start = ch.stored_chat.len().saturating_sub(appended_count);
                     let badges = ch.badges.clone();
                     for idx in start..ch.stored_chat.len() {
+                        if matches_chat_filter(&ch.stored_chat[idx], &settings.chat_filter_words) {
+                            continue;
+                        }
                         let (line, urls) = self.build_chat_line(&ch.stored_chat[idx], &badges);
                         ch.stored_chat[idx].image_urls = urls;
                         appended_lines.push(line);
@@ -4981,6 +5111,13 @@ impl TwitchController {
         tc.set_follow_error(SharedString::default());
         tc.set_theater(ch.theater);
         drop(channels);
+        let s = self.current_settings();
+        tc.set_chat_timestamps(s.chat_timestamps);
+        tc.set_chat_font_size(s.chat_font_size as f32);
+        tc.set_chat_animated_emotes(s.chat_animated_emotes);
+        tc.set_chat_readable_colors(s.chat_readable_colors);
+        tc.set_chat_pause_on_hover(s.chat_pause_on_hover);
+        tc.set_chat_filter_words(SharedString::from(s.chat_filter_words.as_str()));
         self.sync_channel_about_ui(tab_id, tc);
         self.sync_channel_content_ui(tab_id, tc);
         self.sync_chat_leaders_ui(tab_id, tc);
@@ -5422,6 +5559,19 @@ impl TwitchController {
         tc.set_panels(ModelRc::from(Rc::new(VecModel::from(panels))));
         tc.set_content_warning_open(warning_open);
         tc.set_content_warning_labels(ModelRc::from(Rc::new(VecModel::from(warning_labels))));
+        let rules: Vec<SharedString> = self
+            .channels
+            .borrow()
+            .get(&tab_id)
+            .map(|ch| {
+                ch.about
+                    .chat_rules
+                    .iter()
+                    .map(|r| SharedString::from(r.as_str()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        tc.set_chat_rules(ModelRc::from(Rc::new(VecModel::from(rules))));
     }
 
     /// Shows the browse tab. `switched` is set when the lists showed something else before.
@@ -5684,6 +5834,7 @@ impl TwitchController {
 
     fn repopulate_chat_model_for_tab(&self, tab_id: i32) {
         self.clear_chat_model();
+        let filter_words = self.current_settings().chat_filter_words;
         let rows: Vec<ChatRow> = {
             let mut channels = self.channels.borrow_mut();
             let Some(ch) = channels.get_mut(&tab_id) else {
@@ -5692,6 +5843,7 @@ impl TwitchController {
             let badges = ch.badges.clone();
             ch.stored_chat
                 .iter_mut()
+                .filter(|stored| !matches_chat_filter(stored, &filter_words))
                 .map(|stored| {
                     let (line, urls) = self.build_chat_line(stored, &badges);
                     stored.image_urls = urls;
@@ -5705,6 +5857,7 @@ impl TwitchController {
     }
 
     fn reconcile_active_chat_model(&self, tab_id: i32) {
+        let filter_words = self.current_settings().chat_filter_words;
         let built: Vec<ChatRow> = {
             let mut channels = self.channels.borrow_mut();
             let Some(ch) = channels.get_mut(&tab_id) else {
@@ -5713,6 +5866,7 @@ impl TwitchController {
             let badges = ch.badges.clone();
             ch.stored_chat
                 .iter_mut()
+                .filter(|stored| !matches_chat_filter(stored, &filter_words))
                 .map(|stored| {
                     let (line, urls) = self.build_chat_line(stored, &badges);
                     stored.image_urls = urls;
@@ -5775,7 +5929,9 @@ impl TwitchController {
         badge_map: &BadgeMap,
     ) -> (ChatRow, Vec<String>) {
         let msg = &stored.msg;
-        let [r, g, b] = name_color_rgb(&msg.login, msg.color);
+        let settings = self.current_settings();
+        let [r, g, b] = name_color_rgb_opt(&msg.login, msg.color, settings.chat_readable_colors);
+        let animate_emotes = settings.chat_animated_emotes;
         let mut referenced_urls = Vec::new();
 
         let mut badge_items = Vec::new();
@@ -5840,14 +5996,14 @@ impl TwitchController {
                         let url = twitch_emote_url(id);
                         referenced_urls.push(url.clone());
                         tokens.push(self.build_emote_token(name, &url));
-                        if self.animations.borrow().contains(&url) {
+                        if animate_emotes && self.animations.borrow().contains(&url) {
                             animated_tokens.push((tokens.len() - 1, url.clone()));
                         }
                     }
                     Fragment::ImageEmote { name, url } => {
                         referenced_urls.push(url.clone());
                         tokens.push(self.build_emote_token(name, url));
-                        if self.animations.borrow().contains(url) {
+                        if animate_emotes && self.animations.borrow().contains(url) {
                             animated_tokens.push((tokens.len() - 1, url.clone()));
                         }
                     }
@@ -5890,6 +6046,7 @@ impl TwitchController {
         };
         let line = ChatLine {
             id: SharedString::from(msg.id.as_str()),
+            timestamp: SharedString::from(stored.timestamp.as_str()),
             name: SharedString::from(localized_name.as_str()),
             name_color: Color::from_rgb_u8(r, g, b),
             badges: ModelRc::from(Rc::new(VecModel::from(badge_items))),
@@ -7136,6 +7293,87 @@ fn chat_message_plain_text(msg: &ChatMessage) -> String {
     out.trim().to_string()
 }
 
+fn matches_chat_filter(stored: &StoredChatLine, filter_words: &str) -> bool {
+    if stored.is_notice || stored.msg.system_text.is_some() || stored.deleted {
+        return false;
+    }
+    let raw = filter_words.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    let body = chat_message_plain_text(&stored.msg).to_lowercase();
+    let author = stored.msg.login.to_lowercase();
+    raw.split(',')
+        .map(|w| w.trim().to_lowercase())
+        .filter(|w| !w.is_empty())
+        .any(|needle| body.contains(&needle) || author == needle)
+}
+
+fn trailing_completion_token(input: &str) -> Option<(char, &str)> {
+    let word = input.rsplit_once(char::is_whitespace).map_or(input, |(_, w)| w);
+    let mut chars = word.chars();
+    let sigil = chars.next()?;
+    if sigil != '@' && sigil != ':' {
+        return None;
+    }
+    let query = chars.as_str();
+    if query.is_empty() {
+        return None;
+    }
+    Some((sigil, query))
+}
+
+fn compute_chat_suggestions(
+    input: &str,
+    chatters: &HashMap<String, (String, u8)>,
+    emotes: &EmoteMap,
+) -> Vec<ChatSuggestion> {
+    let Some((sigil, query)) = trailing_completion_token(input) else {
+        return Vec::new();
+    };
+    let q = query.to_lowercase();
+    let mut out = Vec::new();
+    if sigil == '@' {
+        let mut matches: Vec<(&str, &str)> = chatters
+            .iter()
+            .filter(|(login, (disp, _))| {
+                login.to_lowercase().starts_with(&q) || disp.to_lowercase().starts_with(&q)
+            })
+            .map(|(login, (disp, _))| (login.as_str(), disp.as_str()))
+            .collect();
+        matches.sort_unstable_by_key(|(login, _)| login.to_lowercase());
+        for (login, disp) in matches.into_iter().take(6) {
+            out.push(ChatSuggestion {
+                label: SharedString::from(disp),
+                insert: SharedString::from(format!("@{login} ").as_str()),
+                detail: SharedString::from("Användare"),
+            });
+        }
+    } else {
+        let mut matches: Vec<&str> = emotes
+            .iter()
+            .map(|(name, _)| name)
+            .filter(|name| name.to_lowercase().starts_with(&q))
+            .collect();
+        matches.sort_unstable_by_key(|n| n.to_lowercase());
+        for name in matches.into_iter().take(6) {
+            out.push(ChatSuggestion {
+                label: SharedString::from(name),
+                insert: SharedString::from(format!("{name} ").as_str()),
+                detail: SharedString::from("Emote"),
+            });
+        }
+    }
+    out
+}
+
+fn apply_suggestion_to_input(current: &str, insert: &str) -> String {
+    match current.rsplit_once(char::is_whitespace) {
+        Some((head, _)) => format!("{head} {insert}"),
+        None => insert.to_string(),
+    }
+}
+
 enum ChatBatchOp {
     StatusOnly,
     ModesOnly,
@@ -8191,5 +8429,55 @@ mod tests {
 
         assert_eq!(localize_badge_title_sv("broadcaster", Some("Broadcaster")), "Sändare");
         assert_eq!(localize_badge_title_sv("subscriber", Some("6-Month Subscriber")), "6-Month Subscriber");
+    }
+
+    #[test]
+    fn chat_filter_and_autocomplete_helpers() {
+        let stored = StoredChatLine {
+            msg: ChatMessage {
+                id: "1".into(),
+                login: "spammer".into(),
+                display_name: "Spammer".into(),
+                color: None,
+                badges: Vec::new(),
+                fragments: vec![Fragment::Text("free coins here".into())],
+                is_action: false,
+                reply_to: None,
+                reply_parent_id: None,
+                reply_body: None,
+                is_highlight: false,
+                bits: 0,
+                system_text: None,
+                system_kind: SystemKind::None,
+                gift_count: 0,
+                announcement: None,
+            },
+            timestamp: "12:00".into(),
+            is_notice: false,
+            deleted: false,
+            third_party_applied: true,
+            image_urls: Vec::new(),
+        };
+        assert!(matches_chat_filter(&stored, "bad, free coins"));
+        assert!(matches_chat_filter(&stored, "spammer"));
+        assert!(!matches_chat_filter(&stored, "unrelated"));
+
+        let mut chatters = HashMap::new();
+        chatters.insert("alice".into(), ("Alice".into(), 3));
+        chatters.insert("bob".into(), ("Bob".into(), 3));
+        let emotes = EmoteMap::from_map(
+            [("Kappa".into(), "https://static-cdn.jtvnw.net/1".into())]
+                .into_iter()
+                .collect(),
+        );
+        let at = compute_chat_suggestions("hej @al", &chatters, &emotes);
+        assert_eq!(at.len(), 1);
+        assert_eq!(at[0].insert.as_str(), "@alice ");
+        assert_eq!(apply_suggestion_to_input("hej @al", "@alice "), "hej @alice ");
+
+        let col = compute_chat_suggestions(":ka", &chatters, &emotes);
+        assert_eq!(col.len(), 1);
+        assert_eq!(col[0].insert.as_str(), "Kappa ");
+        assert_eq!(apply_suggestion_to_input(":ka", "Kappa "), "Kappa ");
     }
 }

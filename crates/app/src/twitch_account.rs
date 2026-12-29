@@ -229,6 +229,11 @@ struct PickerEmote {
     url: String,
     /// 1 = this channel, 2 = global and other.
     group: i32,
+    owner: String,
+    source: &'static str,
+    /// 2 = Twitch, 3 = 7TV, 4 = BetterTTV, 5 = FrankerFaceZ
+    source_id: i32,
+    locked: bool,
 }
 
 struct Picker {
@@ -472,39 +477,87 @@ fn still_same_login(saved: &Saved, validated: &Validated) -> bool {
         && has_all_scopes(&validated.scopes)
 }
 
-/// The emotes for the picker: the account's own first by group and name, then third-party ones
-/// with a name not taken.
+fn emote_source_info(url: &str) -> (&'static str, i32) {
+    match sb_twitch::emote_provider_from_url(url) {
+        "Twitch" => ("Twitch", 2),
+        "7TV" => ("7TV", 3),
+        "BetterTTV" => ("BetterTTV", 4),
+        "FrankerFaceZ" => ("FrankerFaceZ", 5),
+        _ => ("Twitch", 2),
+    }
+}
+
+/// The emotes for the picker: the account's own first by group, owner and name, then third-party
+/// ones with a name not taken.
 fn picker_list(channel_id: &str, user: &[UserEmote], third_party: &EmoteMap) -> Vec<PickerEmote> {
     let mut seen = HashSet::new();
     let mut all: Vec<PickerEmote> = Vec::new();
     for e in user {
         if seen.insert(e.name.clone()) {
+            let (source, source_id) = emote_source_info(&e.url);
+            let group = if e.owner_id == channel_id { 1 } else { 2 };
+            let owner = if e.owner_id == channel_id {
+                "Kanal".to_string()
+            } else if e.owner_id.is_empty() || e.owner_id == "0" {
+                "Globala".to_string()
+            } else {
+                format!("Kanal #{}", e.owner_id)
+            };
+            let locked = e.emote_type.eq_ignore_ascii_case("locked");
             all.push(PickerEmote {
                 name: e.name.clone(),
                 url: e.url.clone(),
-                group: if e.owner_id == channel_id { 1 } else { 2 },
+                group,
+                owner,
+                source,
+                source_id,
+                locked,
             });
         }
     }
     for (name, url) in third_party.iter() {
         if seen.insert(name.to_string()) {
+            let (source, source_id) = emote_source_info(url);
             all.push(PickerEmote {
                 name: name.to_string(),
                 url: url.to_string(),
                 group: 1,
+                owner: source.to_string(),
+                source,
+                source_id,
+                locked: false,
             });
         }
     }
-    all.sort_by_cached_key(|e| (e.group, e.name.to_lowercase()));
+    all.sort_by_cached_key(|e| (e.group, e.owner.to_lowercase(), e.name.to_lowercase()));
     all.truncate(EMOTE_LIST_MAX);
     all
 }
 
-fn filter_emotes(all: &[PickerEmote], query: &str, group: i32) -> Vec<usize> {
+fn filter_emotes(
+    all: &[PickerEmote],
+    query: &str,
+    group: i32,
+    source_filter: i32,
+    frequent: &[String],
+) -> Vec<usize> {
     let query = query.trim().to_lowercase();
+    if source_filter == 1 {
+        let mut out = Vec::new();
+        for name in frequent {
+            if let Some((i, e)) = all.iter().enumerate().find(|(_, e)| &e.name == name)
+                && (group == 0 || e.group == group)
+                && (query.is_empty() || e.name.to_lowercase().contains(&query))
+            {
+                out.push(i);
+            }
+        }
+        return out;
+    }
     all.iter()
         .enumerate()
         .filter(|(_, e)| group == 0 || e.group == group)
+        .filter(|(_, e)| source_filter < 2 || e.source_id == source_filter)
         .filter(|(_, e)| query.is_empty() || e.name.to_lowercase().contains(&query))
         .map(|(i, _)| i)
         .collect()
@@ -2394,20 +2447,36 @@ impl TwitchAccount {
         let Some((_, ui, _)) = self.live_window(wid) else {
             return;
         };
-        let group = ui.global::<TwitchChannel>().get_emote_group();
+        let tc = ui.global::<TwitchChannel>();
+        let group = tc.get_emote_group();
+        let source_filter = tc.get_emote_source();
+        let frequent = if source_filter == 1 {
+            crate::twitch_util::TwitchSettings::load(
+                &crate::memory::app_data_dir().join("twitch-settings.json"),
+            )
+            .frequent_emotes
+        } else {
+            Vec::new()
+        };
         let rows: Vec<EmoteItem> = {
             let mut i = self.inner.borrow_mut();
             let Some(p) = i.picker.as_mut() else {
                 return;
             };
-            p.shown = filter_emotes(&p.all, &p.query, group);
+            p.shown = filter_emotes(&p.all, &p.query, group, source_filter, &frequent);
             p.with_image.clear();
             p.shown
                 .iter()
-                .map(|&e| EmoteItem {
-                    name: p.all[e].name.as_str().into(),
-                    image: Image::default(),
-                    has_image: false,
+                .map(|&e| {
+                    let em = &p.all[e];
+                    EmoteItem {
+                        name: em.name.as_str().into(),
+                        image: Image::default(),
+                        has_image: false,
+                        owner: em.owner.as_str().into(),
+                        source: em.source.into(),
+                        locked: em.locked,
+                    }
                 })
                 .collect()
         };
@@ -2999,10 +3068,14 @@ mod tests {
         );
         let names: Vec<&str> = all.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["ownA", "ownB", "Zed", "Kappa"]);
-        assert_eq!(filter_emotes(&all, "", 0).len(), 4);
-        assert_eq!(filter_emotes(&all, "OWN", 0), [0, 1]);
-        assert_eq!(filter_emotes(&all, "", 2), [3]);
-        assert_eq!(filter_emotes(&all, "zed", 2), [] as [usize; 0]);
+        assert_eq!(filter_emotes(&all, "", 0, 0, &[]).len(), 4);
+        assert_eq!(filter_emotes(&all, "OWN", 0, 0, &[]), [0, 1]);
+        assert_eq!(filter_emotes(&all, "", 2, 0, &[]), [3]);
+        assert_eq!(filter_emotes(&all, "zed", 2, 0, &[]), [] as [usize; 0]);
+        assert_eq!(
+            filter_emotes(&all, "", 0, 1, &["Kappa".into(), "ownB".into()]),
+            [3, 1]
+        );
     }
 
     #[test]

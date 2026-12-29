@@ -206,6 +206,7 @@ pub struct ChannelAbout {
     pub social_links: Vec<SocialLink>,
     pub panels: Vec<ChannelPanel>,
     pub content_labels: Vec<ContentLabel>,
+    pub chat_rules: Vec<String>,
 }
 
 /// Upcoming broadcast entry in a channel's schedule.
@@ -724,6 +725,13 @@ impl TwitchClient {
         if let Ok(labels_resp) = self.gql_query::<Value>(LABELS_QUERY, json!({ "login": login })) {
             about.content_labels =
                 parse_content_labels_payload(&labels_resp.data.unwrap_or(Value::Null));
+        }
+
+        const RULES_QUERY: &str = "query($login: String!) { \
+            user(login: $login) { chatSettings { rules } } \
+        }";
+        if let Ok(rules_resp) = self.gql_query::<Value>(RULES_QUERY, json!({ "login": login })) {
+            about.chat_rules = parse_chat_rules_payload(&rules_resp.data.unwrap_or(Value::Null));
         }
 
         Ok(about)
@@ -2334,6 +2342,31 @@ pub(crate) fn parse_content_labels_payload(data: &Value) -> Vec<ContentLabel> {
     out
 }
 
+pub(crate) fn parse_chat_rules_payload(data: &Value) -> Vec<String> {
+    let Some(arr) = data
+        .get("user")
+        .and_then(|u| u.get("chatSettings"))
+        .and_then(|c| c.get("rules"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        if out.len() >= 12 {
+            break;
+        }
+        let Some(text) = item.as_str() else {
+            continue;
+        };
+        let clean = truncate_chars(text, 200);
+        if !clean.is_empty() {
+            out.push(clean);
+        }
+    }
+    out
+}
+
 fn valid_https_url(raw: Option<&str>) -> Option<String> {
     let trimmed = raw?.trim();
     if trimmed.starts_with("https://") && trimmed.len() <= 2048 {
@@ -3006,6 +3039,16 @@ mod tests {
         let labels = parse_content_labels_payload(&labels_payload);
         assert_eq!(labels.len(), 1);
         assert_eq!(labels[0].id, "MatureGame");
+
+        let rules_payload = serde_json::json!({
+            "user": {
+                "chatSettings": {
+                    "rules": ["Be respectful", "  ", "No spam"]
+                }
+            }
+        });
+        let rules = parse_chat_rules_payload(&rules_payload);
+        assert_eq!(rules, vec!["Be respectful", "No spam"]);
     }
 
     #[test]

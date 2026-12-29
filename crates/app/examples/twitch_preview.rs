@@ -989,6 +989,9 @@ impl EmoteSet {
                     name: name.into(),
                     image: make_emote_image(28, 28, c0, c1, i as u8),
                     has_image: true,
+                    owner: "Preview".into(),
+                    source: "Twitch".into(),
+                    locked: false,
                 }
             })
             .collect();
