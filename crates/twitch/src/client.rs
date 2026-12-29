@@ -291,6 +291,7 @@ pub struct StreamCard {
     pub tags: Vec<String>,
     pub thumbnail_url: Option<String>,
     pub avatar_url: Option<String>,
+    pub partner: bool,
 }
 
 /// Directory category / game metadata returned by [`TwitchClient::top_categories`] and [`TwitchClient::category`].
@@ -841,6 +842,22 @@ impl TwitchClient {
         parse_user_profile_payload(&data).ok_or(TwitchError::NotFound)
     }
 
+    /// Checks whether `login` is a Twitch partner (verified badge).
+    pub fn is_partner(&self, login: &str) -> Result<bool, TwitchError> {
+        let login = normalize_login(login)?;
+        const QUERY: &str = "query($login: String!) { user(login: $login) { roles { isPartner } } }";
+        let resp: GqlResponse<Value> = self.gql_query(QUERY, json!({ "login": login }))?;
+        let is_partner = resp
+            .data
+            .as_ref()
+            .and_then(|d| d.get("user"))
+            .and_then(|u| u.get("roles"))
+            .and_then(|r| r.get("isPartner"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        Ok(is_partner)
+    }
+
     /// Searches channels by query term.
     pub fn search(&self, term: &str, limit: u32) -> Result<Vec<StreamCard>, TwitchError> {
         let term = term.trim();
@@ -898,6 +915,7 @@ impl TwitchClient {
                             .filter(|u| !u.is_empty())
                             .or_else(|| avatar.clone()),
                         avatar_url: avatar,
+                        partner: false,
                     }
                 }
                 None => StreamCard {
@@ -912,6 +930,7 @@ impl TwitchClient {
                     tags: Vec::new(),
                     thumbnail_url: avatar.clone(),
                     avatar_url: avatar,
+                    partner: false,
                 },
             });
         }
@@ -1234,6 +1253,7 @@ fn stream_cards_from_edges(edges: Vec<GqlStreamEdge>) -> Vec<StreamCard> {
             tags: extract_freeform_tags(node.freeform_tags),
             thumbnail_url: node.preview_image_url.filter(|u| !u.is_empty()),
             avatar_url: b.profile_image_url.filter(|u| !u.is_empty()),
+            partner: false,
         });
     }
     cards

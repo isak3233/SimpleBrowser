@@ -56,6 +56,7 @@ pub struct TwitchSettings {
     pub chat_pause_on_hover: bool,
     pub chat_filter_words: String,
     pub frequent_emotes: Vec<String>,
+    pub muted_notifications: Vec<String>,
 }
 
 fn read_device_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
@@ -81,6 +82,7 @@ impl Default for TwitchSettings {
             chat_pause_on_hover: false,
             chat_filter_words: String::new(),
             frequent_emotes: Vec::new(),
+            muted_notifications: Vec::new(),
         }
     }
 }
@@ -127,6 +129,20 @@ impl TwitchSettings {
             }
         }
         self.frequent_emotes = seen;
+        let mut muted = Vec::with_capacity(self.muted_notifications.len().min(200));
+        for m in &self.muted_notifications {
+            let norm = m.trim().to_ascii_lowercase();
+            if !norm.is_empty()
+                && norm
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && !muted.iter().any(|x: &String| x == &norm)
+                && muted.len() < 200
+            {
+                muted.push(norm);
+            }
+        }
+        self.muted_notifications = muted;
     }
 
     /// Atomically writes settings JSON via a temporary file in the same directory.
@@ -562,6 +578,33 @@ pub fn format_short_sv(count: u64) -> String {
     }
 }
 
+/// Localizes well-known Twitch category names to Swedish (matching twitch.tv in Swedish).
+pub fn localize_category_sv(name: &str) -> &str {
+    match name.trim() {
+        "Just Chatting" => "Bara chatta",
+        "Software and Game Development" => "Programvaru- och spelutveckling",
+        "Art" => "Konst",
+        "Music" => "Musik",
+        "Sports" => "Sport",
+        "Food & Drink" => "Mat & dryck",
+        "Travel & Outdoors" => "Resor & friluftsliv",
+        "Science & Technology" => "Vetenskap & teknik",
+        "Chess" => "Schack",
+        "Talk Shows & Podcasts" => "Pratprogram & poddar",
+        "Special Events" => "Särskilda evenemang",
+        "Politics" => "Politik",
+        "Makers & Crafting" => "Hantverk & skapande",
+        "Games + Demos" => "Spel + demon",
+        "Watch Parties" => "Tittarfester",
+        "Beauty & Body Art" => "Skönhet & kroppskonst",
+        "Fitness & Health" => "Träning & hälsa",
+        "Animals, Aquariums, and Zoos" => "Djur, akvarier och djurparker",
+        "Retro" => "Retro",
+        "I'm Only Sleeping" => "Sover bara",
+        other => other,
+    }
+}
+
 /// Formats stream uptime like twitch.tv (`1:09:03`) from an RFC3339 UTC timestamp (`2026-01-01T12:00:00Z`).
 pub fn format_uptime(started_at: &str) -> String {
     let now = SystemTime::now()
@@ -806,6 +849,25 @@ mod tests {
     }
 
     #[test]
+    fn localizes_common_twitch_categories_and_sanitizes_muted_notifications() {
+        assert_eq!(localize_category_sv("Just Chatting"), "Bara chatta");
+        assert_eq!(localize_category_sv("Music"), "Musik");
+        assert_eq!(localize_category_sv("Counter-Strike 2"), "Counter-Strike 2");
+
+        let mut s = TwitchSettings {
+            muted_notifications: vec![
+                "  Alice ".into(),
+                "alice".into(),
+                "bad!name".into(),
+                "Bob_2".into(),
+            ],
+            ..TwitchSettings::default()
+        };
+        s.sanitize();
+        assert_eq!(s.muted_notifications, vec!["alice", "bob_2"]);
+    }
+
+    #[test]
     fn timestamps_with_non_ascii_text_are_rejected_not_sliced() {
         // Byte 19 falls inside the two-byte character.
         assert_eq!(parse_rfc3339_utc_secs("2026-01-01T10:00:0åZ"), None);
@@ -891,6 +953,7 @@ mod tests {
             chat_pause_on_hover: true,
             chat_filter_words: "spam,bad".into(),
             frequent_emotes: vec!["KEKW".into(), "Kappa".into()],
+            muted_notifications: vec!["alice".into()],
         };
         custom.save_atomic(&path).unwrap();
         assert!(TwitchSettings::load(&path) == custom);

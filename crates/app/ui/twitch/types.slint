@@ -155,6 +155,8 @@ export struct StreamCardInfo {
     avatar: image,
     has-avatar: bool,
     tags: [string],
+    partner: bool,
+    uptime: string,
 }
 
 export struct SidebarChannel {
@@ -166,6 +168,8 @@ export struct SidebarChannel {
     live: bool,
     avatar: image,
     has-avatar: bool,
+    has-hype-train: bool,
+    shared-count: int,
 }
 
 export struct CategoryInfo {
@@ -214,6 +218,9 @@ export global TwitchShell {
     in-out property <bool> sidebar-collapsed: false;
     in property <[SidebarChannel]> followed: [];
     in property <[SidebarChannel]> recommended: [];
+    in property <[SidebarChannel]> also-watched: [];
+    in property <string> also-watched-channel: "";
+    in-out property <bool> nav-menu-open: false;
     in property <string> user-name: "";
     in property <image> user-avatar;
     in property <bool> has-user-avatar: false;
@@ -229,6 +236,7 @@ export global TwitchShell {
     callback search(string);
     callback open-channel(string);
     callback open-as-web();
+    callback open-web-url(string);
     callback login();
     callback logout();
     // Sidebar hover card: section (0 = followed, 1 = recommended), row index, sidebar right x, row y, row height, collapsed.
@@ -337,6 +345,7 @@ export global TwitchChannel {
     in property <bool> partner: false;
     in property <bool> following: false;
     in property <bool> following-known: false;
+    in property <bool> notifications-enabled: true;
     // With a web session the button follows and unfollows itself.
     in property <bool> follow-toggle: false;
     in property <bool> following-busy: false;
@@ -388,6 +397,7 @@ export global TwitchChannel {
     callback emotes-visible(int, int);
     callback open-game();
     callback toggle-following();
+    callback toggle-notifications();
     callback claim-points();
     callback request-emote-preview(string);
     callback dismiss-chat-card(string);
@@ -441,6 +451,8 @@ export global TwitchHome {
     in property <TwitchView> view: TwitchView.home;
     in property <StreamCardInfo> featured;
     in property <bool> has-featured: false;
+    in property <[StreamCardInfo]> carousel: [];
+    in-out property <int> carousel-index: 0;
     in property <[CategoryInfo]> categories: [];
     in property <CategoryInfo> category;
     // Live channels shown on the home view before "Visa mer" (rounded up to whole rows).
@@ -470,6 +482,7 @@ export global TwitchHome {
 
     callback refresh();
     callback load-more();
+    callback carousel-changed(int);
     // A card is (about to be) on screen: kind 0 = stream, 1 = category; columns of its grid.
     callback image-wanted(int, int, int);
     callback card-sizes-changed();

@@ -1414,6 +1414,8 @@ fn build_mock_streams() -> Vec<StreamCardInfo> {
             avatar: make_avatar_image(idx),
             has_avatar: true,
             tags: tag_model(tags),
+            partner: idx % 2 == 0,
+            uptime: "2:14:08".into(),
         });
     }
     infos
@@ -1485,6 +1487,8 @@ fn build_sidebar_channels() -> (Vec<SidebarChannel>, Vec<SidebarChannel>) {
             live: *live,
             avatar: make_avatar_image(i),
             has_avatar: true,
+            has_hype_train: i == 0,
+            shared_count: if i == 1 { 1 } else { 0 },
         })
         .collect();
 
@@ -1500,6 +1504,8 @@ fn build_sidebar_channels() -> (Vec<SidebarChannel>, Vec<SidebarChannel>) {
             live: *live,
             avatar: make_avatar_image(i + 4),
             has_avatar: true,
+            has_hype_train: false,
+            shared_count: 0,
         })
         .collect();
 

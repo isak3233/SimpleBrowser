@@ -46,8 +46,8 @@ use crate::player::{
 use crate::player_overlay::{OverlayAction, OverlayState, StreamMarker};
 use crate::twitch_util::{
     RetryDecision, SettingsWriter, StreamRetryState, TwitchSettings, format_short_sv,
-    format_uptime, format_viewers_sv, local_hhmm, match_preferred_quality, name_color_rgb,
-    name_color_rgb_opt, parse_rfc3339_utc_secs, pick_quality, quality_label,
+    format_uptime, format_viewers_sv, local_hhmm, localize_category_sv, match_preferred_quality,
+    name_color_rgb, name_color_rgb_opt, parse_rfc3339_utc_secs, pick_quality, quality_label,
 };
 use crate::web::PhysicalBounds;
 use crate::{
@@ -136,6 +136,8 @@ pub enum TwitchEvent {
     RequestEmotePreview(String),
     DismissChatCard(String),
     OpenWebUrl(String),
+    ToggleNotifications,
+    CarouselChanged(i32),
     AcknowledgeContentWarning,
     LeaveContentWarning,
     ChannelSectionChanged(i32),
@@ -271,6 +273,10 @@ pub enum TwitchEvent {
         epoch: u64,
         result: Result<Vec<StreamCard>, TwitchError>,
     },
+    PartnerLoaded {
+        login: String,
+        partner: bool,
+    },
     Chat {
         tab_id: i32,
         generation: u64,
@@ -311,6 +317,8 @@ impl TwitchEvent {
             | Self::RequestEmotePreview(_)
             | Self::DismissChatCard(_)
             | Self::OpenWebUrl(_)
+            | Self::ToggleNotifications
+            | Self::CarouselChanged(_)
             | Self::AcknowledgeContentWarning
             | Self::LeaveContentWarning
             | Self::ChannelSectionChanged(_)
@@ -342,6 +350,7 @@ impl TwitchEvent {
             | Self::SidebarHoverClear
             | Self::ClaimPoints
             | Self::SidebarLoaded { .. }
+            | Self::PartnerLoaded { .. }
             | Self::ImageReady(_) => None,
         }
     }
@@ -779,6 +788,7 @@ pub fn wire_ui(ui: &MainWindow, post: EventPoster) {
     on!(TwitchChannel.on_request_emote_preview(url) => E::RequestEmotePreview(url.into()));
     on!(TwitchChannel.on_dismiss_chat_card(id) => E::DismissChatCard(id.into()));
     on!(TwitchChannel.on_open_web_url(url) => E::OpenWebUrl(url.into()));
+    on!(TwitchChannel.on_toggle_notifications() => E::ToggleNotifications);
     on!(TwitchChannel.on_acknowledge_content_warning() => E::AcknowledgeContentWarning);
     on!(TwitchChannel.on_leave_content_warning() => E::LeaveContentWarning);
     on!(TwitchChannel.on_section_changed(idx) => E::ChannelSectionChanged(idx));
@@ -810,8 +820,10 @@ pub fn wire_ui(ui: &MainWindow, post: EventPoster) {
     on!(TwitchShell.on_search(term) => E::HomeSearch(term.into()));
     on!(TwitchShell.on_open_channel(login) => E::HomeOpenChannel(login.into()));
     on!(TwitchShell.on_open_as_web() => E::OpenAsWeb);
+    on!(TwitchShell.on_open_web_url(url) => E::OpenWebUrl(url.into()));
     on!(TwitchHome.on_refresh() => E::HomeRefresh);
     on!(TwitchHome.on_load_more() => E::LoadMore);
+    on!(TwitchHome.on_carousel_changed(idx) => E::CarouselChanged(idx));
     on!(TwitchHome.on_image_wanted(kind, index, columns) => E::ImageWanted { kind, index, columns });
     on!(TwitchHome.on_card_sizes_changed() => E::CardSizesChanged);
     on!(TwitchHome.on_mini_layout_changed() => E::MiniLayoutChanged);
@@ -985,6 +997,11 @@ pub struct TwitchController {
     sidebar: RefCell<Sidebar>,
     sidebar_model: Rc<VecModel<SidebarChannel>>,
     sidebar_model_attached: Cell<bool>,
+    also_watched_model: Rc<VecModel<SidebarChannel>>,
+    also_watched_model_attached: Cell<bool>,
+    known_partners: RefCell<HashMap<String, bool>>,
+    partners_in_flight: Cell<bool>,
+    carousel_index: Cell<i32>,
     /// Tells the browse page that its lists show something else.
     image_session: Cell<i32>,
     chat_revision: Cell<i32>,
@@ -1061,6 +1078,11 @@ impl TwitchController {
             sidebar: RefCell::default(),
             sidebar_model: Rc::new(VecModel::default()),
             sidebar_model_attached: Cell::new(false),
+            also_watched_model: Rc::new(VecModel::default()),
+            also_watched_model_attached: Cell::new(false),
+            known_partners: RefCell::new(HashMap::new()),
+            partners_in_flight: Cell::new(false),
+            carousel_index: Cell::new(0),
             image_session: Cell::new(0),
             chat_revision: Cell::new(0),
             chat_session: Cell::new(0),
@@ -1986,6 +2008,19 @@ impl TwitchController {
                     Vec::new()
                 }
             }
+            TwitchEvent::ToggleNotifications => {
+                self.handle_toggle_notifications();
+                Vec::new()
+            }
+            TwitchEvent::CarouselChanged(idx) => {
+                self.carousel_index.set(idx.max(0));
+                if let Some(tab_id) = self.active_tab_id.get()
+                    && self.homes.borrow().contains_key(&tab_id)
+                {
+                    self.sync_home_header(tab_id);
+                }
+                Vec::new()
+            }
             TwitchEvent::AcknowledgeContentWarning => {
                 if let Some(tab_id) = self.active_tab_id.get() {
                     let resume_player = {
@@ -2368,6 +2403,10 @@ impl TwitchController {
             } => self.handle_home_loaded(tab_id, generation, *data),
             TwitchEvent::SidebarLoaded { epoch, result } => {
                 self.handle_sidebar_loaded(epoch, result);
+                Vec::new()
+            }
+            TwitchEvent::PartnerLoaded { login, partner } => {
+                self.handle_partner_loaded(login, partner);
                 Vec::new()
             }
             TwitchEvent::Chat {
@@ -3647,6 +3686,9 @@ impl TwitchController {
                     ch.followers = info.followers.map(format_short_sv).unwrap_or_default();
                     ch.description = info.description.chars().take(MAX_DESCRIPTION_CHARS).collect();
                     ch.partner = info.partner;
+                    self.known_partners
+                        .borrow_mut()
+                        .insert(info.login.clone(), info.partner);
                     ch.channel_id.clone_from(&info.id);
                     if ch.avatar_url != info.avatar_url {
                         ch.avatar_url = info.avatar_url.clone();
@@ -4117,6 +4159,13 @@ impl TwitchController {
         if self.active_tab_id.get() == Some(tab_id) {
             self.sync_active_home_ui(tab_id, false);
         }
+        let logins: Vec<String> = self
+            .homes
+            .borrow()
+            .get(&tab_id)
+            .map(|h| h.cards.iter().take(8).map(|c| c.login.clone()).collect())
+            .unwrap_or_default();
+        self.enqueue_partner_checks(logins);
 
         vec![TwitchAction::UpdateTabMeta {
             tab_id,
@@ -4231,17 +4280,66 @@ impl TwitchController {
         let Some(ui) = self.ui.upgrade() else {
             return;
         };
+        let shell = ui.global::<TwitchShell>();
         if !self.sidebar_model_attached.replace(true) {
-            ui.global::<TwitchShell>()
-                .set_recommended(ModelRc::from(Rc::clone(&self.sidebar_model)));
+            shell.set_recommended(ModelRc::from(Rc::clone(&self.sidebar_model)));
+        }
+        if !self.also_watched_model_attached.replace(true) {
+            shell.set_also_watched(ModelRc::from(Rc::clone(&self.also_watched_model)));
         }
         let cards = self.sidebar.borrow().cards.clone();
-        let rows = cards.iter().map(|c| self.build_sidebar_channel(c)).collect();
+        let active_channel = self.active_tab_id.get().and_then(|id| {
+            self.channels.borrow().get(&id).map(|ch| {
+                let hype = ch.chat_cards.hype_train.is_some();
+                (ch.login.clone(), ch.display_name.clone(), ch.game.clone(), hype)
+            })
+        });
+        let rows = cards
+            .iter()
+            .map(|c| {
+                let hype = active_channel
+                    .as_ref()
+                    .is_some_and(|(login, _, _, h)| *h && login == &c.login);
+                self.build_sidebar_channel(c, hype)
+            })
+            .collect();
         replace_rows(&self.sidebar_model, rows);
+
+        if let Some((cur_login, cur_name, cur_game, _)) = active_channel {
+            let mut same_game: Vec<StreamCard> = Vec::new();
+            let mut others: Vec<StreamCard> = Vec::new();
+            for c in &cards {
+                if c.login == cur_login {
+                    continue;
+                }
+                if !cur_game.is_empty() && c.game.eq_ignore_ascii_case(&cur_game) {
+                    same_game.push(c.clone());
+                } else {
+                    others.push(c.clone());
+                }
+            }
+            same_game.extend(others);
+            same_game.truncate(8);
+            let label = if cur_name.is_empty() {
+                cur_login
+            } else {
+                cur_name
+            };
+            shell.set_also_watched_channel(SharedString::from(label.as_str()));
+            let also_rows = same_game
+                .iter()
+                .map(|c| self.build_sidebar_channel(c, false))
+                .collect();
+            replace_rows(&self.also_watched_model, also_rows);
+        } else {
+            shell.set_also_watched_channel(SharedString::default());
+            replace_rows(&self.also_watched_model, Vec::new());
+        }
+
         self.refresh_sidebar_if_due(Instant::now());
     }
 
-    fn build_sidebar_channel(&self, card: &StreamCard) -> SidebarChannel {
+    fn build_sidebar_channel(&self, card: &StreamCard, has_hype_train: bool) -> SidebarChannel {
         let (avatar, has_avatar) = self.image_or_blank_mode(
             card.avatar_url.as_deref(),
             self.avatar_size(SIDEBAR_AVATAR),
@@ -4251,7 +4349,7 @@ impl TwitchController {
             login: SharedString::from(card.login.as_str()),
             name: SharedString::from(card.display_name.as_str()),
             title: SharedString::from(card.title.as_str()),
-            game: SharedString::from(card.game.as_str()),
+            game: SharedString::from(localize_category_sv(card.game.as_str())),
             viewers: SharedString::from(if card.live {
                 format_short_sv(card.viewers)
             } else {
@@ -4260,6 +4358,121 @@ impl TwitchController {
             live: card.live,
             avatar,
             has_avatar,
+            has_hype_train,
+            shared_count: 0,
+        }
+    }
+
+    fn enqueue_partner_checks(&self, logins: Vec<String>) {
+        if self.partners_in_flight.get() {
+            return;
+        }
+        let Some(client) = self.client.borrow().clone() else {
+            return;
+        };
+        let to_check: Vec<String> = {
+            let known = self.known_partners.borrow();
+            let mut out = Vec::new();
+            for login in logins {
+                let norm = login.trim().to_ascii_lowercase();
+                if norm.is_empty() || known.contains_key(&norm) || out.contains(&norm) {
+                    continue;
+                }
+                out.push(norm);
+                if out.len() >= 8 {
+                    break;
+                }
+            }
+            out
+        };
+        if to_check.is_empty() {
+            return;
+        }
+        self.partners_in_flight.set(true);
+        let bg = self.bg_sender();
+        Self::spawn_worker("sb-twitch-partners", move || {
+            for login in to_check {
+                if let Ok(partner) = client.is_partner(&login) {
+                    bg(TwitchEvent::PartnerLoaded { login, partner });
+                }
+            }
+            bg(TwitchEvent::PartnerLoaded {
+                login: String::new(),
+                partner: false,
+            });
+        });
+    }
+
+    fn handle_partner_loaded(&self, login: String, partner: bool) {
+        if login.is_empty() {
+            self.partners_in_flight.set(false);
+            return;
+        }
+        self.known_partners
+            .borrow_mut()
+            .insert(login.clone(), partner);
+        if !partner {
+            return;
+        }
+        let Some(tab_id) = self.active_tab_id.get() else {
+            return;
+        };
+        if !self.homes.borrow().contains_key(&tab_id) {
+            return;
+        }
+        let matches: Vec<usize> = self
+            .homes
+            .borrow()
+            .get(&tab_id)
+            .map(|h| {
+                h.streams()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.login == login)
+                    .map(|(i, _)| i)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for i in matches {
+            let wanted = self
+                .homes
+                .borrow()
+                .get(&tab_id)
+                .is_some_and(|h| h.wanted_streams.contains(&i));
+            self.update_home_row(tab_id, 0, i, wanted);
+        }
+        let in_header = self.homes.borrow().get(&tab_id).is_some_and(|h| {
+            h.route == TwitchRoute::Home && h.cards.iter().take(5).any(|c| c.login == login)
+        });
+        if in_header {
+            self.sync_home_header(tab_id);
+        }
+    }
+
+    fn handle_toggle_notifications(&self) {
+        let Some(tab_id) = self.active_tab_id.get() else {
+            return;
+        };
+        let login = match self.channels.borrow().get(&tab_id) {
+            Some(ch) => ch.login.clone(),
+            None => return,
+        };
+        let mut enabled = true;
+        if let Some(s) = self.settings.borrow_mut().as_mut() {
+            if let Some(pos) = s.muted_notifications.iter().position(|l| l == &login) {
+                s.muted_notifications.remove(pos);
+                enabled = true;
+            } else {
+                s.muted_notifications.push(login);
+                enabled = false;
+            }
+            s.sanitize();
+        }
+        self.settings_dirty.set(true);
+        self.flush_settings_now();
+        if let Some(ui) = self.ui.upgrade() {
+            ui.global::<TwitchChannel>()
+                .set_notifications_enabled(enabled);
         }
     }
 
@@ -4282,6 +4495,8 @@ impl TwitchController {
         let shell = ui.global::<TwitchShell>();
         let row = if section == 0 {
             shell.get_followed().row_data(idx)
+        } else if section == 2 {
+            shell.get_also_watched().row_data(idx)
         } else {
             shell.get_recommended().row_data(idx)
         };
@@ -4909,17 +5124,19 @@ impl TwitchController {
                         .is_some_and(|c| ready(&c.box_art_url))
                 })
                 .collect();
-            let header = home.featured().is_some_and(|c| {
-                ready(&c.thumbnail_url)
-                    || ready(&c.avatar_url)
-                    || c.thumbnail_url.as_deref().is_some_and(|u| {
-                        let hi = featured_thumb_url(u, 854);
-                        ready_urls.contains(hi.as_ref())
-                    })
-            }) || home
-                .category
-                .as_ref()
-                .is_some_and(|c| ready(&c.box_art_url));
+            let header = (home.route == TwitchRoute::Home
+                && home.cards.iter().take(5).any(|c| {
+                    ready(&c.thumbnail_url)
+                        || ready(&c.avatar_url)
+                        || c.thumbnail_url.as_deref().is_some_and(|u| {
+                            let hi = featured_thumb_url(u, 854);
+                            ready_urls.contains(hi.as_ref())
+                        })
+                }))
+                || home
+                    .category
+                    .as_ref()
+                    .is_some_and(|c| ready(&c.box_art_url));
             (streams, categories, header)
         };
 
@@ -5110,6 +5327,12 @@ impl TwitchController {
         tc.set_following_busy(false);
         tc.set_follow_error(SharedString::default());
         tc.set_theater(ch.theater);
+        let notif_on = !self
+            .current_settings()
+            .muted_notifications
+            .iter()
+            .any(|l| l == &ch.login);
+        tc.set_notifications_enabled(notif_on);
         drop(channels);
         let s = self.current_settings();
         tc.set_chat_timestamps(s.chat_timestamps);
@@ -5649,29 +5872,54 @@ impl TwitchController {
             return;
         };
         let th = ui.global::<TwitchHome>();
-        let (featured, category) = {
+        let (featured, carousel_cards, category) = {
             let homes = self.homes.borrow();
             let Some(home) = homes.get(&tab_id) else {
                 return;
             };
-            (home.featured().cloned(), home.category.clone())
+            let carousel_cards: Vec<StreamCard> = if home.route == TwitchRoute::Home {
+                home.cards.iter().take(5).cloned().collect()
+            } else {
+                Vec::new()
+            };
+            (home.featured().cloned(), carousel_cards, home.category.clone())
         };
+        let logical = (
+            th.get_featured_thumb_w().max(1.0),
+            th.get_featured_thumb_h().max(1.0),
+        );
+        let thumb = self.physical_size(if logical.0 > 10.0 {
+            logical
+        } else {
+            FEATURED_THUMB
+        });
+        let avatar = self.avatar_size(FEATURED_AVATAR);
+        let cur_idx = if carousel_cards.is_empty() {
+            0
+        } else {
+            self.carousel_index
+                .get()
+                .clamp(0, (carousel_cards.len() - 1) as i32)
+        };
+        self.carousel_index.set(cur_idx);
+        let carousel_items: Vec<StreamCardInfo> = carousel_cards
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let len = carousel_cards.len();
+                let active = cur_idx as usize;
+                let adjacent = i == active
+                    || (len > 1 && i == (active + 1) % len)
+                    || (len > 1 && i == (active + len - 1) % len);
+                self.build_card(c, adjacent.then_some((thumb, avatar)), true)
+            })
+            .collect();
         th.set_has_featured(featured.is_some());
+        th.set_carousel(ModelRc::from(Rc::new(VecModel::from(carousel_items))));
+        th.set_carousel_index(cur_idx);
         th.set_featured(
             featured
-                .map(|c| {
-                    let logical = (
-                        th.get_featured_thumb_w().max(1.0),
-                        th.get_featured_thumb_h().max(1.0),
-                    );
-                    let thumb = self.physical_size(if logical.0 > 10.0 {
-                        logical
-                    } else {
-                        FEATURED_THUMB
-                    });
-                    let avatar = self.avatar_size(FEATURED_AVATAR);
-                    self.build_card(&c, Some((thumb, avatar)), true)
-                })
+                .map(|c| self.build_card(&c, Some((thumb, avatar)), true))
                 .unwrap_or_default(),
         );
         th.set_category(
@@ -5732,11 +5980,27 @@ impl TwitchController {
             }
             None => (Image::default(), false, Image::default(), false),
         };
+        let partner = card.partner
+            || self
+                .known_partners
+                .borrow()
+                .get(&card.login)
+                .copied()
+                .unwrap_or(false);
+        let uptime = if card.live && !card.started_at.is_empty() {
+            format_uptime(&card.started_at)
+        } else {
+            String::new()
+        };
         StreamCardInfo {
             login: SharedString::from(card.login.as_str()),
             name: SharedString::from(card.display_name.as_str()),
             title: SharedString::from(card.title.as_str()),
-            game: SharedString::from(if card.live { card.game.as_str() } else { "Offline" }),
+            game: SharedString::from(if card.live {
+                localize_category_sv(card.game.as_str())
+            } else {
+                "Offline"
+            }),
             viewers: SharedString::from(if card.live {
                 format_short_sv(card.viewers)
             } else {
@@ -5748,6 +6012,8 @@ impl TwitchController {
             avatar,
             has_avatar,
             tags: tag_model(&card.tags),
+            partner,
+            uptime: SharedString::from(uptime.as_str()),
         }
     }
 
@@ -6216,6 +6482,8 @@ impl TwitchController {
             let th = ui.global::<TwitchHome>();
             th.set_has_featured(false);
             th.set_featured(StreamCardInfo::default());
+            th.set_carousel(ModelRc::default());
+            th.set_carousel_index(0);
             th.set_category(CategoryInfo::default());
             th.set_mini_active(false);
             th.set_mini_login(SharedString::default());

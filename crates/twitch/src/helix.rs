@@ -359,6 +359,7 @@ impl HelixClient {
                 tags: sanitize_tags(s.tags.unwrap_or_default()),
                 thumbnail_url,
                 avatar_url,
+                partner: false,
             });
         }
 

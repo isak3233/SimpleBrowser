@@ -1694,11 +1694,13 @@ impl TwitchAccount {
                 login: c.login.as_str().into(),
                 name: c.display_name.as_str().into(),
                 title: c.title.as_str().into(),
-                game: c.game.as_str().into(),
+                game: crate::twitch_util::localize_category_sv(c.game.as_str()).into(),
                 viewers: format_short_sv(c.viewers).into(),
                 live: c.live,
                 avatar: Image::default(),
                 has_avatar: false,
+                has_hype_train: false,
+                shared_count: 0,
             })
             .collect();
         // Rows are replaced in place so that the list keeps its scroll position.

@@ -20,6 +20,7 @@ import {
     TwitchStreamCard,
     TwitchCategoryCard,
     TwitchFeaturedHero,
+    TwitchFeaturedCarousel,
 } from "cards.slint";
 
 component BrowseTab inherits Rectangle {
@@ -220,7 +221,7 @@ export component TwitchHomePage inherits Rectangle {
 
     // Home virtualised row indexing:
     // [featured?] -> [streams-heading, stream rows..., load-more?] -> [categories-heading, category rows...]
-    property <int> home-feat-rows: (root.is-home && TwitchHome.has-featured) ? 1 : 0;
+    property <int> home-feat-rows: (root.is-home && (TwitchHome.has-featured || TwitchHome.carousel.length > 0)) ? 1 : 0;
     property <int> home-stream-hdr-row: root.home-feat-rows;
     property <int> home-stream-start: root.stream-count > 0 ? (root.home-stream-hdr-row + 1) : root.home-stream-hdr-row;
     property <int> home-load-more-row: root.stream-count > 0 ? (root.home-stream-start + root.stream-rows) : -1;
@@ -233,7 +234,7 @@ export component TwitchHomePage inherits Rectangle {
     property <bool> has-view-content: root.is-categories
         ? (root.cat-count > 0)
         : (root.is-home
-            ? (TwitchHome.has-featured || root.stream-count > 0 || root.cat-count > 0)
+            ? (TwitchHome.has-featured || TwitchHome.carousel.length > 0 || root.stream-count > 0 || root.cat-count > 0)
             : (root.stream-count > 0));
 
     property <length> stream-thumb-w: max(120px, root.stream-card-w - 6px);
@@ -810,7 +811,7 @@ export component TwitchHomePage inherits Rectangle {
                                                 : cat-row-wrap.preferred-height))));
                             background: transparent;
 
-                            // Featured Hero row
+                            // Featured Carousel / Hero row
                             feat-wrap := VerticalLayout {
                                 visible: parent.is-feat;
                                 padding-left: root.page-pad;
@@ -818,14 +819,25 @@ export component TwitchHomePage inherits Rectangle {
                                 padding-top: 20px;
                                 padding-bottom: 18px;
 
-                                if parent.is-feat : TwitchFeaturedHero {
+                                if parent.is-feat && TwitchHome.carousel.length > 0 : TwitchFeaturedCarousel {
+                                    width: root.inner-w;
+                                    items: TwitchHome.carousel;
+                                    current-index: TwitchHome.carousel-index;
+                                    item-clicked(login) => { TwitchShell.open-channel(login); }
+                                    index-changed(idx) => {
+                                        TwitchHome.carousel-index = idx;
+                                        TwitchHome.carousel-changed(idx);
+                                    }
+                                }
+
+                                if parent.is-feat && TwitchHome.carousel.length == 0 : TwitchFeaturedHero {
                                     width: root.inner-w;
                                     info: TwitchHome.featured;
                                     clicked => { TwitchShell.open-channel(TwitchHome.featured.login); }
                                 }
                             }
 
-                            // "Livekanaler" section heading
+                            // "Live på Twitch" section heading
                             str-hdr-wrap := HorizontalLayout {
                                 visible: parent.is-str-hdr;
                                 padding-left: root.page-pad;
@@ -836,7 +848,7 @@ export component TwitchHomePage inherits Rectangle {
 
                                 Text {
                                     horizontal-stretch: 1;
-                                    text: "Livekanaler";
+                                    text: "Live på Twitch";
                                     color: TwitchTheme.text-primary;
                                     font-family: TwitchTheme.font-family;
                                     font-size: 18px;
@@ -905,7 +917,7 @@ export component TwitchHomePage inherits Rectangle {
                                 }
                             }
 
-                            // "Kategorier" section heading
+                            // "Kategorier vi tror du kommer att gilla" section heading
                             cat-hdr-wrap := HorizontalLayout {
                                 visible: parent.is-cat-hdr;
                                 padding-left: root.page-pad;
@@ -916,7 +928,7 @@ export component TwitchHomePage inherits Rectangle {
 
                                 Text {
                                     horizontal-stretch: 1;
-                                    text: "Kategorier";
+                                    text: "Kategorier vi tror du kommer att gilla";
                                     color: TwitchTheme.text-primary;
                                     font-family: TwitchTheme.font-family;
                                     font-size: 18px;

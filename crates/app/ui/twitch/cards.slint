@@ -122,6 +122,59 @@ export component TwitchStreamCard inherits Rectangle {
                     overflow: elide;
                 }
             }
+
+            // Hover preview overlay (subtle bottom scrim + uptime & preview cue)
+            if thumb-touch.has-hover && root.info.live : Rectangle {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                border-width: 1px;
+                border-color: #a970ff88;
+                background: transparent;
+
+                if root.info.uptime != "" : Rectangle {
+                    x: parent.width - self.width - 10px;
+                    y: 10px;
+                    height: 19px;
+                    width: up-txt.preferred-width + 10px;
+                    border-radius: 2px;
+                    background: TwitchTheme.bg-viewer-pill;
+
+                    up-txt := Text {
+                        x: 5px;
+                        y: 0px;
+                        height: parent.height;
+                        text: root.info.uptime;
+                        color: #ffffff;
+                        font-family: TwitchTheme.font-family;
+                        font-size: 12px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Rectangle {
+                    x: parent.width - self.width - 10px;
+                    y: parent.height - self.height - 10px;
+                    height: 20px;
+                    width: prev-txt.preferred-width + 12px;
+                    border-radius: 2px;
+                    background: #9147ffdd;
+
+                    prev-txt := Text {
+                        x: 6px;
+                        y: 0px;
+                        height: parent.height;
+                        text: "Titta nu";
+                        color: #ffffff;
+                        font-family: TwitchTheme.font-family;
+                        font-size: 11.5px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                }
+            }
         }
 
         thumb-touch := NativeLinkArea {
@@ -167,13 +220,28 @@ export component TwitchStreamCard inherits Rectangle {
                 overflow: elide;
             }
 
-            Text {
-                text: root.info.name != "" ? root.info.name : root.info.login;
-                color: TwitchTheme.text-secondary;
-                font-family: TwitchTheme.font-family;
-                font-size: 14px;
-                font-weight: 400;
-                overflow: elide;
+            HorizontalLayout {
+                spacing: 4px;
+                alignment: start;
+
+                Text {
+                    text: root.info.name != "" ? root.info.name : root.info.login;
+                    color: TwitchTheme.text-secondary;
+                    font-family: TwitchTheme.font-family;
+                    font-size: 14px;
+                    font-weight: 400;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+
+                if root.info.partner : Image {
+                    width: 14px;
+                    height: 14px;
+                    y: floor((parent.height - 14px) / 2 / 1px) * 1px;
+                    horizontal-stretch: 0;
+                    source: @image-url("icons/verified.svg");
+                    image-fit: contain;
+                }
             }
 
             if root.info.game != "" : Text {
@@ -419,6 +487,27 @@ export component TwitchFeaturedHero inherits Rectangle {
                     vertical-alignment: center;
                 }
             }
+
+            if root.info.uptime != "" : Rectangle {
+                x: parent.width - self.width - 12px;
+                y: 12px;
+                height: 19px;
+                width: hero-up-txt.preferred-width + 10px;
+                border-radius: TwitchTheme.radius-sm;
+                background: TwitchTheme.bg-viewer-pill;
+
+                hero-up-txt := Text {
+                    x: 5px;
+                    y: 0px;
+                    height: parent.height;
+                    text: root.info.uptime;
+                    color: #ffffff;
+                    font-family: TwitchTheme.font-family;
+                    font-size: 12px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+            }
         }
 
         // Info panel beside (or below) the thumbnail
@@ -452,13 +541,28 @@ export component TwitchFeaturedHero inherits Rectangle {
                         spacing: 2px;
                         alignment: center;
 
-                        Text {
-                            text: root.info.name != "" ? root.info.name : root.info.login;
-                            color: TwitchTheme.link;
-                            font-family: TwitchTheme.font-family;
-                            font-size: 14px;
-                            font-weight: 600;
-                            overflow: elide;
+                        HorizontalLayout {
+                            spacing: 4px;
+                            alignment: start;
+
+                            Text {
+                                text: root.info.name != "" ? root.info.name : root.info.login;
+                                color: TwitchTheme.link;
+                                font-family: TwitchTheme.font-family;
+                                font-size: 14px;
+                                font-weight: 600;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+
+                            if root.info.partner : Image {
+                                width: 14px;
+                                height: 14px;
+                                y: floor((parent.height - 14px) / 2 / 1px) * 1px;
+                                horizontal-stretch: 0;
+                                source: @image-url("icons/verified.svg");
+                                image-fit: contain;
+                            }
                         }
 
                         if root.info.game != "" : Text {
@@ -515,6 +619,179 @@ export component TwitchFeaturedHero inherits Rectangle {
             accessible-role: button;
             accessible-label: "Öppna utvald kanal " + root.info.name;
             activate => { root.clicked(); }
+        }
+    }
+}
+
+// Twitch-style featured carousel with dimmed side preview cards, left/right arrows, and indicator dots.
+export component TwitchFeaturedCarousel inherits Rectangle {
+    in property <[StreamCardInfo]> items: [];
+    in property <int> current-index: 0;
+    callback item-clicked(string);
+    callback index-changed(int);
+
+    property <int> count: root.items.length;
+    property <int> safe-idx: root.count > 0 ? mod(max(0, root.current-index), root.count) : 0;
+    property <int> prev-idx: root.count > 1 ? mod(root.safe-idx + root.count - 1, root.count) : 0;
+    property <int> next-idx: root.count > 1 ? mod(root.safe-idx + 1, root.count) : 0;
+    property <bool> show-sides: root.width >= 900px && root.count >= 3;
+    property <StreamCardInfo> active-item: root.count > 0 ? root.items[root.safe-idx] : { login: "", name: "" };
+
+    out property <length> computed-thumb-w: center-hero.computed-thumb-w;
+    out property <length> computed-thumb-h: center-hero.computed-thumb-h;
+
+    height: center-hero.height + (root.count > 1 ? 22px : 0px);
+    background: transparent;
+
+    // Left dimmed side card
+    if root.show-sides : Rectangle {
+        x: 42px;
+        y: floor((center-hero.height - self.height) / 2 / 1px) * 1px;
+        width: max(120px, min(260px, (root.width - min(root.width, 820px)) / 2 + 120px));
+        height: round(center-hero.height * 0.72 / 1px) * 1px;
+        background: #18181b;
+        border-width: 1px;
+        border-color: TwitchTheme.border-divider;
+        clip: true;
+        opacity: prev-card-touch.has-hover ? 0.75 : 0.45;
+
+        if root.items[root.prev-idx].has-thumbnail : Image {
+            width: 100%;
+            height: 100%;
+            source: root.items[root.prev-idx].thumbnail;
+            image-fit: cover;
+        }
+
+        prev-card-touch := TouchArea {
+            mouse-cursor: pointer;
+            accessible-role: button;
+            accessible-label: "Föregående utvald sändning";
+            clicked => { root.index-changed(root.prev-idx); }
+        }
+    }
+
+    // Right dimmed side card
+    if root.show-sides : Rectangle {
+        width: max(120px, min(260px, (root.width - min(root.width, 820px)) / 2 + 120px));
+        height: round(center-hero.height * 0.72 / 1px) * 1px;
+        x: root.width - self.width - 42px;
+        y: floor((center-hero.height - self.height) / 2 / 1px) * 1px;
+        background: #18181b;
+        border-width: 1px;
+        border-color: TwitchTheme.border-divider;
+        clip: true;
+        opacity: next-card-touch.has-hover ? 0.75 : 0.45;
+
+        if root.items[root.next-idx].has-thumbnail : Image {
+            width: 100%;
+            height: 100%;
+            source: root.items[root.next-idx].thumbnail;
+            image-fit: cover;
+        }
+
+        next-card-touch := TouchArea {
+            mouse-cursor: pointer;
+            accessible-role: button;
+            accessible-label: "Nästa utvald sändning";
+            clicked => { root.index-changed(root.next-idx); }
+        }
+    }
+
+    // Active center card
+    center-hero := TwitchFeaturedHero {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        info: root.active-item;
+        clicked => {
+            if (root.active-item.login != "") {
+                root.item-clicked(root.active-item.login);
+            }
+        }
+    }
+
+    // Left arrow
+    if root.count > 1 : Rectangle {
+        x: 4px;
+        y: floor((center-hero.height - 32px) / 2 / 1px) * 1px;
+        width: 32px;
+        height: 32px;
+        border-radius: TwitchTheme.radius-sm;
+        background: left-touch.pressed
+            ? TwitchTheme.bg-active
+            : (left-touch.has-hover ? TwitchTheme.bg-hover : #18181bcc);
+
+        Path {
+            x: 11px;
+            y: 9px;
+            width: 10px;
+            height: 14px;
+            commands: "M 8 1 L 2 7 L 8 13";
+            stroke: TwitchTheme.text-primary;
+            stroke-width: 2px;
+        }
+
+        left-touch := TouchArea {
+            mouse-cursor: pointer;
+            accessible-role: button;
+            accessible-label: "Föregående sändning";
+            clicked => { root.index-changed(root.prev-idx); }
+        }
+    }
+
+    // Right arrow
+    if root.count > 1 : Rectangle {
+        x: root.width - 36px;
+        y: floor((center-hero.height - 32px) / 2 / 1px) * 1px;
+        width: 32px;
+        height: 32px;
+        border-radius: TwitchTheme.radius-sm;
+        background: right-touch.pressed
+            ? TwitchTheme.bg-active
+            : (right-touch.has-hover ? TwitchTheme.bg-hover : #18181bcc);
+
+        Path {
+            x: 11px;
+            y: 9px;
+            width: 10px;
+            height: 14px;
+            commands: "M 2 1 L 8 7 L 2 13";
+            stroke: TwitchTheme.text-primary;
+            stroke-width: 2px;
+        }
+
+        right-touch := TouchArea {
+            mouse-cursor: pointer;
+            accessible-role: button;
+            accessible-label: "Nästa sändning";
+            clicked => { root.index-changed(root.next-idx); }
+        }
+    }
+
+    // Indicator dots
+    if root.count > 1 : HorizontalLayout {
+        x: 0px;
+        y: center-hero.height + 8px;
+        width: root.width;
+        height: 12px;
+        spacing: 8px;
+        alignment: center;
+
+        for dot-i in root.count : Rectangle {
+            width: dot-i == root.safe-idx ? 16px : 7px;
+            height: 7px;
+            y: 2px;
+            border-radius: 3.5px;
+            background: dot-i == root.safe-idx
+                ? TwitchTheme.accent
+                : (dot-touch.has-hover ? TwitchTheme.text-secondary : TwitchTheme.border-subtle);
+
+            dot-touch := TouchArea {
+                mouse-cursor: pointer;
+                accessible-role: button;
+                accessible-label: "Visa utvald sändning " + (dot-i + 1);
+                clicked => { root.index-changed(dot-i); }
+            }
         }
     }
 }
