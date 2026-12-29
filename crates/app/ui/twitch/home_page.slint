@@ -1,5 +1,6 @@
 import { NativeLinkArea } from "../native_link.slint";
 import { ListView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
 import { TwitchTheme } from "theme.slint";
 import {
     TwitchHome,
@@ -140,6 +141,37 @@ component LoadMoreRow inherits HorizontalLayout {
     }
 }
 
+component MiniIconButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> accessible-name;
+    callback clicked();
+
+    width: 26px;
+    height: 26px;
+    horizontal-stretch: 0;
+    border-radius: TwitchTheme.radius-sm;
+    background: touch.pressed
+        ? TwitchTheme.bg-active
+        : (touch.has-hover ? TwitchTheme.bg-hover : transparent);
+
+    Image {
+        x: 6px;
+        y: 6px;
+        width: 14px;
+        height: 14px;
+        source: root.icon;
+        colorize: touch.has-hover ? TwitchTheme.text-primary : TwitchTheme.text-secondary;
+        image-fit: contain;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        accessible-role: button;
+        accessible-label: root.accessible-name;
+        clicked => { root.clicked(); }
+    }
+}
+
 export component TwitchHomePage inherits Rectangle {
     background: TwitchTheme.bg-page;
     clip: true;
@@ -231,10 +263,40 @@ export component TwitchHomePage inherits Rectangle {
         }
     }
 
-    init => { root.sync-card-sizes(); }
+    init => {
+        root.sync-card-sizes();
+        root.sync-mini-rect();
+    }
     changed stream-thumb-w => { root.sync-card-sizes(); }
     changed cat-art-w => { root.sync-card-sizes(); }
     changed hero-thumb-w => { root.sync-card-sizes(); }
+
+    property <bool> show-mini: TwitchHome.mini-active && !root.login-open && root.width >= 320px && root.height >= 260px;
+    property <length> mini-w: min(336px, max(240px, root.width - 32px));
+    property <length> mini-video-h: round(root.mini-w / 1px * 9 / 16) * 1px;
+    property <length> mini-footer-h: 46px;
+    property <length> mini-total-h: root.mini-video-h + root.mini-footer-h;
+    property <length> mini-x: max(12px, root.width - root.mini-w - 16px);
+    property <length> mini-y: max(TwitchTheme.nav-height + 8px, root.height - root.mini-total-h - 16px);
+    property <length> computed-mini-x: root.show-mini ? (root.mini-x + 1px) : 0px;
+    property <length> computed-mini-y: root.show-mini ? (root.mini-y + 1px) : 0px;
+    property <length> computed-mini-w: root.show-mini ? max(0px, root.mini-w - 2px) : 0px;
+    property <length> computed-mini-h: root.show-mini ? max(0px, root.mini-video-h - 1px) : 0px;
+
+    function sync-mini-rect() {
+        TwitchHome.update-mini-rect(
+            root.computed-mini-x,
+            root.computed-mini-y,
+            root.computed-mini-w,
+            root.computed-mini-h
+        );
+    }
+
+    changed show-mini => { root.sync-mini-rect(); }
+    changed computed-mini-x => { root.sync-mini-rect(); }
+    changed computed-mini-y => { root.sync-mini-rect(); }
+    changed computed-mini-w => { root.sync-mini-rect(); }
+    changed computed-mini-h => { root.sync-mini-rect(); }
 
     public function focus-search() {
         top-nav.focus-search();
@@ -1190,6 +1252,116 @@ export component TwitchHomePage inherits Rectangle {
         y: 0px;
         width: root.width;
         active-nav: root.nav-active;
+    }
+
+    // === DOCKED MINIPLAYER (shown when leaving a live channel for another Twitch page) ===
+    if root.show-mini : Rectangle {
+        x: root.mini-x;
+        y: root.mini-y;
+        width: root.mini-w;
+        height: root.mini-total-h;
+        border-radius: TwitchTheme.radius-md;
+        background: TwitchTheme.bg-surface;
+        border-width: 1px;
+        border-color: TwitchTheme.border-subtle;
+        clip: true;
+
+        // Video slot covered by native mpv child HWND
+        Rectangle {
+            x: 1px;
+            y: 1px;
+            width: max(0px, parent.width - 2px);
+            height: max(0px, root.mini-video-h - 1px);
+            background: Theme.video-bg;
+        }
+
+        // Footer bar strictly below video (never overlapped by mpv)
+        Rectangle {
+            x: 1px;
+            y: root.mini-video-h;
+            width: max(0px, parent.width - 2px);
+            height: max(0px, root.mini-footer-h - 1px);
+            background: TwitchTheme.bg-surface;
+
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 6px;
+                spacing: 4px;
+                alignment: stretch;
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    background: transparent;
+
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 1px;
+
+                        Text {
+                            text: TwitchHome.mini-name != "" ? TwitchHome.mini-name : TwitchHome.mini-login;
+                            color: mini-ret-touch.has-hover ? TwitchTheme.link : TwitchTheme.text-primary;
+                            font-family: TwitchTheme.font-family;
+                            font-size: 13px;
+                            font-weight: 600;
+                            overflow: elide;
+                        }
+
+                        if TwitchHome.mini-game != "" : Text {
+                            text: TwitchHome.mini-game;
+                            color: TwitchTheme.text-secondary;
+                            font-family: TwitchTheme.font-family;
+                            font-size: 11.5px;
+                            overflow: elide;
+                        }
+                    }
+
+                    mini-ret-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        accessible-role: button;
+                        accessible-label: "Återgå till kanal";
+                        clicked => { TwitchHome.mini-return(); }
+                    }
+                }
+
+                HorizontalLayout {
+                    horizontal-stretch: 0;
+                    spacing: 2px;
+                    alignment: center;
+
+                    MiniIconButton {
+                        y: (parent.height - self.height) / 2;
+                        icon: TwitchHome.mini-paused
+                            ? @image-url("../icons/play.svg")
+                            : @image-url("../icons/pause.svg");
+                        accessible-name: TwitchHome.mini-paused ? "Spela" : "Pausa";
+                        clicked => { TwitchHome.mini-toggle-pause(); }
+                    }
+
+                    MiniIconButton {
+                        y: (parent.height - self.height) / 2;
+                        icon: TwitchHome.mini-muted
+                            ? @image-url("../icons/volume-muted.svg")
+                            : @image-url("../icons/audio.svg");
+                        accessible-name: TwitchHome.mini-muted ? "Slå på ljud" : "Stäng av ljud";
+                        clicked => { TwitchHome.mini-toggle-mute(); }
+                    }
+
+                    MiniIconButton {
+                        y: (parent.height - self.height) / 2;
+                        icon: @image-url("../icons/fullscreen.svg");
+                        accessible-name: "Återgå till kanal";
+                        clicked => { TwitchHome.mini-return(); }
+                    }
+
+                    MiniIconButton {
+                        y: (parent.height - self.height) / 2;
+                        icon: @image-url("../icons/close.svg");
+                        accessible-name: "Stäng minispelare";
+                        clicked => { TwitchHome.mini-close(); }
+                    }
+                }
+            }
+        }
     }
 
     // === IN-PAGE LOGIN PANEL OVERLAY ===

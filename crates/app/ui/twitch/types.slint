@@ -380,11 +380,38 @@ export global TwitchHome {
     in-out property <length> cat-art-w: 174px;
     in-out property <length> cat-art-h: 232px;
 
+    // Docked miniplayer shown when leaving a live channel for another Twitch page in the same tab.
+    in property <bool> mini-active: false;
+    in property <string> mini-login: "";
+    in property <string> mini-name: "";
+    in property <string> mini-game: "";
+    in property <bool> mini-paused: false;
+    in property <bool> mini-muted: false;
+    out property <length> mini-video-x: 0px;
+    out property <length> mini-video-y: 0px;
+    out property <length> mini-video-w: 0px;
+    out property <length> mini-video-h: 0px;
+
     callback refresh();
     callback load-more();
     // A card is (about to be) on screen: kind 0 = stream, 1 = category; columns of its grid.
     callback image-wanted(int, int, int);
     callback card-sizes-changed();
+    callback mini-layout-changed();
+    callback mini-return();
+    callback mini-toggle-pause();
+    callback mini-toggle-mute();
+    callback mini-close();
+
+    public function update-mini-rect(x: length, y: length, w: length, h: length) {
+        if (root.mini-video-x != x || root.mini-video-y != y || root.mini-video-w != w || root.mini-video-h != h) {
+            root.mini-video-x = x;
+            root.mini-video-y = y;
+            root.mini-video-w = w;
+            root.mini-video-h = h;
+            root.mini-layout-changed();
+        }
+    }
 }
 
 // Reusable animated spinner: ONLY instantiate inside `if loading` so idle CPU stays 0 %.

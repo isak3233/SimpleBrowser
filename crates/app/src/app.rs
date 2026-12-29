@@ -4250,7 +4250,7 @@ impl AppController {
                 }
                 self.sync_ui(false);
             }
-            TabKind::TwitchChannel => {
+            TabKind::TwitchChannel | TabKind::TwitchHome => {
                 let actions = self.twitch.set_tab_muted(id, muted);
                 if actions.is_empty() {
                     self.sync_ui(false);
@@ -4893,7 +4893,19 @@ impl AppController {
                 }
                 a
             }
-            route => self.twitch.open_home(tab_id, route, is_active),
+            route => {
+                if !matches!(route, TwitchRoute::Channel(_)) && self.fullscreen.borrow().is_active() {
+                    self.fullscreen.borrow_mut().user_fullscreen = false;
+                    self.apply_fullscreen_state();
+                }
+                let mut a = self
+                    .twitch
+                    .open_home(tab_id, route, is_active, self.parent_hwnd.get());
+                if tab_muted {
+                    a.extend(self.twitch.set_tab_muted(tab_id, true));
+                }
+                a
+            }
         };
         self.apply_twitch_actions(actions);
     }

@@ -139,6 +139,11 @@ pub enum TwitchEvent {
     LeaveContentWarning,
     ChannelSectionChanged(i32),
     CreateClip,
+    MiniLayoutChanged,
+    MiniReturn,
+    MiniTogglePause,
+    MiniToggleMute,
+    MiniClose,
 
     // UI callbacks (navigation and browse pages)
     Open(TwitchRoute),
@@ -282,6 +287,11 @@ impl TwitchEvent {
             | Self::LeaveContentWarning
             | Self::ChannelSectionChanged(_)
             | Self::CreateClip
+            | Self::MiniLayoutChanged
+            | Self::MiniReturn
+            | Self::MiniTogglePause
+            | Self::MiniToggleMute
+            | Self::MiniClose
             | Self::Open(_)
             | Self::HomeSearch(_)
             | Self::HomeOpenChannel(_)
@@ -535,6 +545,29 @@ impl ChannelTabState {
     }
 }
 
+/// Compact state kept when a live channel player stays docked over a Twitch browse page.
+#[derive(Debug, Clone)]
+struct MiniPlayerState {
+    login: String,
+    display_name: String,
+    game: String,
+    title: String,
+    paused: bool,
+    muted: bool,
+}
+
+fn should_keep_mini_player_from_channel(
+    status: TwitchStatus,
+    awaiting_play: bool,
+    has_player: bool,
+) -> bool {
+    status == TwitchStatus::Live && !awaiting_play && has_player
+}
+
+fn mini_audible(paused: bool, env_muted: bool, muted: bool) -> bool {
+    !paused && !env_muted && !muted
+}
+
 /// A browse tab: any native Twitch page other than a channel.
 struct HomeTabState {
     generation: u64,
@@ -555,6 +588,8 @@ struct HomeTabState {
     wanted_categories: VecDeque<usize>,
     /// The Following page only, whose cards come from the account: the version it has.
     fed: u64,
+    /// Optional docked live player preserved when navigating from a live channel page.
+    mini_player: Option<MiniPlayerState>,
 }
 
 impl HomeTabState {
@@ -573,6 +608,7 @@ impl HomeTabState {
             wanted_streams: VecDeque::new(),
             wanted_categories: VecDeque::new(),
             fed: 0,
+            mini_player: None,
         }
     }
 
@@ -696,6 +732,11 @@ pub fn wire_ui(ui: &MainWindow, post: EventPoster) {
     on!(TwitchHome.on_load_more() => E::LoadMore);
     on!(TwitchHome.on_image_wanted(kind, index, columns) => E::ImageWanted { kind, index, columns });
     on!(TwitchHome.on_card_sizes_changed() => E::CardSizesChanged);
+    on!(TwitchHome.on_mini_layout_changed() => E::MiniLayoutChanged);
+    on!(TwitchHome.on_mini_return() => E::MiniReturn);
+    on!(TwitchHome.on_mini_toggle_pause() => E::MiniTogglePause);
+    on!(TwitchHome.on_mini_toggle_mute() => E::MiniToggleMute);
+    on!(TwitchHome.on_mini_close() => E::MiniClose);
     on!(TwitchShell.on_sidebar_row_hovered(section, index, sidebar_right, row_y, row_height, collapsed) => E::SidebarRowHovered {
         section,
         index,
@@ -1177,18 +1218,48 @@ impl TwitchController {
     }
 
     /// Opens a browse page; `route` is any route but a channel.
+    /// If leaving a live channel (or another browse page with a live miniplayer), preserves the
+    /// main `MpvPlayer` docked in the bottom-right miniplayer.
     pub fn open_home(
         self: &Rc<Self>,
         tab_id: i32,
         route: TwitchRoute,
         is_active: bool,
+        parent_hwnd: Option<isize>,
     ) -> Vec<TwitchAction> {
         let client = self.ensure_resources();
 
-        // Tear down any previous channel state & mpv on this tab.
         let prev_ch = self.channels.borrow_mut().remove(&tab_id);
-        drop(prev_ch);
-        self.destroy_player(tab_id);
+        let prev_home = self.homes.borrow_mut().remove(&tab_id);
+        let has_player = self.players.borrow().contains_key(&tab_id);
+
+        let mini = if let Some(ch) = prev_ch {
+            let keep = should_keep_mini_player_from_channel(ch.status, ch.awaiting_play, has_player);
+            if keep {
+                self.ads_drop(tab_id);
+                let m = MiniPlayerState {
+                    login: ch.login.clone(),
+                    display_name: ch.display_name.clone(),
+                    game: ch.game.clone(),
+                    title: ch.title.clone(),
+                    paused: ch.paused,
+                    muted: ch.muted,
+                };
+                drop(ch);
+                Some(m)
+            } else {
+                drop(ch);
+                self.destroy_player(tab_id);
+                None
+            }
+        } else if let Some(prev_mini) = prev_home.and_then(|h| h.mini_player)
+            && has_player
+        {
+            Some(prev_mini)
+        } else {
+            self.destroy_player(tab_id);
+            None
+        };
 
         let generation = self.alloc_generation();
         let mut state = HomeTabState::new(route.clone(), generation);
@@ -1197,6 +1268,11 @@ impl TwitchController {
         if !fetch {
             state.loading = false;
         }
+        let audible = mini
+            .as_ref()
+            .is_some_and(|m| mini_audible(m.paused, self.env_muted, m.muted));
+        let has_mini = mini.is_some();
+        state.mini_player = mini;
         let title = state.title();
         let limit = state.limit;
         self.homes.borrow_mut().insert(tab_id, state);
@@ -1211,6 +1287,14 @@ impl TwitchController {
             self.clear_avatar();
             self.clear_page_input();
             self.sync_active_home_ui(tab_id, true);
+            if has_mini {
+                self.sync_overlay(tab_id);
+                self.sync_active_mpv_bounds(parent_hwnd, true);
+                let post = Rc::clone(&self.post_event);
+                Timer::single_shot(Duration::ZERO, move || {
+                    post(TwitchEvent::MiniLayoutChanged);
+                });
+            }
             self.prune_unused_slint_images();
         }
 
@@ -1218,7 +1302,7 @@ impl TwitchController {
             tab_id,
             title: Some(title),
             loading: Some(fetch),
-            audible: Some(false),
+            audible: Some(audible),
             muted: None,
         }]
     }
@@ -1349,17 +1433,37 @@ impl TwitchController {
                 post(TwitchEvent::LayoutChanged);
             });
         } else if self.homes.borrow().contains_key(&tab_id) {
-            let needs_refresh = self.homes.borrow().get(&tab_id).is_some_and(|h| {
-                !h.loading
-                    && h.route != TwitchRoute::Following
-                    && h.loaded_at
-                        .is_none_or(|t| t.elapsed() >= HOME_STALE_REFRESH)
-            });
+            let (needs_refresh, mini_paused) = self
+                .homes
+                .borrow()
+                .get(&tab_id)
+                .map(|h| {
+                    let refresh = !h.loading
+                        && h.route != TwitchRoute::Following
+                        && h.loaded_at
+                            .is_none_or(|t| t.elapsed() >= HOME_STALE_REFRESH);
+                    (refresh, h.mini_player.as_ref().map(|m| m.paused))
+                })
+                .unwrap_or((false, None));
             if needs_refresh {
                 actions.extend(self.refetch_home(tab_id));
             }
             self.clear_page_input();
             self.sync_active_home_ui(tab_id, true);
+            if let Some(paused) = mini_paused {
+                if let Some(player) = self.players.borrow().get(&tab_id).cloned() {
+                    let _ = player.set_video_enabled(true);
+                    if paused {
+                        let _ = player.set_paused(true);
+                    }
+                }
+                self.sync_overlay(tab_id);
+                self.sync_active_mpv_bounds(parent_hwnd, true);
+                let post = Rc::clone(&self.post_event);
+                Timer::single_shot(Duration::ZERO, move || {
+                    post(TwitchEvent::MiniLayoutChanged);
+                });
+            }
             self.prune_unused_slint_images();
         }
 
@@ -1562,7 +1666,7 @@ impl TwitchController {
         let route = self.homes.borrow().get(&tab_id).map(|h| h.route.clone());
         if let Some(route) = route {
             let is_active = self.active_tab_id.get() == Some(tab_id);
-            return self.open_home(tab_id, route, is_active);
+            return self.open_home(tab_id, route, is_active, parent_hwnd);
         }
         Vec::new()
     }
@@ -1691,6 +1795,12 @@ impl TwitchController {
             let th = ui.global::<TwitchHome>();
             th.set_loading(false);
             th.set_message(SharedString::default());
+            th.set_mini_active(false);
+            th.set_mini_login(SharedString::default());
+            th.set_mini_name(SharedString::default());
+            th.set_mini_game(SharedString::default());
+            th.set_mini_paused(false);
+            th.set_mini_muted(false);
         }
 
         let loader = self.image_loader.borrow_mut().take();
@@ -1833,6 +1943,14 @@ impl TwitchController {
                 Vec::new()
             }
             TwitchEvent::CreateClip => self.handle_create_clip(),
+            TwitchEvent::MiniLayoutChanged => {
+                self.sync_active_mpv_bounds(parent_hwnd, false);
+                Vec::new()
+            }
+            TwitchEvent::MiniReturn => self.handle_mini_return(),
+            TwitchEvent::MiniTogglePause => self.handle_toggle_pause(),
+            TwitchEvent::MiniToggleMute => self.handle_toggle_mute(),
+            TwitchEvent::MiniClose => self.handle_mini_close(),
             TwitchEvent::LoadMore => self.load_more(),
             TwitchEvent::ImageWanted {
                 kind,
@@ -2099,14 +2217,21 @@ impl TwitchController {
         let mut due_offline_checks: Vec<(i32, u64, String)> = Vec::new();
         let mut due_meta_refreshes: Vec<(i32, u64, String)> = Vec::new();
         let mut due_chat_cards: Vec<(i32, u64, String)> = Vec::new();
+        let mut mini_ended: Vec<i32> = Vec::new();
         let mut update_active_uptime = false;
         let mut update_active_chat_cards = false;
         let chat_panel_shown = self.is_chat_panel_shown();
 
         {
             let mut channels = self.channels.borrow_mut();
+            let homes = self.homes.borrow();
             for (tab_id, st) in states {
                 let Some(ch) = channels.get_mut(&tab_id) else {
+                    if homes.get(&tab_id).is_some_and(|h| h.mini_player.is_some())
+                        && (st.eof_reached || st.end_file_seen)
+                    {
+                        mini_ended.push(tab_id);
+                    }
                     continue;
                 };
                 ch.mpv_state = st;
@@ -2269,6 +2394,9 @@ impl TwitchController {
 
         if tick.is_multiple_of(30) {
             self.prune_unused_slint_images();
+        }
+        for tab_id in mini_ended {
+            actions.extend(self.close_mini_player_for_tab(tab_id));
         }
         actions.extend(self.rewards_tick(now));
         let _ = parent_hwnd;
@@ -2677,23 +2805,45 @@ impl TwitchController {
         }
         let (paused, resume_url, ch_muted) = {
             let mut channels = self.channels.borrow_mut();
-            let Some(ch) = channels.get_mut(&tab_id) else {
-                return Vec::new();
-            };
-            if ch.status != TwitchStatus::Live {
-                return Vec::new();
-            }
-            ch.paused = !ch.paused;
-            let resume_url = if !ch.paused {
-                ch.retry.reset();
-                ch.fetch_started = None;
-                ch.mpv_loaded_at = Some(Instant::now());
-                ch.mpv_stalled_since = None;
-                ch.current_quality().map(|q| q.url.clone())
+            if let Some(ch) = channels.get_mut(&tab_id) {
+                if ch.status != TwitchStatus::Live {
+                    return Vec::new();
+                }
+                ch.paused = !ch.paused;
+                let resume_url = if !ch.paused {
+                    ch.retry.reset();
+                    ch.fetch_started = None;
+                    ch.mpv_loaded_at = Some(Instant::now());
+                    ch.mpv_stalled_since = None;
+                    ch.current_quality().map(|q| q.url.clone())
+                } else {
+                    None
+                };
+                (ch.paused, resume_url, ch.muted)
             } else {
-                None
-            };
-            (ch.paused, resume_url, ch.muted)
+                drop(channels);
+                let mut homes = self.homes.borrow_mut();
+                let Some(mini) = homes.get_mut(&tab_id).and_then(|h| h.mini_player.as_mut()) else {
+                    return Vec::new();
+                };
+                mini.paused = !mini.paused;
+                let (paused, muted) = (mini.paused, mini.muted);
+                drop(homes);
+                if let Some(player) = self.players.borrow().get(&tab_id).cloned() {
+                    let _ = player.set_paused(paused);
+                }
+                if let Some(ui) = self.ui.upgrade() {
+                    ui.global::<TwitchHome>().set_mini_paused(paused);
+                }
+                self.sync_overlay(tab_id);
+                return vec![TwitchAction::UpdateTabMeta {
+                    tab_id,
+                    title: None,
+                    loading: None,
+                    audible: Some(mini_audible(paused, self.env_muted, muted)),
+                    muted: None,
+                }];
+            }
         };
 
         let player = self.players.borrow().get(&tab_id).cloned();
@@ -2765,23 +2915,37 @@ impl TwitchController {
             s.volume = clamped;
         });
 
-        let (was_muted, new_muted, is_live_unpaused) = {
+        let (was_muted, new_muted, is_live_unpaused, is_mini) = {
             let mut channels = self.channels.borrow_mut();
-            let Some(ch) = channels.get_mut(&tab_id) else {
-                return Vec::new();
-            };
-            let was = ch.muted;
-            if clamped > 0.001 && ch.muted {
-                ch.muted = false;
+            if let Some(ch) = channels.get_mut(&tab_id) {
+                let was = ch.muted;
+                if clamped > 0.001 && ch.muted {
+                    ch.muted = false;
+                }
+                (was, ch.muted, ch.status == TwitchStatus::Live && !ch.paused, false)
+            } else {
+                drop(channels);
+                let mut homes = self.homes.borrow_mut();
+                let Some(mini) = homes.get_mut(&tab_id).and_then(|h| h.mini_player.as_mut()) else {
+                    return Vec::new();
+                };
+                let was = mini.muted;
+                if clamped > 0.001 && mini.muted {
+                    mini.muted = false;
+                }
+                (was, mini.muted, !mini.paused, true)
             }
-            (was, ch.muted, ch.status == TwitchStatus::Live && !ch.paused)
         };
         let eff_muted = self.env_muted || new_muted;
 
         if let Some(ui) = self.ui.upgrade() {
-            let tc = ui.global::<TwitchChannel>();
-            tc.set_volume(clamped);
-            tc.set_muted(eff_muted);
+            if is_mini {
+                ui.global::<TwitchHome>().set_mini_muted(eff_muted);
+            } else {
+                let tc = ui.global::<TwitchChannel>();
+                tc.set_volume(clamped);
+                tc.set_muted(eff_muted);
+            }
         }
 
         if let Some(player) = self.players.borrow().get(&tab_id).cloned() {
@@ -2804,15 +2968,25 @@ impl TwitchController {
         }
     }
 
-    /// Sets per-tab mute for a Twitch channel (active or background) and emits metadata updates
-    /// only for `tab_id`.
+    /// Sets per-tab mute for a Twitch channel or miniplayer (active or background) and emits
+    /// metadata updates only for `tab_id`.
     pub fn set_tab_muted(&self, tab_id: i32, muted: bool) -> Vec<TwitchAction> {
-        let Some((is_live, is_paused)) = ({
+        let Some((is_live, is_paused, is_mini)) = ({
             let mut channels = self.channels.borrow_mut();
-            channels.get_mut(&tab_id).map(|ch| {
+            if let Some(ch) = channels.get_mut(&tab_id) {
                 ch.muted = muted;
-                (ch.status == TwitchStatus::Live, ch.paused)
-            })
+                Some((ch.status == TwitchStatus::Live, ch.paused, false))
+            } else {
+                drop(channels);
+                self.homes
+                    .borrow_mut()
+                    .get_mut(&tab_id)
+                    .and_then(|h| h.mini_player.as_mut())
+                    .map(|mini| {
+                        mini.muted = muted;
+                        (true, mini.paused, true)
+                    })
+            }
         }) else {
             return Vec::new();
         };
@@ -2824,7 +2998,11 @@ impl TwitchController {
         if self.active_tab_id.get() == Some(tab_id)
             && let Some(ui) = self.ui.upgrade()
         {
-            ui.global::<TwitchChannel>().set_muted(eff_muted);
+            if is_mini {
+                ui.global::<TwitchHome>().set_mini_muted(eff_muted);
+            } else {
+                ui.global::<TwitchChannel>().set_muted(eff_muted);
+            }
         }
         self.sync_overlay(tab_id);
 
@@ -2843,12 +3021,94 @@ impl TwitchController {
         };
         let next_muted = {
             let channels = self.channels.borrow();
-            let Some(ch) = channels.get(&tab_id) else {
-                return Vec::new();
-            };
-            !ch.muted
+            if let Some(ch) = channels.get(&tab_id) {
+                !ch.muted
+            } else {
+                drop(channels);
+                let homes = self.homes.borrow();
+                let Some(mini) = homes.get(&tab_id).and_then(|h| h.mini_player.as_ref()) else {
+                    return Vec::new();
+                };
+                !mini.muted
+            }
         };
         self.set_tab_muted(tab_id, next_muted)
+    }
+
+    fn handle_mini_return(&self) -> Vec<TwitchAction> {
+        let Some(tab_id) = self.active_tab_id.get() else {
+            return Vec::new();
+        };
+        let login = self
+            .homes
+            .borrow()
+            .get(&tab_id)
+            .and_then(|h| h.mini_player.as_ref().map(|m| m.login.clone()));
+        match login {
+            Some(login) => self.navigate(TwitchRoute::Channel(login)),
+            None => Vec::new(),
+        }
+    }
+
+    fn handle_mini_close(&self) -> Vec<TwitchAction> {
+        let Some(tab_id) = self.active_tab_id.get() else {
+            return Vec::new();
+        };
+        self.close_mini_player_for_tab(tab_id)
+    }
+
+    fn close_mini_player_for_tab(&self, tab_id: i32) -> Vec<TwitchAction> {
+        let cleared = {
+            let mut homes = self.homes.borrow_mut();
+            if let Some(home) = homes.get_mut(&tab_id)
+                && home.mini_player.take().is_some()
+            {
+                true
+            } else {
+                false
+            }
+        };
+        if !cleared {
+            return Vec::new();
+        }
+        self.destroy_player(tab_id);
+        if self.active_tab_id.get() == Some(tab_id) {
+            self.sync_mini_player_ui(tab_id);
+        }
+        vec![TwitchAction::UpdateTabMeta {
+            tab_id,
+            title: None,
+            loading: None,
+            audible: Some(false),
+            muted: None,
+        }]
+    }
+
+    fn sync_mini_player_ui(&self, tab_id: i32) {
+        let Some(ui) = self.ui.upgrade() else {
+            return;
+        };
+        let th = ui.global::<TwitchHome>();
+        let mini = self
+            .homes
+            .borrow()
+            .get(&tab_id)
+            .and_then(|h| h.mini_player.clone());
+        if let Some(mini) = mini {
+            th.set_mini_active(true);
+            th.set_mini_login(SharedString::from(mini.login.as_str()));
+            th.set_mini_name(SharedString::from(mini.display_name.as_str()));
+            th.set_mini_game(SharedString::from(mini.game.as_str()));
+            th.set_mini_paused(mini.paused);
+            th.set_mini_muted(self.env_muted || mini.muted);
+        } else {
+            th.set_mini_active(false);
+            th.set_mini_login(SharedString::default());
+            th.set_mini_name(SharedString::default());
+            th.set_mini_game(SharedString::default());
+            th.set_mini_paused(false);
+            th.set_mini_muted(false);
+        }
     }
 
     fn handle_open_as_web(&self) -> Vec<TwitchAction> {
@@ -2924,6 +3184,22 @@ impl TwitchController {
         // A click that was queued before the tab was left must not act on another one.
         if self.active_tab_id.get() != Some(tab_id) {
             return Vec::new();
+        }
+        let is_mini = self
+            .homes
+            .borrow()
+            .get(&tab_id)
+            .is_some_and(|h| h.mini_player.is_some());
+        if is_mini {
+            return match action {
+                OverlayAction::TogglePause => self.handle_toggle_pause(),
+                OverlayAction::ToggleMute => self.handle_toggle_mute(),
+                OverlayAction::SetVolume(vol) => self.handle_set_volume(vol),
+                OverlayAction::ToggleFullscreen | OverlayAction::ToggleTheater => {
+                    self.handle_mini_return()
+                }
+                _ => Vec::new(),
+            };
         }
         match action {
             OverlayAction::TogglePause => self.handle_toggle_pause(),
@@ -3029,40 +3305,54 @@ impl TwitchController {
         let settings = self.current_settings();
         let state = {
             let channels = self.channels.borrow();
-            let Some(ch) = channels.get(&tab_id) else {
-                return;
-            };
-            let live = ch.status == TwitchStatus::Live;
-            let markers = if live {
-                build_overlay_markers(&ch.stream_markers)
-            } else {
-                Vec::new()
-            };
-            OverlayState {
-                playing: live && !ch.paused,
-                muted: self.env_muted || ch.muted,
-                volume: settings.volume,
-                qualities: ch
-                    .qualities
-                    .iter()
-                    .map(|q| (q.id.clone(), quality_label(&ch.qualities, q)))
-                    .collect(),
-                quality_id: ch.selected_quality_id.clone(),
-                auto_quality: ch.auto_quality,
-                low_latency,
-                show_stats,
-                video_stats,
-                fullscreen: self.fullscreen_active.get(),
-                theater: ch.theater,
-                live,
-                title: ch.title.clone(),
-                channel: ch.display_name.clone(),
-                viewers: if live {
-                    format_viewers_sv(ch.viewers)
+            if let Some(ch) = channels.get(&tab_id) {
+                let live = ch.status == TwitchStatus::Live;
+                let markers = if live {
+                    build_overlay_markers(&ch.stream_markers)
                 } else {
-                    String::new()
-                },
-                markers,
+                    Vec::new()
+                };
+                OverlayState {
+                    playing: live && !ch.paused,
+                    muted: self.env_muted || ch.muted,
+                    volume: settings.volume,
+                    qualities: ch
+                        .qualities
+                        .iter()
+                        .map(|q| (q.id.clone(), quality_label(&ch.qualities, q)))
+                        .collect(),
+                    quality_id: ch.selected_quality_id.clone(),
+                    auto_quality: ch.auto_quality,
+                    low_latency,
+                    show_stats,
+                    video_stats,
+                    fullscreen: self.fullscreen_active.get(),
+                    theater: ch.theater,
+                    live,
+                    title: ch.title.clone(),
+                    channel: ch.display_name.clone(),
+                    viewers: if live {
+                        format_viewers_sv(ch.viewers)
+                    } else {
+                        String::new()
+                    },
+                    markers,
+                }
+            } else {
+                drop(channels);
+                let homes = self.homes.borrow();
+                let Some(mini) = homes.get(&tab_id).and_then(|h| h.mini_player.as_ref()) else {
+                    return;
+                };
+                OverlayState {
+                    playing: !mini.paused,
+                    muted: self.env_muted || mini.muted,
+                    volume: settings.volume,
+                    live: true,
+                    title: mini.title.clone(),
+                    channel: mini.display_name.clone(),
+                    ..OverlayState::default()
+                }
             }
         };
         player.set_overlay_state(state);
@@ -4720,6 +5010,7 @@ impl TwitchController {
         };
 
         self.sync_home_header(tab_id);
+        self.sync_mini_player_ui(tab_id);
         self.sync_sidebar();
 
         replace_rows(
@@ -5290,6 +5581,12 @@ impl TwitchController {
             th.set_has_featured(false);
             th.set_featured(StreamCardInfo::default());
             th.set_category(CategoryInfo::default());
+            th.set_mini_active(false);
+            th.set_mini_login(SharedString::default());
+            th.set_mini_name(SharedString::default());
+            th.set_mini_game(SharedString::default());
+            th.set_mini_paused(false);
+            th.set_mini_muted(false);
         }
     }
 
@@ -5590,15 +5887,40 @@ impl TwitchController {
             return Some((bounds, 0));
         }
         let ui = self.ui.upgrade()?;
-        let tc = ui.global::<TwitchChannel>();
         let scale = f64::from(ui.window().scale_factor());
         let scale = if scale.is_finite() && scale > 0.0 {
             scale
         } else {
             1.0
         };
-
         let chrome_px = (f64::from(ui.get_chrome_height()) * scale).round() as i32;
+
+        let active_is_mini = self
+            .active_tab_id
+            .get()
+            .is_some_and(|id| self.homes.borrow().get(&id).is_some_and(|h| h.mini_player.is_some()));
+        if active_is_mini {
+            let th = ui.global::<TwitchHome>();
+            let vx = (f64::from(th.get_mini_video_x()) * scale).round() as i32;
+            let vy = (f64::from(th.get_mini_video_y()) * scale).round() as i32;
+            let vw = (f64::from(th.get_mini_video_w()) * scale).round() as i32;
+            let vh = (f64::from(th.get_mini_video_h()) * scale).round() as i32;
+            if vw <= 1 || vh <= 1 {
+                return None;
+            }
+            return Some(place_video(
+                (client_w, client_h),
+                PhysicalBounds {
+                    x: vx,
+                    y: chrome_px + vy,
+                    width: vw,
+                    height: vh,
+                },
+                chrome_px,
+            ));
+        }
+
+        let tc = ui.global::<TwitchChannel>();
         let vx = (f64::from(tc.get_video_x()) * scale).round() as i32;
         let vy = (f64::from(tc.get_video_y()) * scale).round() as i32;
         let vw = (f64::from(tc.get_video_width()) * scale).round() as i32;
@@ -5628,7 +5950,12 @@ impl TwitchController {
             .channels
             .borrow()
             .get(&active_id)
-            .is_some_and(|c| c.status == TwitchStatus::Live);
+            .is_some_and(|c| c.status == TwitchStatus::Live)
+            || self
+                .homes
+                .borrow()
+                .get(&active_id)
+                .is_some_and(|h| h.mini_player.is_some());
         let player = self.players.borrow().get(&active_id).cloned();
         let Some(player) = player else {
             return;
@@ -7220,5 +7547,18 @@ mod tests {
         assert_eq!(multi.len(), MAX_STREAM_MARKERS);
         assert!(multi[0].position >= 0.08 && multi[0].position <= 0.95);
         assert!(multi.last().unwrap().position >= multi[0].position);
+    }
+
+    #[test]
+    fn mini_player_preservation_and_audible_rules() {
+        assert!(should_keep_mini_player_from_channel(TwitchStatus::Live, false, true));
+        assert!(!should_keep_mini_player_from_channel(TwitchStatus::Live, true, true));
+        assert!(!should_keep_mini_player_from_channel(TwitchStatus::Offline, false, true));
+        assert!(!should_keep_mini_player_from_channel(TwitchStatus::Live, false, false));
+
+        assert!(mini_audible(false, false, false));
+        assert!(!mini_audible(true, false, false));
+        assert!(!mini_audible(false, true, false));
+        assert!(!mini_audible(false, false, true));
     }
 }
