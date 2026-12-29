@@ -32,6 +32,28 @@ export struct ChatToken {
     source: string,
 }
 
+export struct ChatCardOption {
+    title: string,
+    meta: string,
+    percent: float,
+    accent: color,
+}
+
+export struct ChatHeaderCard {
+    id: string,
+    // 0 = pinned, 1 = prediction, 2 = poll, 3 = hype_train, 4 = raid
+    kind: int,
+    badge: string,
+    title: string,
+    subtitle: string,
+    sender: string,
+    sender-color: color,
+    body: string,
+    progress: float,
+    target-login: string,
+    options: [ChatCardOption],
+}
+
 export struct ChatLine {
     id: string,
     name: string,
@@ -175,6 +197,7 @@ export global TwitchChannel {
     in property <float> volume: 0.8; /* 0..1 */
     in property <bool> muted: false;
     in property <[ChatLine]> chat;
+    in property <[ChatHeaderCard]> chat-cards: [];
     in property <string> chat-status: "";
     in property <string> chat-modes: "";
     in property <string> emote-preview-url: "";
@@ -255,6 +278,7 @@ export global TwitchChannel {
     callback toggle-following();
     callback claim-points();
     callback request-emote-preview(string);
+    callback dismiss-chat-card(string);
 
     // Internal helpers used by TwitchChannelPage / TwitchChat to keep `out` properties read-only from Rust.
     // A wheel step over the page or the video; positive is up, as in PointerScrollEvent.

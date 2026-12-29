@@ -73,6 +73,108 @@ pub struct Playback {
     pub identity: PlaybackIdentity,
 }
 
+/// A pinned chat message shown above chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedChatCard {
+    pub id: String,
+    pub sender_name: String,
+    pub sender_color: Option<[u8; 3]>,
+    pub pinned_by: String,
+    pub text: String,
+}
+
+/// One outcome in a Twitch Channel Points prediction card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PredictionOutcome {
+    pub id: String,
+    pub title: String,
+    pub color: String,
+    pub users: u64,
+    pub points: u64,
+}
+
+/// Active or locked prediction shown above chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PredictionCard {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub created_at: String,
+    pub locked_at: Option<String>,
+    pub window_secs: u32,
+    pub outcomes: Vec<PredictionOutcome>,
+}
+
+/// One choice in a Twitch poll card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PollChoice {
+    pub id: String,
+    pub title: String,
+    pub votes: u64,
+}
+
+/// Active or recently completed poll shown above chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PollCard {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub duration_secs: u32,
+    pub remaining_ms: u64,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+    pub choices: Vec<PollChoice>,
+}
+
+/// Active Hype Train progress shown above chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HypeTrainCard {
+    pub id: String,
+    pub level: u32,
+    pub progression: u64,
+    pub goal: u64,
+    pub total: u64,
+    pub expires_at: String,
+}
+
+/// Active outgoing raid banner shown above chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RaidCard {
+    pub id: String,
+    pub target_login: String,
+    pub target_name: String,
+    pub viewer_count: u64,
+}
+
+/// Snapshot of header cards displayed above Twitch chat (works anonymously and logged in).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChannelChatCards {
+    pub pinned: Option<PinnedChatCard>,
+    pub prediction: Option<PredictionCard>,
+    pub poll: Option<PollCard>,
+    pub hype_train: Option<HypeTrainCard>,
+    pub raid: Option<RaidCard>,
+}
+
+impl ChannelChatCards {
+    pub fn has_live_event(&self) -> bool {
+        self.prediction
+            .as_ref()
+            .is_some_and(|p| p.status == "ACTIVE" || p.status == "LOCKED")
+            || self.poll.as_ref().is_some_and(|p| p.status == "ACTIVE")
+            || self.hype_train.is_some()
+            || self.raid.is_some()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pinned.is_none()
+            && self.prediction.is_none()
+            && self.poll.is_none()
+            && self.hype_train.is_none()
+            && self.raid.is_none()
+    }
+}
+
 /// Summary card for the Twitch home page, directory, following, or search results.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamCard {
@@ -433,6 +535,66 @@ impl TwitchClient {
         };
 
         Ok(stream_cards_from_edges(streams.edges))
+    }
+
+    /// Fetches cards shown above a channel's chat (pinned message, prediction, poll, hype train, raid).
+    /// Works both anonymously and when logged in.
+    pub fn channel_chat_cards(&self, login: &str) -> Result<ChannelChatCards, TwitchError> {
+        let login = normalize_login(login)?;
+        const QUERY: &str = "query($login: String!) { \
+            channel(name: $login) { \
+                id \
+                pinnedChatMessages(first: 1) { \
+                    edges { \
+                        node { \
+                            id \
+                            pinnedBy { displayName login } \
+                            pinnedMessage { \
+                                id \
+                                sender { login displayName chatColor } \
+                                content { text } \
+                            } \
+                        } \
+                    } \
+                } \
+                activePredictionEvents { \
+                    id title status predictionWindowSeconds createdAt lockedAt \
+                    outcomes { id title color totalUsers totalPoints } \
+                } \
+                lockedPredictionEvents { \
+                    id title status predictionWindowSeconds createdAt lockedAt \
+                    outcomes { id title color totalUsers totalPoints } \
+                } \
+                hypeTrain { \
+                    execution { \
+                        id \
+                        progress { \
+                            level { value goal } \
+                            progression \
+                            goal \
+                            total \
+                        } \
+                        expiresAt \
+                    } \
+                } \
+            } \
+            user(login: $login) { \
+                id \
+                viewablePoll { \
+                    id title status durationSeconds remainingDurationMilliseconds startedAt endedAt \
+                    choices { id title totalVoters } \
+                } \
+                raid { \
+                    id \
+                    targetChannel { login displayName } \
+                    viewerCount \
+                } \
+            } \
+        }";
+
+        let resp: GqlResponse<Value> = self.gql_query(QUERY, json!({ "login": login }))?;
+        let data = resp.data.unwrap_or(Value::Null);
+        Ok(parse_channel_chat_cards(&data))
     }
 
     /// Searches channels by query term.
@@ -1548,6 +1710,244 @@ fn normalize_https_url(raw: &str) -> String {
     }
 }
 
+fn parse_rgb_hex(raw: &str) -> Option<[u8; 3]> {
+    let hex = raw.trim().strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some([r, g, b])
+}
+
+fn non_empty_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn truncate_card_text(raw: &str, max_chars: usize) -> String {
+    let mut chars = raw.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{collected}…")
+    } else {
+        collected
+    }
+}
+
+/// Parses a `channel_chat_cards` GQL `data` object into [`ChannelChatCards`].
+pub(crate) fn parse_channel_chat_cards(data: &Value) -> ChannelChatCards {
+    let channel = data.get("channel");
+    let user = data.get("user");
+
+    let pinned = channel
+        .and_then(|c| c.pointer("/pinnedChatMessages/edges/0/node"))
+        .and_then(|node| {
+            let msg = node.get("pinnedMessage")?;
+            let text = msg
+                .pointer("/content/text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let sender = msg.get("sender");
+            let sender_name = sender
+                .and_then(|s| non_empty_str(s, "displayName").or_else(|| non_empty_str(s, "login")))
+                .unwrap_or("")
+                .to_string();
+            let sender_color = sender
+                .and_then(|s| non_empty_str(s, "chatColor"))
+                .and_then(parse_rgb_hex);
+            let pinned_by = node
+                .get("pinnedBy")
+                .and_then(|p| non_empty_str(p, "displayName").or_else(|| non_empty_str(p, "login")))
+                .unwrap_or("")
+                .to_string();
+            let id = non_empty_str(node, "id")
+                .or_else(|| non_empty_str(msg, "id"))
+                .unwrap_or("pinned")
+                .to_string();
+            Some(PinnedChatCard {
+                id,
+                sender_name,
+                sender_color,
+                pinned_by,
+                text: truncate_card_text(text, 500),
+            })
+        });
+
+    let parse_prediction = |ev: &Value| -> Option<PredictionCard> {
+        let id = non_empty_str(ev, "id")?.to_string();
+        let title = non_empty_str(ev, "title")?.to_string();
+        let status = non_empty_str(ev, "status")
+            .unwrap_or("ACTIVE")
+            .to_ascii_uppercase();
+        let created_at = non_empty_str(ev, "createdAt").unwrap_or("").to_string();
+        let locked_at = non_empty_str(ev, "lockedAt").map(str::to_string);
+        let window_secs = ev
+            .get("predictionWindowSeconds")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .min(u32::MAX as u64) as u32;
+        let outcomes = ev
+            .get("outcomes")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .take(8)
+                    .filter_map(|o| {
+                        let oid = non_empty_str(o, "id")?.to_string();
+                        let otitle = non_empty_str(o, "title")?.to_string();
+                        let color = non_empty_str(o, "color")
+                            .unwrap_or("PURPLE")
+                            .to_ascii_uppercase();
+                        let users = o.get("totalUsers").and_then(Value::as_u64).unwrap_or(0);
+                        let points = o.get("totalPoints").and_then(Value::as_u64).unwrap_or(0);
+                        Some(PredictionOutcome {
+                            id: oid,
+                            title: truncate_card_text(&otitle, 80),
+                            color,
+                            users,
+                            points,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(PredictionCard {
+            id,
+            title: truncate_card_text(&title, 120),
+            status,
+            created_at,
+            locked_at,
+            window_secs,
+            outcomes,
+        })
+    };
+
+    let prediction = channel
+        .and_then(|c| c.get("activePredictionEvents"))
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.iter().find_map(parse_prediction))
+        .or_else(|| {
+            channel
+                .and_then(|c| c.get("lockedPredictionEvents"))
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.iter().find_map(parse_prediction))
+        });
+
+    let poll = user.and_then(|u| u.get("viewablePoll")).and_then(|p| {
+        let id = non_empty_str(p, "id")?.to_string();
+        let title = non_empty_str(p, "title")?.to_string();
+        let status = non_empty_str(p, "status")?.to_ascii_uppercase();
+        if status != "ACTIVE" && status != "COMPLETED" {
+            return None;
+        }
+        let duration_secs = p
+            .get("durationSeconds")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .min(u32::MAX as u64) as u32;
+        let remaining_ms = p
+            .get("remainingDurationMilliseconds")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let started_at = non_empty_str(p, "startedAt").unwrap_or("").to_string();
+        let ended_at = non_empty_str(p, "endedAt").map(str::to_string);
+        let choices = p
+            .get("choices")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .take(8)
+                    .filter_map(|c| {
+                        let cid = non_empty_str(c, "id")?.to_string();
+                        let ctitle = non_empty_str(c, "title")?.to_string();
+                        let votes = c.get("totalVoters").and_then(Value::as_u64).unwrap_or(0);
+                        Some(PollChoice {
+                            id: cid,
+                            title: truncate_card_text(&ctitle, 80),
+                            votes,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(PollCard {
+            id,
+            title: truncate_card_text(&title, 120),
+            status,
+            duration_secs,
+            remaining_ms,
+            started_at,
+            ended_at,
+            choices,
+        })
+    });
+
+    let hype_train = channel
+        .and_then(|c| c.pointer("/hypeTrain/execution"))
+        .and_then(|ex| {
+            let id = non_empty_str(ex, "id")?.to_string();
+            let progress = ex.get("progress")?;
+            let level = progress
+                .pointer("/level/value")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(u32::MAX as u64) as u32;
+            if level == 0 {
+                return None;
+            }
+            let progression = progress.get("progression").and_then(Value::as_u64).unwrap_or(0);
+            let goal = progress
+                .get("goal")
+                .and_then(Value::as_u64)
+                .or_else(|| progress.pointer("/level/goal").and_then(Value::as_u64))
+                .unwrap_or(0);
+            let total = progress.get("total").and_then(Value::as_u64).unwrap_or(0);
+            let expires_at = non_empty_str(ex, "expiresAt").unwrap_or("").to_string();
+            Some(HypeTrainCard {
+                id,
+                level,
+                progression,
+                goal,
+                total,
+                expires_at,
+            })
+        });
+
+    let raid = user.and_then(|u| u.get("raid")).and_then(|r| {
+        let target = r.get("targetChannel")?;
+        let target_login = non_empty_str(target, "login")?.to_ascii_lowercase();
+        if !is_valid_channel_login(&target_login) {
+            return None;
+        }
+        let target_name = non_empty_str(target, "displayName")
+            .unwrap_or(&target_login)
+            .to_string();
+        let id = non_empty_str(r, "id")
+            .unwrap_or(&target_login)
+            .to_string();
+        let viewer_count = r.get("viewerCount").and_then(Value::as_u64).unwrap_or(0);
+        Some(RaidCard {
+            id,
+            target_login,
+            target_name,
+            viewer_count,
+        })
+    });
+
+    ChannelChatCards {
+        pinned,
+        prediction,
+        poll,
+        hype_train,
+        raid,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1755,5 +2155,106 @@ mod tests {
         let err = client.channel("shroud").unwrap_err();
         assert!(matches!(err, TwitchError::Network(_)), "got {err:?}");
         assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn parses_all_channel_chat_cards_and_empty_payload() {
+        let full = serde_json::json!({
+            "channel": {
+                "pinnedChatMessages": {
+                    "edges": [{
+                        "node": {
+                            "id": "pin-1",
+                            "pinnedBy": { "displayName": "ModOne", "login": "modone" },
+                            "pinnedMessage": {
+                                "id": "m-1",
+                                "sender": { "login": "alice", "displayName": "Alice", "chatColor": "#9A36EB" },
+                                "content": { "text": "Read the rules!" }
+                            }
+                        }
+                    }]
+                },
+                "activePredictionEvents": [],
+                "lockedPredictionEvents": [{
+                    "id": "pred-1",
+                    "title": "Who wins?",
+                    "status": "LOCKED",
+                    "predictionWindowSeconds": 120,
+                    "createdAt": "2026-12-28T23:00:00Z",
+                    "lockedAt": "2026-12-28T23:02:00Z",
+                    "outcomes": [
+                        { "id": "o1", "title": "Yes", "color": "BLUE", "totalUsers": 10, "totalPoints": 5000 },
+                        { "id": "o2", "title": "No", "color": "PINK", "totalUsers": 20, "totalPoints": 15000 }
+                    ]
+                }],
+                "hypeTrain": {
+                    "execution": {
+                        "id": "ht-1",
+                        "progress": {
+                            "level": { "value": 8, "goal": 25100 },
+                            "progression": 1080,
+                            "goal": 5900,
+                            "total": 20280
+                        },
+                        "expiresAt": "2026-12-28T23:36:40Z"
+                    }
+                }
+            },
+            "user": {
+                "viewablePoll": {
+                    "id": "poll-1",
+                    "title": "Next game?",
+                    "status": "ACTIVE",
+                    "durationSeconds": 120,
+                    "remainingDurationMilliseconds": 107540,
+                    "startedAt": "2026-12-28T23:31:33Z",
+                    "endedAt": null,
+                    "choices": [
+                        { "id": "c1", "title": "Siege", "totalVoters": 513 },
+                        { "id": "c2", "title": "Valorant", "totalVoters": 1395 }
+                    ]
+                },
+                "raid": {
+                    "id": "raid-1",
+                    "targetChannel": { "login": "friend_tv", "displayName": "FriendTV" },
+                    "viewerCount": 420
+                }
+            }
+        });
+
+        let cards = parse_channel_chat_cards(&full);
+        assert!(cards.has_live_event());
+        assert!(!cards.is_empty());
+
+        let pin = cards.pinned.unwrap();
+        assert_eq!(pin.id, "pin-1");
+        assert_eq!(pin.sender_name, "Alice");
+        assert_eq!(pin.sender_color, Some([0x9a, 0x36, 0xeb]));
+        assert_eq!(pin.pinned_by, "ModOne");
+        assert_eq!(pin.text, "Read the rules!");
+
+        let pred = cards.prediction.unwrap();
+        assert_eq!(pred.id, "pred-1");
+        assert_eq!(pred.status, "LOCKED");
+        assert_eq!(pred.outcomes.len(), 2);
+        assert_eq!(pred.outcomes[0].color, "BLUE");
+
+        let poll = cards.poll.unwrap();
+        assert_eq!(poll.id, "poll-1");
+        assert_eq!(poll.remaining_ms, 107_540);
+        assert_eq!(poll.choices[1].votes, 1395);
+
+        let ht = cards.hype_train.unwrap();
+        assert_eq!(ht.level, 8);
+        assert_eq!(ht.progression, 1080);
+        assert_eq!(ht.goal, 5900);
+
+        let raid = cards.raid.unwrap();
+        assert_eq!(raid.target_login, "friend_tv");
+        assert_eq!(raid.viewer_count, 420);
+
+        let empty = parse_channel_chat_cards(&serde_json::json!({}));
+        assert!(empty.is_empty());
+        assert!(!empty.has_live_event());
     }
 }

@@ -22,11 +22,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use sb_twitch::{
-    AnnouncementColor, BadgeMap, Category, ChannelInfo, ChannelPoints, ChatConnection, ChatEvent,
-    ChatMessage, EmoteMap, FollowAge, Fragment, ImageLoader, ImageLookup, Playback, Quality,
-    ResizeMode, RoomState, StreamCard, TwitchClient, TwitchError, TwitchRoute, WebError,
-    apply_third_party, emote_large_url, emote_provider_from_url, extract_chat_link, notice_text_sv,
-    parse_irc_event, twitch_emote_url,
+    AnnouncementColor, BadgeMap, Category, ChannelChatCards, ChannelInfo, ChannelPoints,
+    ChatConnection, ChatEvent, ChatMessage, EmoteMap, FollowAge, Fragment, ImageLoader,
+    ImageLookup, Playback, Quality, ResizeMode, RoomState, StreamCard, TwitchClient, TwitchError,
+    TwitchRoute, WebError, apply_third_party, emote_large_url, emote_provider_from_url,
+    extract_chat_link, notice_text_sv, parse_irc_event, twitch_emote_url,
 };
 use slint::{
     Color, ComponentHandle, Image, Model, ModelExt, ModelRc, Rgba8Pixel, SharedPixelBuffer,
@@ -45,14 +45,14 @@ use crate::player::{
 use crate::player_overlay::{OverlayAction, OverlayState};
 use crate::twitch_util::{
     RetryDecision, SettingsWriter, StreamRetryState, TwitchSettings, format_short_sv,
-    format_uptime, format_viewers_sv, match_preferred_quality, name_color_rgb, pick_quality,
-    quality_label,
+    format_uptime, format_viewers_sv, match_preferred_quality, name_color_rgb,
+    parse_rfc3339_utc_secs, pick_quality, quality_label,
 };
 use crate::web::PhysicalBounds;
 use crate::{
-    CategoryInfo, ChatBadge, ChatLine, ChatToken, ChatTokenKind, MainWindow, QualityOption,
-    SidebarChannel, StreamCardInfo, TwitchChannel, TwitchHome, TwitchShell, TwitchStatus,
-    TwitchView, window_ops,
+    CategoryInfo, ChatBadge, ChatCardOption, ChatHeaderCard, ChatLine, ChatToken, ChatTokenKind,
+    MainWindow, QualityOption, SidebarChannel, StreamCardInfo, TwitchChannel, TwitchHome,
+    TwitchShell, TwitchStatus, TwitchView, window_ops,
 };
 
 const WORKER_STACK_SIZE: usize = 256 * 1024;
@@ -63,6 +63,9 @@ const FETCH_LOST_AFTER: Duration = Duration::from_secs(60);
 const CHAT_FLUSH_INTERVAL: Duration = Duration::from_millis(125); // ~8 UI updates/sec max
 const CHAT_EMOTE_WAIT_MAX: Duration = Duration::from_secs(1);
 const CHAT_EMOTE_QUEUE_MAX: usize = 60;
+const CHAT_CARDS_POLL_IDLE: Duration = Duration::from_secs(15);
+const CHAT_CARDS_POLL_ACTIVE: Duration = Duration::from_secs(5);
+const MAX_DISMISSED_CARDS: usize = 32;
 const CHAT_CAP_NORMAL: usize = 150;
 const CHAT_CAP_SCROLLED_UP: usize = 300;
 const LIVE_META_REFRESH: Duration = Duration::from_secs(60);
@@ -125,6 +128,7 @@ pub enum TwitchEvent {
     ToggleTheater,
     OpenGame,
     RequestEmotePreview(String),
+    DismissChatCard(String),
 
     // UI callbacks (navigation and browse pages)
     Open(TwitchRoute),
@@ -201,6 +205,11 @@ pub enum TwitchEvent {
         generation: u64,
         emotes: EmoteMap,
     },
+    ChatCardsLoaded {
+        tab_id: i32,
+        generation: u64,
+        result: Result<Box<ChannelChatCards>, TwitchError>,
+    },
     HomeLoaded {
         tab_id: i32,
         generation: u64,
@@ -230,6 +239,7 @@ impl TwitchEvent {
             | Self::WatchReported { tab_id, .. }
             | Self::BadgesLoaded { tab_id, .. }
             | Self::EmotesLoaded { tab_id, .. }
+            | Self::ChatCardsLoaded { tab_id, .. }
             | Self::HomeLoaded { tab_id, .. }
             | Self::Chat { tab_id, .. } => Some(*tab_id),
             Self::SelectQuality(_)
@@ -244,6 +254,7 @@ impl TwitchEvent {
             | Self::ToggleTheater
             | Self::OpenGame
             | Self::RequestEmotePreview(_)
+            | Self::DismissChatCard(_)
             | Self::Open(_)
             | Self::HomeSearch(_)
             | Self::HomeOpenChannel(_)
@@ -379,6 +390,11 @@ struct ChannelTabState {
     followers_only_expires_at: Option<i64>,
     stored_chat: VecDeque<StoredChatLine>,
     pending_chat: VecDeque<PendingChatEvent>,
+    chat_cards: ChannelChatCards,
+    chat_cards_fetched_at: Option<Instant>,
+    chat_cards_in_flight: bool,
+    last_cards_poll: Option<Instant>,
+    dismissed_cards: HashSet<String>,
     rewards: ChannelRewards,
 }
 
@@ -451,6 +467,11 @@ impl ChannelTabState {
             followers_only_expires_at: None,
             stored_chat: VecDeque::with_capacity(CHAT_CAP_NORMAL),
             pending_chat: VecDeque::new(),
+            chat_cards: ChannelChatCards::default(),
+            chat_cards_fetched_at: None,
+            chat_cards_in_flight: false,
+            last_cards_poll: None,
+            dismissed_cards: HashSet::new(),
             rewards: ChannelRewards::default(),
         }
     }
@@ -607,6 +628,7 @@ pub fn wire_ui(ui: &MainWindow, post: EventPoster) {
     on!(TwitchChannel.on_layout_changed() => E::LayoutChanged);
     on!(TwitchChannel.on_open_game() => E::OpenGame);
     on!(TwitchChannel.on_request_emote_preview(url) => E::RequestEmotePreview(url.into()));
+    on!(TwitchChannel.on_dismiss_chat_card(id) => E::DismissChatCard(id.into()));
     on!(TwitchShell.on_open_home() => E::Open(TwitchRoute::Home));
     on!(TwitchShell.on_open_following() => E::Open(TwitchRoute::Following));
     on!(TwitchShell.on_open_browse() => E::Open(TwitchRoute::Categories));
@@ -1057,11 +1079,20 @@ impl TwitchController {
         );
         state.chat_conn = Some(conn);
 
+        let fetch_cards = is_active && self.is_chat_panel_shown();
+        if fetch_cards {
+            state.chat_cards_in_flight = true;
+            state.last_cards_poll = Some(Instant::now());
+        }
+
         let title = format!("{login} – Twitch");
         let prev = self.channels.borrow_mut().insert(tab_id, state);
         drop(prev);
 
-        self.spawn_channel_fetch(client, tab_id, generation, login, false, false);
+        self.spawn_channel_fetch(client.clone(), tab_id, generation, login.clone(), false, false);
+        if fetch_cards {
+            self.spawn_chat_cards_fetch(client, tab_id, generation, login);
+        }
 
         let mut actions = vec![TwitchAction::UpdateTabMeta {
             tab_id,
@@ -1654,6 +1685,25 @@ impl TwitchController {
                 self.handle_request_emote_preview(url);
                 Vec::new()
             }
+            TwitchEvent::DismissChatCard(id) => {
+                if let Some(tab_id) = self.active_tab_id.get() {
+                    let changed = {
+                        let mut channels = self.channels.borrow_mut();
+                        if let Some(ch) = channels.get_mut(&tab_id) {
+                            if ch.dismissed_cards.len() >= MAX_DISMISSED_CARDS {
+                                ch.dismissed_cards.clear();
+                            }
+                            ch.dismissed_cards.insert(id)
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        self.sync_chat_cards_ui(tab_id);
+                    }
+                }
+                Vec::new()
+            }
             TwitchEvent::LoadMore => self.load_more(),
             TwitchEvent::ImageWanted {
                 kind,
@@ -1790,6 +1840,14 @@ impl TwitchController {
                 self.handle_emotes_loaded(tab_id, generation, emotes);
                 Vec::new()
             }
+            TwitchEvent::ChatCardsLoaded {
+                tab_id,
+                generation,
+                result,
+            } => {
+                self.handle_chat_cards_loaded(tab_id, generation, result);
+                Vec::new()
+            }
             TwitchEvent::HomeLoaded {
                 tab_id,
                 generation,
@@ -1895,7 +1953,10 @@ impl TwitchController {
         let mut due_playback_retries: Vec<(i32, u64, String, usize)> = Vec::new();
         let mut due_offline_checks: Vec<(i32, u64, String)> = Vec::new();
         let mut due_meta_refreshes: Vec<(i32, u64, String)> = Vec::new();
+        let mut due_chat_cards: Vec<(i32, u64, String)> = Vec::new();
         let mut update_active_uptime = false;
+        let mut update_active_chat_cards = false;
+        let chat_panel_shown = self.is_chat_panel_shown();
 
         {
             let mut channels = self.channels.borrow_mut();
@@ -1986,7 +2047,36 @@ impl TwitchController {
                 }
                 update_active_uptime =
                     ch.status == TwitchStatus::Live && !ch.started_at.is_empty();
+
+                if chat_panel_shown {
+                    let cards_interval = if ch.chat_cards.has_live_event() {
+                        CHAT_CARDS_POLL_ACTIVE
+                    } else {
+                        CHAT_CARDS_POLL_IDLE
+                    };
+                    let cards_timed_out = ch.chat_cards_in_flight
+                        && ch.last_cards_poll
+                            .is_some_and(|t| now.duration_since(t) >= FETCH_LOST_AFTER);
+                    if cards_timed_out {
+                        ch.chat_cards_in_flight = false;
+                    }
+                    if !ch.chat_cards_in_flight
+                        && ch.last_cards_poll
+                            .is_none_or(|t| now.duration_since(t) >= cards_interval)
+                    {
+                        ch.chat_cards_in_flight = true;
+                        ch.last_cards_poll = Some(now);
+                        due_chat_cards.push((aid, ch.generation, ch.login.clone()));
+                    }
+                    update_active_chat_cards = ch.chat_cards.has_live_event();
+                }
             }
+        }
+
+        if update_active_chat_cards
+            && let Some(aid) = active_id
+        {
+            self.sync_chat_cards_ui(aid);
         }
 
         if update_active_uptime
@@ -2020,6 +2110,9 @@ impl TwitchController {
             }
             for (tab_id, generation, login) in due_meta_refreshes {
                 self.spawn_channel_fetch(client.clone(), tab_id, generation, login, true, false);
+            }
+            for (tab_id, generation, login) in due_chat_cards {
+                self.spawn_chat_cards_fetch(client.clone(), tab_id, generation, login);
             }
         }
 
@@ -3949,6 +4042,7 @@ impl TwitchController {
         };
         let tc = ui.global::<TwitchChannel>();
         self.sync_channel_details(tab_id, &tc);
+        self.sync_chat_cards_ui(tab_id);
         self.sync_sidebar();
         if !self.chat_model_attached.replace(true) {
             let animations = Rc::clone(&self.animations);
@@ -4696,6 +4790,10 @@ impl TwitchController {
         while self.chat_model.row_count() > 0 {
             self.chat_model.remove(self.chat_model.row_count() - 1);
         }
+        if let Some(ui) = self.ui.upgrade() {
+            ui.global::<TwitchChannel>()
+                .set_chat_cards(ModelRc::default());
+        }
     }
 
     /// Empties the browse page, so that it holds no images.
@@ -5107,6 +5205,84 @@ impl TwitchController {
         });
     }
 
+    fn is_chat_panel_shown(&self) -> bool {
+        self.ui.upgrade().is_some_and(|ui| {
+            let tc = ui.global::<TwitchChannel>();
+            tc.get_chat_visible() && !tc.get_fullscreen()
+        })
+    }
+
+    fn spawn_chat_cards_fetch(
+        &self,
+        client: TwitchClient,
+        tab_id: i32,
+        generation: u64,
+        login: String,
+    ) {
+        let bg = self.bg_sender();
+        Self::spawn_worker("sb-twitch-cards", move || {
+            let result = client.channel_chat_cards(&login).map(Box::new);
+            bg(TwitchEvent::ChatCardsLoaded {
+                tab_id,
+                generation,
+                result,
+            });
+        });
+    }
+
+    fn handle_chat_cards_loaded(
+        &self,
+        tab_id: i32,
+        generation: u64,
+        result: Result<Box<ChannelChatCards>, TwitchError>,
+    ) {
+        let is_active = self.active_tab_id.get() == Some(tab_id);
+        let updated = {
+            let mut channels = self.channels.borrow_mut();
+            let Some(ch) = channels.get_mut(&tab_id) else {
+                return;
+            };
+            if ch.generation != generation {
+                return;
+            }
+            ch.chat_cards_in_flight = false;
+            match result {
+                Ok(cards) => {
+                    ch.chat_cards = *cards;
+                    ch.chat_cards_fetched_at = Some(Instant::now());
+                    true
+                }
+                Err(_) => false,
+            }
+        };
+        if updated && is_active {
+            self.sync_chat_cards_ui(tab_id);
+        }
+    }
+
+    fn sync_chat_cards_ui(&self, tab_id: i32) {
+        let Some(ui) = self.ui.upgrade() else {
+            return;
+        };
+        let now = Instant::now();
+        let now_unix = now_unix_secs();
+        let rows = {
+            let channels = self.channels.borrow();
+            let Some(ch) = channels.get(&tab_id) else {
+                return;
+            };
+            build_chat_header_cards(
+                &ch.chat_cards,
+                &ch.dismissed_cards,
+                ch.chat_cards_fetched_at,
+                now,
+                now_unix,
+            )
+        };
+        let tc = ui.global::<TwitchChannel>();
+        tc.set_chat_cards(ModelRc::from(Rc::new(VecModel::from(rows))));
+    }
+
     fn spawn_playback_fetch(
         &self,
         client: TwitchClient,
@@ -5507,6 +5683,235 @@ fn formatted_modes_now(ch: &mut ChannelTabState) -> String {
     formatted_modes_at(ch, now_unix_secs())
 }
 
+fn format_countdown_sv(remaining_secs: u64) -> String {
+    let mins = remaining_secs / 60;
+    let secs = remaining_secs % 60;
+    format!("{mins}:{secs:02}")
+}
+
+fn prediction_outcome_color(color: &str) -> Color {
+    match color {
+        "BLUE" => Color::from_rgb_u8(0x38, 0x7a, 0xff),
+        "PINK" => Color::from_rgb_u8(0xf5, 0x00, 0x9b),
+        _ => Color::from_rgb_u8(0xa9, 0x70, 0xff),
+    }
+}
+
+/// Builds the header cards above Twitch chat in strict order:
+/// Pinned (0) -> Prediction (1) -> Poll (2) -> Hype Train (3) -> Raid (4).
+fn build_chat_header_cards(
+    cards: &ChannelChatCards,
+    dismissed: &HashSet<String>,
+    fetched_at: Option<Instant>,
+    now: Instant,
+    now_unix: i64,
+) -> Vec<ChatHeaderCard> {
+    let mut out = Vec::new();
+    let elapsed_ms = fetched_at
+        .map(|t| now.saturating_duration_since(t).as_millis() as u64)
+        .unwrap_or(0);
+
+    // 0: Pinned message
+    if let Some(pin) = &cards.pinned {
+        let id = format!("pin:{}", pin.id);
+        if !dismissed.contains(&id) {
+            let badge = if pin.pinned_by.is_empty() {
+                "Fäst meddelande".to_string()
+            } else {
+                format!("Fäst av {}", pin.pinned_by)
+            };
+            let [r, g, b] = pin.sender_color.unwrap_or([0xa9, 0x70, 0xff]);
+            out.push(ChatHeaderCard {
+                id: SharedString::from(id.as_str()),
+                kind: 0,
+                badge: SharedString::from(badge.as_str()),
+                title: SharedString::default(),
+                subtitle: SharedString::default(),
+                sender: SharedString::from(pin.sender_name.as_str()),
+                sender_color: Color::from_rgb_u8(r, g, b),
+                body: SharedString::from(pin.text.as_str()),
+                progress: 0.0,
+                target_login: SharedString::default(),
+                options: ModelRc::default(),
+            });
+        }
+    }
+
+    // 1: Prediction
+    if let Some(pred) = &cards.prediction {
+        let id = format!("pred:{}", pred.id);
+        if !dismissed.contains(&id) {
+            let total_points: u64 = pred.outcomes.iter().map(|o| o.points).sum();
+            let total_users: u64 = pred.outcomes.iter().map(|o| o.users).sum();
+            let subtitle = match pred.status.as_str() {
+                "ACTIVE" => {
+                    if let Some(created) = parse_rfc3339_utc_secs(&pred.created_at) {
+                        let end = created.saturating_add(i64::from(pred.window_secs));
+                        let rem = end.saturating_sub(now_unix).max(0) as u64;
+                        format_countdown_sv(rem)
+                    } else if total_users > 0 {
+                        format!("{} deltagare", format_short_sv(total_users))
+                    } else {
+                        String::new()
+                    }
+                }
+                "LOCKED" => "Låst".to_string(),
+                "RESOLVED" => "Avgjord".to_string(),
+                "CANCELED" => "Avbruten".to_string(),
+                _ => String::new(),
+            };
+            let options: Vec<ChatCardOption> = pred
+                .outcomes
+                .iter()
+                .map(|o| {
+                    let frac = if total_points > 0 {
+                        (o.points as f32 / total_points as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let pct = (frac * 100.0).round() as u32;
+                    let meta = if o.points > 0 {
+                        format!("{}% · {}", pct, format_short_sv(o.points))
+                    } else {
+                        format!("{}%", pct)
+                    };
+                    ChatCardOption {
+                        title: SharedString::from(o.title.as_str()),
+                        meta: SharedString::from(meta.as_str()),
+                        percent: frac,
+                        accent: prediction_outcome_color(&o.color),
+                    }
+                })
+                .collect();
+            out.push(ChatHeaderCard {
+                id: SharedString::from(id.as_str()),
+                kind: 1,
+                badge: SharedString::from("Förutsägelse"),
+                title: SharedString::from(pred.title.as_str()),
+                subtitle: SharedString::from(subtitle.as_str()),
+                sender: SharedString::default(),
+                sender_color: Color::from_rgb_u8(0, 0, 0),
+                body: SharedString::default(),
+                progress: 0.0,
+                target_login: SharedString::default(),
+                options: ModelRc::from(Rc::new(VecModel::from(options))),
+            });
+        }
+    }
+
+    // 2: Poll
+    if let Some(poll) = &cards.poll {
+        let id = format!("poll:{}", poll.id);
+        if !dismissed.contains(&id) {
+            let total_votes: u64 = poll.choices.iter().map(|c| c.votes).sum();
+            let subtitle = if poll.status == "ACTIVE" {
+                let rem_ms = poll.remaining_ms.saturating_sub(elapsed_ms);
+                format_countdown_sv(rem_ms.div_ceil(1000))
+            } else {
+                format!("Avslutad · {} röster", format_short_sv(total_votes))
+            };
+            let poll_accent = Color::from_rgb_u8(0x91, 0x47, 0xff);
+            let options: Vec<ChatCardOption> = poll
+                .choices
+                .iter()
+                .map(|c| {
+                    let frac = if total_votes > 0 {
+                        (c.votes as f32 / total_votes as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let pct = (frac * 100.0).round() as u32;
+                    let meta = format!("{}% · {}", pct, format_short_sv(c.votes));
+                    ChatCardOption {
+                        title: SharedString::from(c.title.as_str()),
+                        meta: SharedString::from(meta.as_str()),
+                        percent: frac,
+                        accent: poll_accent,
+                    }
+                })
+                .collect();
+            out.push(ChatHeaderCard {
+                id: SharedString::from(id.as_str()),
+                kind: 2,
+                badge: SharedString::from("Omröstning"),
+                title: SharedString::from(poll.title.as_str()),
+                subtitle: SharedString::from(subtitle.as_str()),
+                sender: SharedString::default(),
+                sender_color: Color::from_rgb_u8(0, 0, 0),
+                body: SharedString::default(),
+                progress: 0.0,
+                target_login: SharedString::default(),
+                options: ModelRc::from(Rc::new(VecModel::from(options))),
+            });
+        }
+    }
+
+    // 3: Hype Train
+    if let Some(ht) = &cards.hype_train {
+        let id = format!("hype:{}", ht.id);
+        if !dismissed.contains(&id) {
+            let progress = if ht.goal > 0 {
+                (ht.progression as f32 / ht.goal as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let pct = (progress * 100.0).round() as u32;
+            let subtitle = parse_rfc3339_utc_secs(&ht.expires_at)
+                .map(|exp| format_countdown_sv(exp.saturating_sub(now_unix).max(0) as u64))
+                .unwrap_or_default();
+            let title = if ht.goal > 0 {
+                format!("{pct}% · Totalt {}", format_short_sv(ht.total))
+            } else {
+                format!("Totalt {}", format_short_sv(ht.total))
+            };
+            out.push(ChatHeaderCard {
+                id: SharedString::from(id.as_str()),
+                kind: 3,
+                badge: SharedString::from(format!("Hype Train · Nivå {}", ht.level).as_str()),
+                title: SharedString::from(title.as_str()),
+                subtitle: SharedString::from(subtitle.as_str()),
+                sender: SharedString::default(),
+                sender_color: Color::from_rgb_u8(0, 0, 0),
+                body: SharedString::default(),
+                progress,
+                target_login: SharedString::default(),
+                options: ModelRc::default(),
+            });
+        }
+    }
+
+    // 4: Raid
+    if let Some(raid) = &cards.raid {
+        let id = format!("raid:{}", raid.id);
+        if !dismissed.contains(&id) {
+            let title = if raid.viewer_count > 0 {
+                format!(
+                    "Raidar {} ({} tittare)",
+                    raid.target_name,
+                    format_short_sv(raid.viewer_count)
+                )
+            } else {
+                format!("Raidar {}", raid.target_name)
+            };
+            out.push(ChatHeaderCard {
+                id: SharedString::from(id.as_str()),
+                kind: 4,
+                badge: SharedString::from("Raid"),
+                title: SharedString::from(title.as_str()),
+                subtitle: SharedString::default(),
+                sender: SharedString::default(),
+                sender_color: Color::from_rgb_u8(0, 0, 0),
+                body: SharedString::default(),
+                progress: 0.0,
+                target_login: SharedString::from(raid.target_login.as_str()),
+                options: ModelRc::default(),
+            });
+        }
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5788,5 +6193,162 @@ mod tests {
         // Queue exceeding cap releases all immediately regardless of readiness.
         let big: VecDeque<_> = (0..61).map(|i| make_msg(&i.to_string(), now)).collect();
         assert_eq!(pending_release_count(&big, now, CHAT_EMOTE_WAIT_MAX, 60, |_| false), 61);
+    }
+
+    fn sample_chat_cards() -> ChannelChatCards {
+        use sb_twitch::{
+            HypeTrainCard, PinnedChatCard, PollCard, PollChoice, PredictionCard, PredictionOutcome,
+            RaidCard,
+        };
+        ChannelChatCards {
+            pinned: Some(PinnedChatCard {
+                id: "p1".into(),
+                sender_name: "Alice".into(),
+                sender_color: Some([0x12, 0x34, 0x56]),
+                pinned_by: "Mod".into(),
+                text: "Hello!".into(),
+            }),
+            prediction: Some(PredictionCard {
+                id: "pr1".into(),
+                title: "Win?".into(),
+                status: "ACTIVE".into(),
+                created_at: "2026-01-01T10:00:00Z".into(),
+                locked_at: None,
+                window_secs: 120,
+                outcomes: vec![
+                    PredictionOutcome {
+                        id: "o1".into(),
+                        title: "Yes".into(),
+                        color: "BLUE".into(),
+                        users: 2,
+                        points: 300,
+                    },
+                    PredictionOutcome {
+                        id: "o2".into(),
+                        title: "No".into(),
+                        color: "PINK".into(),
+                        users: 1,
+                        points: 100,
+                    },
+                ],
+            }),
+            poll: Some(PollCard {
+                id: "po1".into(),
+                title: "Next game?".into(),
+                status: "ACTIVE".into(),
+                duration_secs: 60,
+                remaining_ms: 45_000,
+                started_at: "2026-01-01T10:00:00Z".into(),
+                ended_at: None,
+                choices: vec![
+                    PollChoice {
+                        id: "c1".into(),
+                        title: "A".into(),
+                        votes: 3,
+                    },
+                    PollChoice {
+                        id: "c2".into(),
+                        title: "B".into(),
+                        votes: 1,
+                    },
+                ],
+            }),
+            hype_train: Some(HypeTrainCard {
+                id: "ht1".into(),
+                level: 2,
+                progression: 250,
+                goal: 500,
+                total: 1200,
+                expires_at: "2026-01-01T10:03:00Z".into(),
+            }),
+            raid: Some(RaidCard {
+                id: "r1".into(),
+                target_login: "target".into(),
+                target_name: "Target".into(),
+                viewer_count: 50,
+            }),
+        }
+    }
+
+    #[test]
+    fn build_chat_header_cards_orders_dismisses_and_ticks_countdowns() {
+        let base_unix = parse_rfc3339_utc_secs("2026-01-01T10:00:00Z").unwrap();
+        let fetched = Instant::now();
+        let now = fetched + Duration::from_secs(10);
+        let cards = sample_chat_cards();
+
+        let built = build_chat_header_cards(&cards, &HashSet::new(), Some(fetched), now, base_unix + 30);
+        let kinds: Vec<i32> = built.iter().map(|c| c.kind).collect();
+        assert_eq!(kinds, vec![0, 1, 2, 3, 4]);
+        // Prediction: 120s window - 30s elapsed = 1:30
+        assert_eq!(built[1].subtitle.as_str(), "1:30");
+        // Poll: 45s remaining - 10s elapsed since fetch = 0:35
+        assert_eq!(built[2].subtitle.as_str(), "0:35");
+        // Hype train: expires at +180s - 30s = 2:30, 50% progress
+        assert_eq!(built[3].subtitle.as_str(), "2:30");
+        assert!((built[3].progress - 0.5).abs() < 0.001);
+        assert_eq!(built[4].target_login.as_str(), "target");
+
+        // Dismissal hides only matching card IDs.
+        let dismissed = HashSet::from(["pin:p1".to_string(), "poll:po1".to_string()]);
+        let filtered = build_chat_header_cards(&cards, &dismissed, Some(fetched), now, base_unix + 30);
+        let filtered_kinds: Vec<i32> = filtered.iter().map(|c| c.kind).collect();
+        assert_eq!(filtered_kinds, vec![1, 3, 4]);
+    }
+
+    #[test]
+    fn build_chat_header_cards_handles_zero_totals_without_nan() {
+        use sb_twitch::{HypeTrainCard, PollCard, PollChoice, PredictionCard, PredictionOutcome};
+        let cards = ChannelChatCards {
+            pinned: None,
+            prediction: Some(PredictionCard {
+                id: "pr0".into(),
+                title: "Empty".into(),
+                status: "ACTIVE".into(),
+                created_at: "2026-01-01T10:00:00Z".into(),
+                locked_at: None,
+                window_secs: 60,
+                outcomes: vec![PredictionOutcome {
+                    id: "o1".into(),
+                    title: "A".into(),
+                    color: "UNKNOWN".into(),
+                    users: 0,
+                    points: 0,
+                }],
+            }),
+            poll: Some(PollCard {
+                id: "po0".into(),
+                title: "Empty poll".into(),
+                status: "ENDED".into(),
+                duration_secs: 60,
+                remaining_ms: 0,
+                started_at: "2026-01-01T10:00:00Z".into(),
+                ended_at: None,
+                choices: vec![PollChoice {
+                    id: "c1".into(),
+                    title: "A".into(),
+                    votes: 0,
+                }],
+            }),
+            hype_train: Some(HypeTrainCard {
+                id: "ht0".into(),
+                level: 1,
+                progression: 0,
+                goal: 0,
+                total: 0,
+                expires_at: "bad-timestamp".into(),
+            }),
+            raid: None,
+        };
+        let built = build_chat_header_cards(&cards, &HashSet::new(), None, Instant::now(), 0);
+        assert_eq!(built.len(), 3);
+        let pred_opt = built[0].options.row_data(0).unwrap();
+        assert_eq!(pred_opt.percent, 0.0);
+        assert!(!pred_opt.percent.is_nan());
+        let poll_opt = built[1].options.row_data(0).unwrap();
+        assert_eq!(poll_opt.percent, 0.0);
+        assert!(!poll_opt.percent.is_nan());
+        assert_eq!(built[2].progress, 0.0);
+        assert!(!built[2].progress.is_nan());
     }
 }

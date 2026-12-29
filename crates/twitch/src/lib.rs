@@ -33,7 +33,9 @@ pub use chat::{
     extract_chat_link, notice_text_sv, parse_irc_event, twitch_emote_url,
 };
 pub use client::{
-    BadgeMap, Category, ChannelInfo, EmoteMap, LiveInfo, Playback, StreamCard, TwitchClient,
+    BadgeMap, Category, ChannelChatCards, ChannelInfo, EmoteMap, HypeTrainCard, LiveInfo,
+    PinnedChatCard, Playback, PollCard, PollChoice, PredictionCard, PredictionOutcome, RaidCard,
+    StreamCard, TwitchClient,
 };
 pub use endpoints::Endpoints;
 pub use error::TwitchError;

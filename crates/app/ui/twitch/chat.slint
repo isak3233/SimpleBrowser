@@ -3,6 +3,8 @@ import { NativeLinkArea, NativeLinks } from "../native_link.slint";
 import { TwitchTheme } from "theme.slint";
 import {
     ChatBadge,
+    ChatCardOption,
+    ChatHeaderCard,
     ChatLine,
     ChatToken,
     ChatTokenKind,
@@ -69,6 +71,266 @@ component ChannelPoints inherits HorizontalLayout {
     if TwitchChannel.claim-available : TwitchActionButton {
         label: "Hämta bonus";
         clicked => { TwitchChannel.claim-points(); }
+    }
+}
+
+component ChatHeaderCardRow inherits Rectangle {
+    in property <ChatHeaderCard> card;
+    property <bool> collapsible: (root.card.kind == 1 || root.card.kind == 2) && root.card.options.length > 0;
+    property <bool> expanded: root.card.kind == 1 || root.card.kind == 2;
+
+    height: card-lay.preferred-height;
+    background: #1f1f23;
+    clip: true;
+
+    card-lay := VerticalLayout {
+        padding-left: 10px;
+        padding-right: 8px;
+        padding-top: 7px;
+        padding-bottom: 7px;
+        spacing: 5px;
+
+        // Card header row
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: stretch;
+
+            Image {
+                width: 14px;
+                height: 14px;
+                y: (parent.height - self.height) / 2;
+                horizontal-stretch: 0;
+                source: root.card.kind == 0
+                    ? @image-url("icons/pin.svg")
+                    : (root.card.kind == 1
+                        ? @image-url("icons/prediction.svg")
+                        : (root.card.kind == 2
+                            ? @image-url("icons/poll.svg")
+                            : (root.card.kind == 3
+                                ? @image-url("icons/hype-train.svg")
+                                : @image-url("icons/external-link.svg"))));
+                colorize: root.card.kind == 1
+                    ? #387aff
+                    : (root.card.kind == 3 ? #f59e0b : TwitchTheme.link);
+                image-fit: contain;
+            }
+
+            Text {
+                horizontal-stretch: 0;
+                text: root.card.badge;
+                color: TwitchTheme.text-alt;
+                font-family: TwitchTheme.font-family;
+                font-size: 11.5px;
+                font-weight: 600;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            if root.card.subtitle != "" : Text {
+                horizontal-stretch: 1;
+                text: root.card.subtitle;
+                color: TwitchTheme.text-secondary;
+                font-family: TwitchTheme.font-family;
+                font-size: 11px;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            if root.card.subtitle == "" : Rectangle {
+                horizontal-stretch: 1;
+            }
+
+            if root.collapsible : Rectangle {
+                width: 18px;
+                height: 18px;
+                border-radius: TwitchTheme.radius-sm;
+                background: exp-touch.has-hover ? TwitchTheme.bg-hover : transparent;
+
+                Image {
+                    x: 3px;
+                    y: 3px;
+                    width: 12px;
+                    height: 12px;
+                    source: root.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/expand-right.svg");
+                    colorize: TwitchTheme.text-secondary;
+                    image-fit: contain;
+                }
+
+                exp-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    accessible-role: button;
+                    accessible-label: root.expanded ? "Dölj alternativ" : "Visa alternativ";
+                    clicked => { root.expanded = !root.expanded; }
+                }
+            }
+
+            Rectangle {
+                width: 18px;
+                height: 18px;
+                border-radius: TwitchTheme.radius-sm;
+                background: dis-touch.has-hover ? TwitchTheme.bg-hover : transparent;
+
+                Image {
+                    x: 3px;
+                    y: 3px;
+                    width: 12px;
+                    height: 12px;
+                    source: @image-url("icons/close.svg");
+                    colorize: TwitchTheme.text-secondary;
+                    image-fit: contain;
+                }
+
+                dis-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    accessible-role: button;
+                    accessible-label: "Stäng kort";
+                    clicked => { TwitchChannel.dismiss-chat-card(root.card.id); }
+                }
+            }
+        }
+
+        // Pinned message body
+        if root.card.kind == 0 : VerticalLayout {
+            spacing: 2px;
+
+            if root.card.sender != "" : Text {
+                text: root.card.sender + ":";
+                color: root.card.sender-color;
+                font-family: TwitchTheme.font-family;
+                font-size: 12.5px;
+                font-weight: 700;
+                overflow: elide;
+            }
+
+            Text {
+                text: root.card.body;
+                color: TwitchTheme.text-primary;
+                font-family: TwitchTheme.font-family;
+                font-size: 12.5px;
+                wrap: word-wrap;
+                max-height: 54px;
+                overflow: elide;
+            }
+        }
+
+        // Prediction / Poll body + options
+        if (root.card.kind == 1 || root.card.kind == 2) && root.card.title != "" : Text {
+            text: root.card.title;
+            color: TwitchTheme.text-primary;
+            font-family: TwitchTheme.font-family;
+            font-size: 12.5px;
+            font-weight: 600;
+            wrap: word-wrap;
+            overflow: elide;
+        }
+
+        if (root.card.kind == 1 || root.card.kind == 2) && root.expanded && root.card.options.length > 0 : VerticalLayout {
+            spacing: 4px;
+
+            for opt in root.card.options : VerticalLayout {
+                spacing: 2px;
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: stretch;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: opt.title;
+                        color: TwitchTheme.text-alt;
+                        font-family: TwitchTheme.font-family;
+                        font-size: 11.5px;
+                        overflow: elide;
+                    }
+
+                    Text {
+                        horizontal-stretch: 0;
+                        text: opt.meta;
+                        color: TwitchTheme.text-secondary;
+                        font-family: TwitchTheme.font-family;
+                        font-size: 11px;
+                        overflow: elide;
+                    }
+                }
+
+                Rectangle {
+                    height: 4px;
+                    border-radius: 2px;
+                    background: #2f2f38;
+                    clip: true;
+
+                    Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width * clamp(opt.percent, 0.0, 1.0);
+                        height: parent.height;
+                        border-radius: 2px;
+                        background: opt.accent;
+                    }
+                }
+            }
+        }
+
+        // Hype Train progress bar
+        if root.card.kind == 3 : VerticalLayout {
+            spacing: 3px;
+
+            Rectangle {
+                height: 6px;
+                border-radius: 3px;
+                background: #2f2f38;
+                clip: true;
+
+                Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width * clamp(root.card.progress, 0.0, 1.0);
+                    height: parent.height;
+                    border-radius: 3px;
+                    background: @linear-gradient(90deg, #9147ff 0%, #ff75e6 100%);
+                }
+            }
+
+            if root.card.title != "" : Text {
+                text: root.card.title;
+                color: TwitchTheme.text-secondary;
+                font-family: TwitchTheme.font-family;
+                font-size: 11px;
+                overflow: elide;
+            }
+        }
+
+        // Raid row
+        if root.card.kind == 4 : HorizontalLayout {
+            spacing: 8px;
+            alignment: stretch;
+
+            Text {
+                horizontal-stretch: 1;
+                text: root.card.title;
+                color: TwitchTheme.text-primary;
+                font-family: TwitchTheme.font-family;
+                font-size: 12.5px;
+                font-weight: 600;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            if root.card.target-login != "" : TwitchActionButton {
+                label: "Gå med";
+                primary: true;
+                clicked => { TwitchShell.open-channel(root.card.target-login); }
+            }
+        }
+    }
+
+    Rectangle {
+        x: 0px;
+        y: parent.height - 1px;
+        width: parent.width;
+        height: 1px;
+        background: TwitchTheme.border-subtle;
     }
 }
 
@@ -1099,6 +1361,20 @@ export component TwitchChat inherits Rectangle {
                 width: parent.width;
                 height: 1px;
                 background: TwitchTheme.border-subtle;
+            }
+        }
+
+        // === CHAT HEADER CARDS (Pinned -> Prediction -> Poll -> Hype Train -> Raid) ===
+        if TwitchChannel.chat-cards.length > 0 : Rectangle {
+            vertical-stretch: 0;
+            height: cards-col.preferred-height;
+            background: #1f1f23;
+
+            cards-col := VerticalLayout {
+                spacing: 0px;
+                for card in TwitchChannel.chat-cards : ChatHeaderCardRow {
+                    card: card;
+                }
             }
         }
 
