@@ -142,6 +142,159 @@ component LoadMoreRow inherits HorizontalLayout {
     }
 }
 
+component SortPill inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 28px;
+    border-radius: TwitchTheme.radius-pill;
+    background: root.active
+        ? TwitchTheme.accent
+        : (touch.has-hover ? TwitchTheme.bg-hover : TwitchTheme.bg-button-secondary);
+
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 11px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            color: root.active ? #ffffff : TwitchTheme.text-primary;
+            font-family: TwitchTheme.font-family;
+            font-size: 12px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        accessible-role: button;
+        accessible-label: root.label;
+        clicked => { root.clicked(); }
+    }
+}
+
+component BrowseFilterBar inherits VerticalLayout {
+    in property <string> placeholder: "Filtrera…";
+    spacing: 8px;
+
+    FlexboxLayout {
+        flex-direction: row;
+        flex-wrap: wrap;
+        spacing-horizontal: 8px;
+        spacing-vertical: 8px;
+        alignment: start;
+
+        Rectangle {
+            width: 240px;
+            height: 30px;
+            border-radius: TwitchTheme.radius-sm;
+            background: TwitchTheme.bg-input;
+            border-width: filt-in.has-focus ? 2px : 1px;
+            border-color: filt-in.has-focus ? TwitchTheme.border-focus : TwitchTheme.border-input;
+
+            if TwitchHome.browse-filter == "" : Text {
+                x: 10px;
+                y: 0px;
+                width: parent.width - 20px;
+                height: parent.height;
+                text: root.placeholder;
+                color: TwitchTheme.text-secondary;
+                font-family: TwitchTheme.font-family;
+                font-size: 12.5px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            filt-in := TextInput {
+                x: 10px;
+                y: 0px;
+                width: parent.width - (TwitchHome.browse-filter != "" ? 32px : 20px);
+                height: parent.height;
+                text <=> TwitchHome.browse-filter;
+                color: TwitchTheme.text-primary;
+                selection-background-color: TwitchTheme.accent;
+                selection-foreground-color: #ffffff;
+                font-family: TwitchTheme.font-family;
+                font-size: 12.5px;
+                vertical-alignment: center;
+                single-line: true;
+                changed has-focus => { TwitchShell.text-focused = self.has-focus; }
+                edited => { TwitchHome.browse-filter-changed(self.text); }
+            }
+
+            if TwitchHome.browse-filter != "" : Rectangle {
+                x: parent.width - 24px;
+                y: 5px;
+                width: 20px;
+                height: 20px;
+                border-radius: 10px;
+                background: fc-touch.has-hover ? TwitchTheme.bg-hover : transparent;
+
+                Image {
+                    x: 4px;
+                    y: 4px;
+                    width: 12px;
+                    height: 12px;
+                    source: @image-url("icons/close.svg");
+                    colorize: TwitchTheme.text-secondary;
+                    image-fit: contain;
+                }
+
+                fc-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    accessible-role: button;
+                    accessible-label: "Rensa filter";
+                    clicked => {
+                        TwitchHome.browse-filter = "";
+                        TwitchHome.browse-filter-changed("");
+                    }
+                }
+            }
+        }
+
+        SortPill {
+            label: "Flest tittare";
+            active: TwitchHome.browse-sort == 0;
+            clicked => { TwitchHome.browse-sort-changed(0); }
+        }
+        SortPill {
+            label: "Färst tittare";
+            active: TwitchHome.browse-sort == 1;
+            clicked => { TwitchHome.browse-sort-changed(1); }
+        }
+        SortPill {
+            label: "A–Ö";
+            active: TwitchHome.browse-sort == 2;
+            clicked => { TwitchHome.browse-sort-changed(2); }
+        }
+    }
+
+    if TwitchHome.browse-available-tags.length > 0 : FlexboxLayout {
+        flex-direction: row;
+        flex-wrap: wrap;
+        spacing-horizontal: 6px;
+        spacing-vertical: 6px;
+        alignment: start;
+
+        if TwitchHome.browse-tag != "" : SortPill {
+            label: "Alla taggar";
+            active: false;
+            clicked => { TwitchHome.browse-tag-selected(""); }
+        }
+
+        for tag in TwitchHome.browse-available-tags : SortPill {
+            label: tag;
+            active: TwitchHome.browse-tag == tag;
+            clicked => {
+                TwitchHome.browse-tag-selected(TwitchHome.browse-tag == tag ? "" : tag);
+            }
+        }
+    }
+}
+
 component MiniIconButton inherits Rectangle {
     in property <image> icon;
     in property <string> accessible-name;
@@ -235,7 +388,9 @@ export component TwitchHomePage inherits Rectangle {
         ? (root.cat-count > 0)
         : (root.is-home
             ? (TwitchHome.has-featured || TwitchHome.carousel.length > 0 || root.stream-count > 0 || root.cat-count > 0)
-            : (root.stream-count > 0));
+            : (root.is-search
+                ? (root.stream-count > 0 || root.cat-count > 0 || TwitchHome.search-videos.length > 0)
+                : (root.stream-count > 0)));
 
     property <length> stream-thumb-w: max(120px, root.stream-card-w - 6px);
     property <length> stream-thumb-h: round(root.stream-thumb-w / 1px * 9 / 16) * 1px;
@@ -406,6 +561,10 @@ export component TwitchHomePage inherits Rectangle {
                             clicked => { TwitchShell.open-all-channels(); }
                         }
                     }
+
+                    BrowseFilterBar {
+                        placeholder: root.is-categories ? "Filtrera kategorier…" : "Filtrera kanaler eller taggar…";
+                    }
                 }
             }
 
@@ -432,6 +591,10 @@ export component TwitchHomePage inherits Rectangle {
                     BrowseTab {
                         label: "Livekanaler";
                         active: true;
+                    }
+
+                    BrowseFilterBar {
+                        placeholder: "Filtrera kanaler eller taggar…";
                     }
                 }
             }
@@ -486,13 +649,30 @@ export component TwitchHomePage inherits Rectangle {
                             alignment: center;
                             spacing: 8px;
 
-                            Text {
-                                text: TwitchHome.category.name != "" ? TwitchHome.category.name : "Kategori";
-                                color: TwitchTheme.text-primary;
-                                font-family: TwitchTheme.font-family;
-                                font-size: root.content-w < 600px ? 24px : 34px;
-                                font-weight: 700;
-                                overflow: elide;
+                            HorizontalLayout {
+                                spacing: 12px;
+                                alignment: start;
+
+                                Text {
+                                    text: TwitchHome.category.name != "" ? TwitchHome.category.name : "Kategori";
+                                    color: TwitchTheme.text-primary;
+                                    font-family: TwitchTheme.font-family;
+                                    font-size: root.content-w < 600px ? 24px : 34px;
+                                    font-weight: 700;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
+
+                                TwitchActionButton {
+                                    y: (parent.height - self.height) / 2;
+                                    label: TwitchHome.category-followed ? "Följer" : "Följ";
+                                    icon: TwitchHome.category-followed
+                                        ? @image-url("icons/heart-filled.svg")
+                                        : @image-url("icons/heart.svg");
+                                    has-icon: true;
+                                    primary: !TwitchHome.category-followed;
+                                    clicked => { TwitchHome.toggle-category-follow(); }
+                                }
                             }
 
                             if TwitchHome.category.viewers != "" : HorizontalLayout {
@@ -534,6 +714,10 @@ export component TwitchHomePage inherits Rectangle {
                         label: "Livekanaler";
                         active: true;
                     }
+
+                    BrowseFilterBar {
+                        placeholder: "Filtrera kanaler eller taggar…";
+                    }
                 }
             }
 
@@ -560,13 +744,30 @@ export component TwitchHomePage inherits Rectangle {
                         overflow: elide;
                     }
 
-                    Text {
-                        text: root.stream-count > 0
-                            ? "Kanaler"
-                            : "Inga matchande kanaler";
-                        color: TwitchTheme.text-secondary;
-                        font-family: TwitchTheme.font-family;
-                        font-size: 14px;
+                    HorizontalLayout {
+                        spacing: 16px;
+                        alignment: start;
+
+                        BrowseTab {
+                            label: "Alla";
+                            active: TwitchHome.search-section == 0;
+                            clicked => { TwitchHome.search-section = 0; }
+                        }
+                        BrowseTab {
+                            label: "Kanaler (" + root.stream-count + ")";
+                            active: TwitchHome.search-section == 1;
+                            clicked => { TwitchHome.search-section = 1; }
+                        }
+                        BrowseTab {
+                            label: "Kategorier (" + root.cat-count + ")";
+                            active: TwitchHome.search-section == 2;
+                            clicked => { TwitchHome.search-section = 2; }
+                        }
+                        BrowseTab {
+                            label: "Videor (" + TwitchHome.search-videos.length + ")";
+                            active: TwitchHome.search-section == 3;
+                            clicked => { TwitchHome.search-section = 3; }
+                        }
                     }
                 }
             }
@@ -1136,8 +1337,216 @@ export component TwitchHomePage inherits Rectangle {
                     }
                 }
 
-                // === STREAM GRID VIEWS (Following / Channels / Category / Search) ===
-                if !root.is-home && !root.is-categories && root.stream-count > 0 : stream-grid-box := Rectangle {
+                // === GROUPED SEARCH RESULTS (Channels / Categories / Videos) ===
+                if root.is-search && root.has-view-content : Flickable {
+                    width: parent.width;
+                    height: parent.height;
+                    content-width: parent.width;
+                    content-height: search-body.preferred-height;
+
+                    search-body := VerticalLayout {
+                        width: parent.width;
+                        padding-left: root.page-pad;
+                        padding-right: root.page-pad + 10px;
+                        padding-top: 8px;
+                        padding-bottom: 24px;
+                        spacing: 22px;
+
+                        if (TwitchHome.search-section == 0 || TwitchHome.search-section == 1) && root.stream-count > 0 : VerticalLayout {
+                            spacing: 10px;
+
+                            Text {
+                                text: "Kanaler";
+                                color: TwitchTheme.text-primary;
+                                font-family: TwitchTheme.font-family;
+                                font-size: 18px;
+                                font-weight: 700;
+                            }
+
+                            FlexboxLayout {
+                                flex-direction: row;
+                                flex-wrap: wrap;
+                                spacing-horizontal: root.card-gap;
+                                spacing-vertical: 14px;
+                                alignment: start;
+
+                                for idx in root.stream-count : Rectangle {
+                                    width: root.stream-card-w;
+                                    height: sc-s.height;
+                                    background: transparent;
+
+                                    ImageWanted {
+                                        kind: 0;
+                                        index: idx;
+                                        columns: root.stream-cols;
+                                    }
+
+                                    sc-s := TwitchStreamCard {
+                                        card-width: root.stream-card-w;
+                                        info: TwitchHome.streams[idx];
+                                        clicked => { TwitchShell.open-channel(TwitchHome.streams[idx].login); }
+                                    }
+                                }
+                            }
+
+                            if TwitchHome.can-load-more : LoadMoreRow {
+                                clicked => { TwitchHome.load-more(); }
+                            }
+                        }
+
+                        if (TwitchHome.search-section == 0 || TwitchHome.search-section == 2) && root.cat-count > 0 : VerticalLayout {
+                            spacing: 10px;
+
+                            Text {
+                                text: "Kategorier";
+                                color: TwitchTheme.text-primary;
+                                font-family: TwitchTheme.font-family;
+                                font-size: 18px;
+                                font-weight: 700;
+                            }
+
+                            FlexboxLayout {
+                                flex-direction: row;
+                                flex-wrap: wrap;
+                                spacing-horizontal: root.card-gap;
+                                spacing-vertical: 14px;
+                                alignment: start;
+
+                                for idx in root.cat-count : Rectangle {
+                                    width: root.cat-card-w;
+                                    height: cc-s.height;
+                                    background: transparent;
+
+                                    ImageWanted {
+                                        kind: 1;
+                                        index: idx;
+                                        columns: root.cat-cols;
+                                    }
+
+                                    cc-s := TwitchCategoryCard {
+                                        card-width: root.cat-card-w;
+                                        info: TwitchHome.categories[idx];
+                                        clicked => { TwitchShell.open-category(TwitchHome.categories[idx].slug); }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (TwitchHome.search-section == 0 || TwitchHome.search-section == 3) && TwitchHome.search-videos.length > 0 : VerticalLayout {
+                            spacing: 10px;
+
+                            Text {
+                                text: "Videor";
+                                color: TwitchTheme.text-primary;
+                                font-family: TwitchTheme.font-family;
+                                font-size: 18px;
+                                font-weight: 700;
+                            }
+
+                            FlexboxLayout {
+                                flex-direction: row;
+                                flex-wrap: wrap;
+                                spacing-horizontal: root.card-gap;
+                                spacing-vertical: 14px;
+                                alignment: start;
+
+                                for vid in TwitchHome.search-videos : Rectangle {
+                                    width: min(290px, root.stream-card-w);
+                                    height: sv-lay.preferred-height;
+                                    border-radius: TwitchTheme.radius-md;
+                                    background: sv-touch.has-hover ? TwitchTheme.bg-hover : TwitchTheme.bg-surface;
+                                    border-width: 1px;
+                                    border-color: TwitchTheme.border-subtle;
+                                    clip: true;
+
+                                    sv-lay := VerticalLayout {
+                                        spacing: 0px;
+
+                                        Rectangle {
+                                            height: round(parent.width / 1px * 9 / 16) * 1px;
+                                            background: Theme.video-bg;
+                                            clip: true;
+
+                                            if vid.has-thumbnail : Image {
+                                                width: 100%;
+                                                height: 100%;
+                                                source: vid.thumbnail;
+                                                image-fit: cover;
+                                            }
+
+                                            if vid.duration != "" : Rectangle {
+                                                x: 6px;
+                                                y: parent.height - 22px;
+                                                width: sv-dur.preferred-width + 10px;
+                                                height: 17px;
+                                                border-radius: 3px;
+                                                background: #0e0e10cc;
+
+                                                sv-dur := Text {
+                                                    text: vid.duration;
+                                                    color: #ffffff;
+                                                    font-family: TwitchTheme.font-family;
+                                                    font-size: 11px;
+                                                    font-weight: 600;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            padding: 10px;
+                                            spacing: 2px;
+
+                                            Text {
+                                                text: vid.title != "" ? vid.title : "Video";
+                                                color: TwitchTheme.text-primary;
+                                                font-family: TwitchTheme.font-family;
+                                                font-size: 13px;
+                                                font-weight: 600;
+                                                overflow: elide;
+                                            }
+
+                                            if vid.channel != "" : Text {
+                                                text: vid.channel;
+                                                color: TwitchTheme.text-secondary;
+                                                font-family: TwitchTheme.font-family;
+                                                font-size: 12px;
+                                                overflow: elide;
+                                            }
+
+                                            if vid.game != "" : Text {
+                                                text: vid.game;
+                                                color: TwitchTheme.link;
+                                                font-family: TwitchTheme.font-family;
+                                                font-size: 12px;
+                                                overflow: elide;
+                                            }
+
+                                            if vid.meta != "" : Text {
+                                                text: vid.meta;
+                                                color: TwitchTheme.text-muted;
+                                                font-family: TwitchTheme.font-family;
+                                                font-size: 11.5px;
+                                                overflow: elide;
+                                            }
+                                        }
+                                    }
+
+                                    sv-touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        accessible-role: button;
+                                        accessible-label: vid.title;
+                                        clicked => { TwitchShell.open-web-url(vid.url); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // === STREAM GRID VIEWS (Following / Channels / Category) ===
+                if !root.is-home && !root.is-categories && !root.is-search && root.stream-count > 0 : stream-grid-box := Rectangle {
                     width: parent.width;
                     height: parent.height;
                     background: transparent;

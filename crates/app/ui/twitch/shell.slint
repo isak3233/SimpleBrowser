@@ -92,8 +92,13 @@ export component TwitchTopNav inherits Rectangle {
     property <bool> very-narrow: root.width < 560px;
     // 0 = closed, 1 = "⋮" menu, 2 = notifications bell, 3 = profile menu
     property <int> nav-menu: 0;
-    changed nav-menu => { TwitchShell.nav-menu-open = root.nav-menu != 0; }
-    changed active-nav => { root.nav-menu = 0; }
+    property <bool> show-search-suggestions: nav-search-input.has-focus && TwitchShell.search-suggestions.length > 0;
+    changed nav-menu => { TwitchShell.nav-menu-open = (root.nav-menu != 0) || root.show-search-suggestions; }
+    changed show-search-suggestions => { TwitchShell.nav-menu-open = (root.nav-menu != 0) || root.show-search-suggestions; }
+    changed active-nav => {
+        root.nav-menu = 0;
+        TwitchShell.clear-search-suggestions();
+    }
 
     height: TwitchTheme.nav-height;
     background: TwitchTheme.bg-surface;
@@ -376,6 +381,7 @@ export component TwitchTopNav inherits Rectangle {
 
                 key-pressed(ev) => {
                     if (ev.text == Key.Escape) {
+                        TwitchShell.clear-search-suggestions();
                         nav-search-input.clear-focus();
                         return accept;
                     }
@@ -399,7 +405,12 @@ export component TwitchTopNav inherits Rectangle {
                     accessible-label: "Sök på Twitch";
                     changed has-focus => { TwitchShell.text-focused = self.has-focus; }
 
+                    edited => {
+                        TwitchShell.search-edited(self.text);
+                    }
+
                     accepted => {
+                        TwitchShell.clear-search-suggestions();
                         TwitchShell.search(self.text);
                         root.search-submitted(self.text);
                     }
@@ -430,6 +441,7 @@ export component TwitchTopNav inherits Rectangle {
                     accessible-label: "Rensa sökning";
                     clicked => {
                         root.search-text = "";
+                        TwitchShell.clear-search-suggestions();
                         TwitchShell.search("");
                         root.search-submitted("");
                         nav-search-input.focus();
@@ -502,6 +514,104 @@ export component TwitchTopNav inherits Rectangle {
         width: root.width;
         height: 2000px;
         clicked => { root.nav-menu = 0; }
+    }
+
+    // Live type-ahead search suggestions dropdown
+    if root.show-search-suggestions : Rectangle {
+        x: root.search-x;
+        y: root.height + 2px;
+        width: max(220px, root.search-w);
+        height: sug-lay.preferred-height;
+        border-radius: TwitchTheme.radius-md;
+        background: TwitchTheme.bg-surface;
+        border-width: 1px;
+        border-color: TwitchTheme.border-subtle;
+
+        sug-lay := VerticalLayout {
+            padding: 6px;
+            spacing: 2px;
+
+            for item in TwitchShell.search-suggestions : Rectangle {
+                height: 34px;
+                border-radius: TwitchTheme.radius-sm;
+                background: s-touch.has-hover ? TwitchTheme.bg-hover : transparent;
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 8px;
+                    alignment: stretch;
+
+                    if item.kind == 0 && item.is-live : Rectangle {
+                        width: 7px;
+                        height: 7px;
+                        y: (parent.height - 7px) / 2;
+                        border-radius: 3.5px;
+                        background: TwitchTheme.live-red;
+                        horizontal-stretch: 0;
+                    }
+
+                    if item.kind == 2 : Image {
+                        width: 14px;
+                        height: 14px;
+                        y: (parent.height - 14px) / 2;
+                        source: @image-url("icons/search.svg");
+                        colorize: TwitchTheme.text-secondary;
+                        image-fit: contain;
+                        horizontal-stretch: 0;
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: item.text;
+                        color: TwitchTheme.text-primary;
+                        font-family: TwitchTheme.font-family;
+                        font-size: 13px;
+                        font-weight: item.kind == 2 ? 400 : 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    if item.kind == 0 && item.is-verified : Image {
+                        width: 13px;
+                        height: 13px;
+                        y: (parent.height - 13px) / 2;
+                        source: @image-url("icons/verified.svg");
+                        image-fit: contain;
+                        horizontal-stretch: 0;
+                    }
+
+                    if item.kind == 1 : Text {
+                        horizontal-stretch: 0;
+                        text: "Kategori";
+                        color: TwitchTheme.link;
+                        font-family: TwitchTheme.font-family;
+                        font-size: 11.5px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                }
+
+                s-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    accessible-role: button;
+                    accessible-label: item.text;
+                    clicked => {
+                        TwitchShell.clear-search-suggestions();
+                        nav-search-input.clear-focus();
+                        if (item.kind == 0 && item.login != "") {
+                            TwitchShell.open-channel(item.login);
+                        } else if (item.kind == 1 && item.slug != "") {
+                            TwitchShell.open-category(item.slug);
+                        } else {
+                            root.search-text = item.text;
+                            TwitchShell.search(item.text);
+                            root.search-submitted(item.text);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // "⋮" overflow menu

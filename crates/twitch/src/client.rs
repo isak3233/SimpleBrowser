@@ -294,6 +294,63 @@ pub struct StreamCard {
     pub partner: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchSuggestionKind {
+    Channel,
+    Category,
+    Query,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchSuggestion {
+    pub kind: SearchSuggestionKind,
+    pub text: String,
+    pub login: String,
+    pub slug: String,
+    pub is_live: bool,
+    pub is_verified: bool,
+    pub box_art_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchVideo {
+    pub id: String,
+    pub title: String,
+    pub channel_login: String,
+    pub channel_name: String,
+    pub game: String,
+    pub views: u64,
+    pub duration_secs: u64,
+    pub thumbnail_url: Option<String>,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupedSearchResults {
+    pub channels: Vec<StreamCard>,
+    pub categories: Vec<Category>,
+    pub videos: Vec<SearchVideo>,
+}
+
+/// Converts a Twitch category display name into a directory slug (e.g. `"Just Chatting"` -> `"just-chatting"`).
+pub fn slugify_category_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut prev_dash = true;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
 /// Directory category / game metadata returned by [`TwitchClient::top_categories`] and [`TwitchClient::category`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Category {
@@ -936,6 +993,122 @@ impl TwitchClient {
         }
 
         Ok(cards)
+    }
+
+    /// Fetches live search suggestions while typing using Twitch's anonymous `searchSuggestions` query.
+    pub fn search_suggestions(&self, fragment: &str) -> Result<Vec<SearchSuggestion>, TwitchError> {
+        let q = fragment.trim();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        const QUERY: &str = "query($q: String!) { \
+            searchSuggestions(queryFragment: $q) { \
+                edges { \
+                    node { \
+                        text \
+                        content { \
+                            __typename \
+                            ... on SearchSuggestionChannel { login isVerified isLive } \
+                            ... on SearchSuggestionCategory { id boxArtURL } \
+                        } \
+                    } \
+                } \
+            } \
+        }";
+        let resp: GqlResponse<Value> = self.gql_query(QUERY, json!({ "q": q }))?;
+        let data = resp.data.unwrap_or(Value::Null);
+        Ok(parse_search_suggestions_payload(&data))
+    }
+
+    /// Searches channels, matching categories, and recent videos from the top matched channels.
+    pub fn search_grouped(&self, term: &str, limit: u32) -> Result<GroupedSearchResults, TwitchError> {
+        let term = term.trim();
+        if term.is_empty() || limit == 0 {
+            return Ok(GroupedSearchResults::default());
+        }
+        let mut channels = self.search(term, limit)?;
+        let suggestions = self.search_suggestions(term).unwrap_or_default();
+
+        let mut categories: Vec<Category> = Vec::new();
+        let mut seen_slugs: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        for s in &suggestions {
+            if s.kind == SearchSuggestionKind::Channel && s.is_verified {
+                for ch in &mut channels {
+                    if ch.login == s.login {
+                        ch.partner = true;
+                    }
+                }
+            } else if s.kind == SearchSuggestionKind::Category
+                && !s.slug.is_empty()
+                && seen_slugs.insert(s.slug.clone())
+                && categories.len() < 8
+            {
+                if let Ok(cat) = self.category(&s.slug) {
+                    categories.push(cat);
+                } else {
+                    let art = s
+                        .box_art_url
+                        .as_deref()
+                        .map(|u| u.replace("{width}", "360").replace("{height}", "480"));
+                    categories.push(Category {
+                        slug: s.slug.clone(),
+                        name: s.text.clone(),
+                        viewers: 0,
+                        box_art_url: art,
+                        tags: Vec::new(),
+                    });
+                }
+            }
+        }
+
+        if categories.len() < 8
+            && let Ok(top_cats) = self.top_categories(60)
+        {
+            let term_lower = term.to_ascii_lowercase();
+            for cat in top_cats {
+                if categories.len() >= 8 {
+                    break;
+                }
+                if (cat.name.to_ascii_lowercase().contains(&term_lower)
+                    || cat.slug.contains(&term_lower))
+                    && seen_slugs.insert(cat.slug.clone())
+                {
+                    categories.push(cat);
+                }
+            }
+        }
+
+        let mut videos: Vec<SearchVideo> = Vec::new();
+        for ch in channels.iter().take(2) {
+            if videos.len() >= 6 {
+                break;
+            }
+            if let Ok(content) = self.channel_content(&ch.login) {
+                for v in content.videos.into_iter().take(3) {
+                    if videos.len() >= 6 {
+                        break;
+                    }
+                    videos.push(SearchVideo {
+                        id: v.id,
+                        title: v.title,
+                        channel_login: ch.login.clone(),
+                        channel_name: ch.display_name.clone(),
+                        game: v.game,
+                        views: v.views,
+                        duration_secs: v.length_secs,
+                        thumbnail_url: v.thumbnail_url,
+                        url: v.url,
+                    });
+                }
+            }
+        }
+
+        Ok(GroupedSearchResults {
+            channels,
+            categories,
+            videos,
+        })
     }
 
     /// Fetches playable HLS stream qualities for `login`, as the web login if there is one.
@@ -2654,6 +2827,97 @@ pub(crate) fn parse_channel_clips_payload(data: &Value) -> Vec<ChannelClip> {
     out
 }
 
+pub(crate) fn parse_search_suggestions_payload(data: &Value) -> Vec<SearchSuggestion> {
+    let Some(edges) = data
+        .get("searchSuggestions")
+        .and_then(|s| s.get("edges"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(edges.len().min(10));
+    for edge in edges {
+        let Some(node) = edge.get("node") else {
+            continue;
+        };
+        let Some(text) = node
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let content = node.get("content").filter(|c| !c.is_null());
+        let typename = content
+            .and_then(|c| c.get("__typename"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        match typename {
+            "SearchSuggestionChannel" => {
+                let Some(login) = content
+                    .and_then(|c| c.get("login"))
+                    .and_then(Value::as_str)
+                    .map(|l| l.trim().to_ascii_lowercase())
+                    .filter(|l| is_valid_channel_login(l))
+                else {
+                    continue;
+                };
+                out.push(SearchSuggestion {
+                    kind: SearchSuggestionKind::Channel,
+                    text: text.to_string(),
+                    login,
+                    slug: String::new(),
+                    is_live: content
+                        .and_then(|c| c.get("isLive"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    is_verified: content
+                        .and_then(|c| c.get("isVerified"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    box_art_url: None,
+                });
+            }
+            "SearchSuggestionCategory" => {
+                let slug = slugify_category_name(text);
+                if slug.is_empty() || !is_valid_category_slug(&slug) {
+                    continue;
+                }
+                let raw_art = content
+                    .and_then(|c| c.get("boxArtURL"))
+                    .and_then(Value::as_str)
+                    .filter(|u| u.starts_with("https://static-cdn.jtvnw.net/"))
+                    .map(str::to_string);
+                out.push(SearchSuggestion {
+                    kind: SearchSuggestionKind::Category,
+                    text: text.to_string(),
+                    login: String::new(),
+                    slug,
+                    is_live: false,
+                    is_verified: false,
+                    box_art_url: raw_art,
+                });
+            }
+            _ => {
+                out.push(SearchSuggestion {
+                    kind: SearchSuggestionKind::Query,
+                    text: text.to_string(),
+                    login: String::new(),
+                    slug: String::new(),
+                    is_live: false,
+                    is_verified: false,
+                    box_art_url: None,
+                });
+            }
+        }
+        if out.len() >= 10 {
+            break;
+        }
+    }
+    out
+}
+
 pub(crate) fn parse_user_profile_payload(data: &Value) -> Option<UserProfile> {
     let user = data.get("user").filter(|u| !u.is_null())?;
     let login = user
@@ -3207,5 +3471,40 @@ mod tests {
             Some("https://static-cdn.jtvnw.net/avatar.png")
         );
         assert!(parse_user_profile_payload(&serde_json::json!({ "user": null })).is_none());
+    }
+
+    #[test]
+    fn parses_search_suggestions_and_slugifies_categories() {
+        assert_eq!(slugify_category_name("Just Chatting"), "just-chatting");
+        assert_eq!(slugify_category_name("Counter-Strike 2"), "counter-strike-2");
+        assert_eq!(slugify_category_name("  Food & Drink! "), "food-drink");
+
+        let payload = serde_json::json!({
+            "searchSuggestions": {
+                "edges": [
+                    { "node": { "text": "VALORANT", "content": {
+                        "__typename": "SearchSuggestionCategory",
+                        "id": "516575",
+                        "boxArtURL": "https://static-cdn.jtvnw.net/ttv-boxart/516575-{width}x{height}.jpg"
+                    }}},
+                    { "node": { "text": "ExtraEmily", "content": {
+                        "__typename": "SearchSuggestionChannel",
+                        "login": "ExtraEmily",
+                        "isVerified": true,
+                        "isLive": true
+                    }}},
+                    { "node": { "text": "valheim", "content": null } }
+                ]
+            }
+        });
+        let items = parse_search_suggestions_payload(&payload);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].kind, SearchSuggestionKind::Category);
+        assert_eq!(items[0].slug, "valorant");
+        assert_eq!(items[1].kind, SearchSuggestionKind::Channel);
+        assert_eq!(items[1].login, "extraemily");
+        assert!(items[1].is_verified && items[1].is_live);
+        assert_eq!(items[2].kind, SearchSuggestionKind::Query);
+        assert_eq!(items[2].text, "valheim");
     }
 }

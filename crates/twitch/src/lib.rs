@@ -35,9 +35,10 @@ pub use chat::{
 };
 pub use client::{
     BadgeMap, Category, ChannelAbout, ChannelChatCards, ChannelClip, ChannelContent, ChannelInfo,
-    ChannelPanel, ChannelVideo, ContentLabel, EmoteMap, HostedChannel, HypeTrainCard, LiveInfo,
-    PinnedChatCard, Playback, PollCard, PollChoice, PredictionCard, PredictionOutcome, RaidCard,
-    ScheduleSegment, SocialLink, StreamCard, TwitchClient, UserProfile,
+    ChannelPanel, ChannelVideo, ContentLabel, EmoteMap, GroupedSearchResults, HostedChannel,
+    HypeTrainCard, LiveInfo, PinnedChatCard, Playback, PollCard, PollChoice, PredictionCard,
+    PredictionOutcome, RaidCard, ScheduleSegment, SearchSuggestion, SearchSuggestionKind,
+    SearchVideo, SocialLink, StreamCard, TwitchClient, UserProfile, slugify_category_name,
 };
 pub use endpoints::Endpoints;
 pub use error::TwitchError;

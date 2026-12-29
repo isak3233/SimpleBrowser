@@ -196,6 +196,27 @@ export struct ChatSuggestion {
     detail: string,
 }
 
+export struct TwitchSearchSuggestion {
+    // 0 = channel, 1 = category, 2 = query
+    kind: int,
+    text: string,
+    login: string,
+    slug: string,
+    is-live: bool,
+    is-verified: bool,
+}
+
+export struct SearchVideoItem {
+    title: string,
+    channel: string,
+    game: string,
+    meta: string,
+    duration: string,
+    url: string,
+    thumbnail: image,
+    has-thumbnail: bool,
+}
+
 export enum TwitchView {
     home,
     following,
@@ -221,6 +242,7 @@ export global TwitchShell {
     in property <[SidebarChannel]> also-watched: [];
     in property <string> also-watched-channel: "";
     in-out property <bool> nav-menu-open: false;
+    in property <[TwitchSearchSuggestion]> search-suggestions: [];
     in property <string> user-name: "";
     in property <image> user-avatar;
     in property <bool> has-user-avatar: false;
@@ -234,6 +256,8 @@ export global TwitchShell {
     callback open-all-channels();
     callback open-category(string);
     callback search(string);
+    callback search-edited(string);
+    callback clear-search-suggestions();
     callback open-channel(string);
     callback open-as-web();
     callback open-web-url(string);
@@ -455,6 +479,13 @@ export global TwitchHome {
     in-out property <int> carousel-index: 0;
     in property <[CategoryInfo]> categories: [];
     in property <CategoryInfo> category;
+    in property <bool> category-followed: false;
+    in-out property <string> browse-filter: "";
+    in-out property <int> browse-sort: 0; // 0 = most viewers, 1 = fewest viewers, 2 = A-Z
+    in-out property <string> browse-tag: "";
+    in property <[string]> browse-available-tags: [];
+    in property <[SearchVideoItem]> search-videos: [];
+    in-out property <int> search-section: 0; // 0 = Alla, 1 = Kanaler, 2 = Kategorier, 3 = Videor
     // Live channels shown on the home view before "Visa mer" (rounded up to whole rows).
     in property <int> home-stream-limit: 10;
     in property <bool> can-load-more: false;
@@ -483,6 +514,10 @@ export global TwitchHome {
     callback refresh();
     callback load-more();
     callback carousel-changed(int);
+    callback browse-filter-changed(string);
+    callback browse-sort-changed(int);
+    callback browse-tag-selected(string);
+    callback toggle-category-follow();
     // A card is (about to be) on screen: kind 0 = stream, 1 = category; columns of its grid.
     callback image-wanted(int, int, int);
     callback card-sizes-changed();

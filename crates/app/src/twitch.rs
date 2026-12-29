@@ -25,9 +25,10 @@ use sb_twitch::{
     AnnouncementColor, BadgeMap, Category, ChannelAbout, ChannelChatCards, ChannelContent,
     ChannelInfo, ChannelPoints, ChatConnection, ChatEvent, ChatMessage, ContentLabel, EmoteMap,
     FollowAge, Fragment, ImageLoader, ImageLookup, Playback, Quality, ResizeMode, RoomState,
-    StreamCard, SystemKind, TwitchClient, TwitchError, TwitchRoute, UserProfile, WebError,
-    apply_third_party, emote_large_url, emote_provider_from_url, extract_chat_link,
-    format_localized_display_name, notice_text_sv, parse_irc_event, twitch_emote_url,
+    SearchSuggestion, SearchSuggestionKind, SearchVideo, StreamCard, SystemKind, TwitchClient,
+    TwitchError, TwitchRoute, UserProfile, WebError, apply_third_party, emote_large_url,
+    emote_provider_from_url, extract_chat_link, format_localized_display_name, notice_text_sv,
+    parse_irc_event, twitch_emote_url,
 };
 use slint::{
     Color, ComponentHandle, Image, Model, ModelExt, ModelRc, Rgba8Pixel, SharedPixelBuffer,
@@ -54,8 +55,8 @@ use crate::{
     CategoryInfo, ChannelMediaItem, ChannelPanelItem, ChannelSocialLink, ChatBadge,
     ChatCardOption, ChatHeaderCard, ChatLeaderboardEntry, ChatLine, ChatSuggestion,
     ChatThreadMessage, ChatToken, ChatTokenKind, ChatUserCard, ChatViewerGroup, MainWindow,
-    QualityOption, ScheduleItem, SidebarChannel, StreamCardInfo, TwitchChannel, TwitchHome,
-    TwitchShell, TwitchStatus, TwitchView, window_ops,
+    QualityOption, ScheduleItem, SearchVideoItem, SidebarChannel, StreamCardInfo, TwitchChannel,
+    TwitchHome, TwitchSearchSuggestion, TwitchShell, TwitchStatus, TwitchView, window_ops,
 };
 
 const WORKER_STACK_SIZE: usize = 256 * 1024;
@@ -138,6 +139,16 @@ pub enum TwitchEvent {
     OpenWebUrl(String),
     ToggleNotifications,
     CarouselChanged(i32),
+    BrowseFilterChanged(String),
+    BrowseSortChanged(i32),
+    BrowseTagSelected(String),
+    ToggleCategoryFollow,
+    SearchEdited(String),
+    ClearSearchSuggestions,
+    SearchSuggestionsLoaded {
+        generation: u64,
+        items: Vec<SearchSuggestion>,
+    },
     AcknowledgeContentWarning,
     LeaveContentWarning,
     ChannelSectionChanged(i32),
@@ -319,6 +330,13 @@ impl TwitchEvent {
             | Self::OpenWebUrl(_)
             | Self::ToggleNotifications
             | Self::CarouselChanged(_)
+            | Self::BrowseFilterChanged(_)
+            | Self::BrowseSortChanged(_)
+            | Self::BrowseTagSelected(_)
+            | Self::ToggleCategoryFollow
+            | Self::SearchEdited(_)
+            | Self::ClearSearchSuggestions
+            | Self::SearchSuggestionsLoaded { .. }
             | Self::AcknowledgeContentWarning
             | Self::LeaveContentWarning
             | Self::ChannelSectionChanged(_)
@@ -649,6 +667,12 @@ struct HomeTabState {
     cards: Vec<StreamCard>,
     categories: Vec<Category>,
     category: Option<Category>,
+    displayed_streams: Vec<StreamCard>,
+    displayed_categories: Vec<Category>,
+    search_videos: Vec<SearchVideo>,
+    browse_filter: String,
+    browse_sort: i32,
+    browse_tag: String,
     /// Streams asked for.
     limit: u32,
     /// Live channels shown on the home view before "Visa mer".
@@ -673,6 +697,12 @@ impl HomeTabState {
             cards: Vec::new(),
             categories: Vec::new(),
             category: None,
+            displayed_streams: Vec::new(),
+            displayed_categories: Vec::new(),
+            search_videos: Vec::new(),
+            browse_filter: String::new(),
+            browse_sort: 0,
+            browse_tag: String::new(),
             limit: STREAMS_PER_PAGE,
             home_limit: HOME_STREAM_LIMIT,
             loaded_at: None,
@@ -692,10 +722,46 @@ impl HomeTabState {
 
     /// The cards listed in the stream model.
     fn streams(&self) -> &[StreamCard] {
-        match self.route {
-            TwitchRoute::Home => self.cards.get(1..).unwrap_or(&[]),
-            _ => &self.cards,
+        if self.has_browse_filter() {
+            &self.displayed_streams
+        } else {
+            match self.route {
+                TwitchRoute::Home => self.cards.get(1..).unwrap_or(&[]),
+                _ => &self.cards,
+            }
         }
+    }
+
+    fn visible_categories(&self) -> &[Category] {
+        if self.has_browse_filter() {
+            &self.displayed_categories
+        } else {
+            &self.categories
+        }
+    }
+
+    fn has_browse_filter(&self) -> bool {
+        matches!(
+            self.route,
+            TwitchRoute::Categories | TwitchRoute::AllChannels | TwitchRoute::Category(_)
+        ) && (!self.browse_filter.trim().is_empty()
+            || self.browse_sort != 0
+            || !self.browse_tag.is_empty())
+    }
+
+    fn rebuild_displayed(&mut self) {
+        self.displayed_streams = filter_and_sort_streams(
+            &self.cards,
+            &self.browse_filter,
+            &self.browse_tag,
+            self.browse_sort,
+        );
+        self.displayed_categories = filter_and_sort_categories(
+            &self.categories,
+            &self.browse_filter,
+            &self.browse_tag,
+            self.browse_sort,
+        );
     }
 
     fn max_streams(&self) -> u32 {
@@ -745,6 +811,7 @@ pub struct HomeData {
     streams: Option<Result<Vec<StreamCard>, TwitchError>>,
     categories: Option<Result<Vec<Category>, TwitchError>>,
     category: Option<Result<Category, TwitchError>>,
+    videos: Option<Vec<SearchVideo>>,
 }
 
 /// What a window holds for one Twitch tab, on its way to another window.
@@ -818,12 +885,18 @@ pub fn wire_ui(ui: &MainWindow, post: EventPoster) {
     on!(TwitchShell.on_open_all_channels() => E::Open(TwitchRoute::AllChannels));
     on!(TwitchShell.on_open_category(slug) => E::Open(TwitchRoute::Category(slug.into())));
     on!(TwitchShell.on_search(term) => E::HomeSearch(term.into()));
+    on!(TwitchShell.on_search_edited(term) => E::SearchEdited(term.into()));
+    on!(TwitchShell.on_clear_search_suggestions() => E::ClearSearchSuggestions);
     on!(TwitchShell.on_open_channel(login) => E::HomeOpenChannel(login.into()));
     on!(TwitchShell.on_open_as_web() => E::OpenAsWeb);
     on!(TwitchShell.on_open_web_url(url) => E::OpenWebUrl(url.into()));
     on!(TwitchHome.on_refresh() => E::HomeRefresh);
     on!(TwitchHome.on_load_more() => E::LoadMore);
     on!(TwitchHome.on_carousel_changed(idx) => E::CarouselChanged(idx));
+    on!(TwitchHome.on_browse_filter_changed(f) => E::BrowseFilterChanged(f.into()));
+    on!(TwitchHome.on_browse_sort_changed(s) => E::BrowseSortChanged(s));
+    on!(TwitchHome.on_browse_tag_selected(t) => E::BrowseTagSelected(t.into()));
+    on!(TwitchHome.on_toggle_category_follow() => E::ToggleCategoryFollow);
     on!(TwitchHome.on_image_wanted(kind, index, columns) => E::ImageWanted { kind, index, columns });
     on!(TwitchHome.on_card_sizes_changed() => E::CardSizesChanged);
     on!(TwitchHome.on_mini_layout_changed() => E::MiniLayoutChanged);
@@ -1002,6 +1075,7 @@ pub struct TwitchController {
     known_partners: RefCell<HashMap<String, bool>>,
     partners_in_flight: Cell<bool>,
     carousel_index: Cell<i32>,
+    search_suggest_gen: Cell<u64>,
     /// Tells the browse page that its lists show something else.
     image_session: Cell<i32>,
     chat_revision: Cell<i32>,
@@ -1083,6 +1157,7 @@ impl TwitchController {
             known_partners: RefCell::new(HashMap::new()),
             partners_in_flight: Cell::new(false),
             carousel_index: Cell::new(0),
+            search_suggest_gen: Cell::new(0),
             image_session: Cell::new(0),
             chat_revision: Cell::new(0),
             chat_session: Cell::new(0),
@@ -2021,6 +2096,83 @@ impl TwitchController {
                 }
                 Vec::new()
             }
+            TwitchEvent::BrowseFilterChanged(filter) => {
+                if let Some(tab_id) = self.active_tab_id.get() {
+                    if let Some(home) = self.homes.borrow_mut().get_mut(&tab_id) {
+                        home.browse_filter = filter;
+                        home.rebuild_displayed();
+                        home.wanted_streams.clear();
+                        home.wanted_categories.clear();
+                    }
+                    self.sync_active_home_ui(tab_id, true);
+                }
+                Vec::new()
+            }
+            TwitchEvent::BrowseSortChanged(sort) => {
+                if let Some(tab_id) = self.active_tab_id.get() {
+                    if let Some(home) = self.homes.borrow_mut().get_mut(&tab_id) {
+                        home.browse_sort = sort.clamp(0, 2);
+                        home.rebuild_displayed();
+                        home.wanted_streams.clear();
+                        home.wanted_categories.clear();
+                    }
+                    self.sync_active_home_ui(tab_id, true);
+                }
+                Vec::new()
+            }
+            TwitchEvent::BrowseTagSelected(tag) => {
+                if let Some(tab_id) = self.active_tab_id.get() {
+                    if let Some(home) = self.homes.borrow_mut().get_mut(&tab_id) {
+                        home.browse_tag = tag;
+                        home.rebuild_displayed();
+                        home.wanted_streams.clear();
+                        home.wanted_categories.clear();
+                    }
+                    self.sync_active_home_ui(tab_id, true);
+                }
+                Vec::new()
+            }
+            TwitchEvent::ToggleCategoryFollow => {
+                self.handle_toggle_category_follow();
+                Vec::new()
+            }
+            TwitchEvent::SearchEdited(term) => {
+                self.handle_search_edited(term);
+                Vec::new()
+            }
+            TwitchEvent::ClearSearchSuggestions => {
+                self.search_suggest_gen
+                    .set(self.search_suggest_gen.get().wrapping_add(1));
+                if let Some(ui) = self.ui.upgrade() {
+                    ui.global::<TwitchShell>()
+                        .set_search_suggestions(ModelRc::default());
+                }
+                Vec::new()
+            }
+            TwitchEvent::SearchSuggestionsLoaded { generation, items } => {
+                if self.search_suggest_gen.get() == generation
+                    && let Some(ui) = self.ui.upgrade()
+                {
+                    let rows: Vec<TwitchSearchSuggestion> = items
+                        .into_iter()
+                        .map(|s| TwitchSearchSuggestion {
+                            kind: match s.kind {
+                                SearchSuggestionKind::Channel => 0,
+                                SearchSuggestionKind::Category => 1,
+                                SearchSuggestionKind::Query => 2,
+                            },
+                            text: SharedString::from(s.text.as_str()),
+                            login: SharedString::from(s.login.as_str()),
+                            slug: SharedString::from(s.slug.as_str()),
+                            is_live: s.is_live,
+                            is_verified: s.is_verified,
+                        })
+                        .collect();
+                    ui.global::<TwitchShell>()
+                        .set_search_suggestions(ModelRc::from(Rc::new(VecModel::from(rows))));
+                }
+                Vec::new()
+            }
             TwitchEvent::AcknowledgeContentWarning => {
                 if let Some(tab_id) = self.active_tab_id.get() {
                     let resume_player = {
@@ -2296,6 +2448,12 @@ impl TwitchController {
                 Vec::new()
             }
             TwitchEvent::HomeSearch(query) => {
+                self.search_suggest_gen
+                    .set(self.search_suggest_gen.get().wrapping_add(1));
+                if let Some(ui) = self.ui.upgrade() {
+                    ui.global::<TwitchShell>()
+                        .set_search_suggestions(ModelRc::default());
+                }
                 // An emptied search box (the X button) stays on the page.
                 if query.trim().is_empty() {
                     Vec::new()
@@ -4148,6 +4306,10 @@ impl TwitchController {
                 Some(Err(err)) => error = Some(err),
                 None => {}
             }
+            if let Some(videos) = data.videos {
+                home.search_videos = videos;
+            }
+            home.rebuild_displayed();
             home.message = match error {
                 Some(TwitchError::NotFound) => "Kategorin finns inte.".to_string(),
                 Some(err) => err.user_message_sv(),
@@ -4449,6 +4611,63 @@ impl TwitchController {
         }
     }
 
+    fn handle_toggle_category_follow(&self) {
+        let Some(tab_id) = self.active_tab_id.get() else {
+            return;
+        };
+        let slug = self
+            .homes
+            .borrow()
+            .get(&tab_id)
+            .and_then(|h| match &h.route {
+                TwitchRoute::Category(s) => Some(s.to_ascii_lowercase()),
+                _ => h.category.as_ref().map(|c| c.slug.to_ascii_lowercase()),
+            });
+        let Some(slug) = slug else {
+            return;
+        };
+        let mut followed = false;
+        if let Some(s) = self.settings.borrow_mut().as_mut() {
+            if let Some(pos) = s.followed_categories.iter().position(|x| x == &slug) {
+                s.followed_categories.remove(pos);
+                followed = false;
+            } else {
+                s.followed_categories.push(slug);
+                followed = true;
+            }
+            s.sanitize();
+        }
+        self.settings_dirty.set(true);
+        self.flush_settings_now();
+        if let Some(ui) = self.ui.upgrade() {
+            ui.global::<TwitchHome>().set_category_followed(followed);
+        }
+    }
+
+    fn handle_search_edited(&self, raw: String) {
+        let next_gen = self.search_suggest_gen.get().wrapping_add(1);
+        self.search_suggest_gen.set(next_gen);
+        let q = raw.trim().to_string();
+        if q.chars().count() < 2 {
+            if let Some(ui) = self.ui.upgrade() {
+                ui.global::<TwitchShell>()
+                    .set_search_suggestions(ModelRc::default());
+            }
+            return;
+        }
+        let Some(client) = self.client.borrow().clone() else {
+            return;
+        };
+        let bg = self.bg_sender();
+        Self::spawn_worker("sb-twitch-suggest", move || {
+            let items = client.search_suggestions(&q).unwrap_or_default();
+            bg(TwitchEvent::SearchSuggestionsLoaded {
+                generation: next_gen,
+                items,
+            });
+        });
+    }
+
     fn handle_toggle_notifications(&self) {
         let Some(tab_id) = self.active_tab_id.get() else {
             return;
@@ -4596,7 +4815,7 @@ impl TwitchController {
                 .homes
                 .borrow()
                 .get(&tab_id)
-                .and_then(|h| h.categories.get(index).cloned())
+                .and_then(|h| h.visible_categories().get(index).cloned())
             else {
                 return;
             };
@@ -5119,20 +5338,23 @@ impl TwitchController {
                 .iter()
                 .copied()
                 .filter(|&i| {
-                    home.categories
+                    home.visible_categories()
                         .get(i)
                         .is_some_and(|c| ready(&c.box_art_url))
                 })
                 .collect();
-            let header = (home.route == TwitchRoute::Home
-                && home.cards.iter().take(5).any(|c| {
-                    ready(&c.thumbnail_url)
-                        || ready(&c.avatar_url)
-                        || c.thumbnail_url.as_deref().is_some_and(|u| {
-                            let hi = featured_thumb_url(u, 854);
-                            ready_urls.contains(hi.as_ref())
-                        })
-                }))
+            let videos_ready = matches!(home.route, TwitchRoute::Search(_))
+                && home.search_videos.iter().any(|v| ready(&v.thumbnail_url));
+            let header = videos_ready
+                || (home.route == TwitchRoute::Home
+                    && home.cards.iter().take(5).any(|c| {
+                        ready(&c.thumbnail_url)
+                            || ready(&c.avatar_url)
+                            || c.thumbnail_url.as_deref().is_some_and(|u| {
+                                let hi = featured_thumb_url(u, 854);
+                                ready_urls.contains(hi.as_ref())
+                            })
+                    }))
                 || home
                     .category
                     .as_ref()
@@ -5824,7 +6046,21 @@ impl TwitchController {
                     _ => "",
                 };
                 ui.global::<TwitchShell>().set_query(query.into());
+                th.set_search_section(0);
             }
+            th.set_browse_filter(SharedString::from(home.browse_filter.as_str()));
+            th.set_browse_sort(home.browse_sort);
+            th.set_browse_tag(SharedString::from(home.browse_tag.as_str()));
+            let avail_tags = match home.route {
+                TwitchRoute::Categories => {
+                    collect_top_tags(home.categories.iter().flat_map(|c| c.tags.iter()))
+                }
+                TwitchRoute::AllChannels | TwitchRoute::Category(_) => {
+                    collect_top_tags(home.cards.iter().flat_map(|c| c.tags.iter()))
+                }
+                _ => Vec::new(),
+            };
+            th.set_browse_available_tags(tag_model(&avail_tags));
             let streams: Vec<(StreamCard, bool)> = home
                 .streams()
                 .iter()
@@ -5832,7 +6068,7 @@ impl TwitchController {
                 .map(|(i, c)| (c.clone(), home.wanted_streams.contains(&i)))
                 .collect();
             let categories: Vec<(Category, bool)> = home
-                .categories
+                .visible_categories()
                 .iter()
                 .enumerate()
                 .map(|(i, c)| (c.clone(), home.wanted_categories.contains(&i)))
@@ -5922,11 +6158,66 @@ impl TwitchController {
                 .map(|c| self.build_card(&c, Some((thumb, avatar)), true))
                 .unwrap_or_default(),
         );
+        let cat_slug = category.as_ref().map(|c| c.slug.to_ascii_lowercase());
+        let cat_followed = cat_slug.as_deref().is_some_and(|slug| {
+            self.current_settings()
+                .followed_categories
+                .iter()
+                .any(|x| x == slug)
+        });
+        th.set_category_followed(cat_followed);
         th.set_category(
             category
                 .map(|c| self.build_category_hero_info(&c))
                 .unwrap_or_default(),
         );
+        let search_videos: Vec<SearchVideoItem> = self
+            .homes
+            .borrow()
+            .get(&tab_id)
+            .filter(|h| matches!(h.route, TwitchRoute::Search(_)))
+            .map(|h| {
+                let thumb_sz = self.physical_size(CARD_THUMB);
+                h.search_videos
+                    .iter()
+                    .map(|v| {
+                        let (thumbnail, has_thumbnail) = self.image_or_blank_mode(
+                            v.thumbnail_url.as_deref(),
+                            thumb_sz,
+                            ResizeMode::Cover,
+                        );
+                        let duration = if v.duration_secs > 0 {
+                            let h = v.duration_secs / 3600;
+                            let m = (v.duration_secs % 3600) / 60;
+                            let s = v.duration_secs % 60;
+                            if h > 0 {
+                                format!("{h}:{m:02}:{s:02}")
+                            } else {
+                                format!("{m}:{s:02}")
+                            }
+                        } else {
+                            String::new()
+                        };
+                        let meta = if v.views > 0 {
+                            format!("{} visningar", format_short_sv(v.views))
+                        } else {
+                            String::new()
+                        };
+                        SearchVideoItem {
+                            title: SharedString::from(v.title.as_str()),
+                            channel: SharedString::from(v.channel_name.as_str()),
+                            game: SharedString::from(localize_category_sv(v.game.as_str())),
+                            meta: SharedString::from(meta.as_str()),
+                            duration: SharedString::from(duration.as_str()),
+                            url: SharedString::from(v.url.as_str()),
+                            thumbnail,
+                            has_thumbnail,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        th.set_search_videos(ModelRc::from(Rc::new(VecModel::from(search_videos))));
     }
 
     fn build_stream_card_info(&self, card: &StreamCard, with_images: bool) -> StreamCardInfo {
@@ -7401,10 +7692,105 @@ fn fetch_home(client: &TwitchClient, route: &TwitchRoute, limit: u32) -> HomeDat
             data.streams = Some(client.category_streams(slug, limit));
             data.category = category.ok().and_then(|t| t.join().ok());
         }),
-        TwitchRoute::Search(term) => data.streams = Some(client.search(term, limit)),
+        TwitchRoute::Search(term) => match client.search_grouped(term, limit) {
+            Ok(grouped) => {
+                data.streams = Some(Ok(grouped.channels));
+                data.categories = Some(Ok(grouped.categories));
+                data.videos = Some(grouped.videos);
+            }
+            Err(err) => {
+                data.streams = Some(Err(err));
+            }
+        },
         TwitchRoute::Following | TwitchRoute::Channel(_) => {}
     }
     data
+}
+
+fn filter_and_sort_streams(
+    cards: &[StreamCard],
+    filter: &str,
+    tag: &str,
+    sort: i32,
+) -> Vec<StreamCard> {
+    let q = filter.trim().to_ascii_lowercase();
+    let tag_lower = tag.trim().to_ascii_lowercase();
+    let mut out: Vec<StreamCard> = cards
+        .iter()
+        .filter(|c| {
+            let matches_q = q.is_empty()
+                || c.title.to_ascii_lowercase().contains(&q)
+                || c.display_name.to_ascii_lowercase().contains(&q)
+                || c.login.to_ascii_lowercase().contains(&q)
+                || c.game.to_ascii_lowercase().contains(&q)
+                || localize_category_sv(&c.game).to_ascii_lowercase().contains(&q)
+                || c.tags.iter().any(|t| t.to_ascii_lowercase().contains(&q));
+            let matches_tag = tag_lower.is_empty()
+                || c.tags.iter().any(|t| t.to_ascii_lowercase() == tag_lower);
+            matches_q && matches_tag
+        })
+        .cloned()
+        .collect();
+    match sort {
+        1 => out.sort_by_key(|c| c.viewers),
+        2 => out.sort_by(|a, b| {
+            a.display_name
+                .to_ascii_lowercase()
+                .cmp(&b.display_name.to_ascii_lowercase())
+        }),
+        _ => out.sort_by_key(|a| std::cmp::Reverse(a.viewers)),
+    }
+    out
+}
+
+fn filter_and_sort_categories(
+    categories: &[Category],
+    filter: &str,
+    tag: &str,
+    sort: i32,
+) -> Vec<Category> {
+    let q = filter.trim().to_ascii_lowercase();
+    let tag_lower = tag.trim().to_ascii_lowercase();
+    let mut out: Vec<Category> = categories
+        .iter()
+        .filter(|c| {
+            let matches_q = q.is_empty()
+                || c.name.to_ascii_lowercase().contains(&q)
+                || localize_category_sv(&c.name).to_ascii_lowercase().contains(&q)
+                || c.slug.contains(&q)
+                || c.tags.iter().any(|t| t.to_ascii_lowercase().contains(&q));
+            let matches_tag = tag_lower.is_empty()
+                || c.tags.iter().any(|t| t.to_ascii_lowercase() == tag_lower);
+            matches_q && matches_tag
+        })
+        .cloned()
+        .collect();
+    match sort {
+        1 => out.sort_by_key(|c| c.viewers),
+        2 => out.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        }),
+        _ => out.sort_by_key(|a| std::cmp::Reverse(a.viewers)),
+    }
+    out
+}
+
+fn collect_top_tags<'a>(tags: impl Iterator<Item = &'a String>) -> Vec<String> {
+    let mut counts: HashMap<String, (usize, String)> = HashMap::new();
+    for t in tags {
+        let trimmed = t.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        let entry = counts.entry(key).or_insert_with(|| (0, trimmed.to_string()));
+        entry.0 += 1;
+    }
+    let mut ranked: Vec<(usize, String)> = counts.into_values().collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    ranked.into_iter().take(10).map(|(_, t)| t).collect()
 }
 
 /// Whether a message has anything to show after the name.
@@ -8747,5 +9133,72 @@ mod tests {
         assert_eq!(col.len(), 1);
         assert_eq!(col[0].insert.as_str(), "Kappa ");
         assert_eq!(apply_suggestion_to_input(":ka", "Kappa "), "Kappa ");
+    }
+
+    #[test]
+    fn filters_and_sorts_browse_lists_and_collects_tags() {
+        let c1 = Category {
+            slug: "just-chatting".into(),
+            name: "Just Chatting".into(),
+            viewers: 500,
+            box_art_url: None,
+            tags: vec!["IRL".into(), "Svenska".into()],
+        };
+        let c2 = Category {
+            slug: "chess".into(),
+            name: "Chess".into(),
+            viewers: 100,
+            box_art_url: None,
+            tags: vec!["Strategy".into(), "Svenska".into()],
+        };
+        let cats = vec![c1, c2];
+        assert_eq!(
+            filter_and_sort_categories(&cats, "bara chatta", "", 0)[0].slug,
+            "just-chatting"
+        );
+        assert_eq!(
+            filter_and_sort_categories(&cats, "", "svenska", 1)[0].slug,
+            "chess"
+        );
+        assert_eq!(
+            filter_and_sort_categories(&cats, "", "", 2)[0].slug,
+            "chess"
+        );
+        let top = collect_top_tags(cats.iter().flat_map(|c| c.tags.iter()));
+        assert_eq!(top[0], "Svenska");
+
+        let s1 = StreamCard {
+            login: "b".into(),
+            display_name: "Beta".into(),
+            title: "Play".into(),
+            game: "Chess".into(),
+            game_slug: "chess".into(),
+            viewers: 20,
+            live: true,
+            started_at: String::new(),
+            tags: vec!["Svenska".into()],
+            thumbnail_url: None,
+            avatar_url: None,
+            partner: false,
+        };
+        let s2 = StreamCard {
+            login: "a".into(),
+            display_name: "Alpha".into(),
+            title: "Chat".into(),
+            game: "Just Chatting".into(),
+            game_slug: "just-chatting".into(),
+            viewers: 80,
+            live: true,
+            started_at: String::new(),
+            tags: vec!["IRL".into()],
+            thumbnail_url: None,
+            avatar_url: None,
+            partner: false,
+        };
+        let streams = vec![s1, s2];
+        assert_eq!(filter_and_sort_streams(&streams, "", "", 0)[0].login, "a");
+        assert_eq!(filter_and_sort_streams(&streams, "", "", 1)[0].login, "b");
+        assert_eq!(filter_and_sort_streams(&streams, "", "svenska", 0).len(), 1);
+        assert_eq!(filter_and_sort_streams(&streams, "bara chatta", "", 0)[0].login, "a");
     }
 }

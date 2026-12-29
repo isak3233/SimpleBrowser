@@ -57,6 +57,7 @@ pub struct TwitchSettings {
     pub chat_filter_words: String,
     pub frequent_emotes: Vec<String>,
     pub muted_notifications: Vec<String>,
+    pub followed_categories: Vec<String>,
 }
 
 fn read_device_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
@@ -83,6 +84,7 @@ impl Default for TwitchSettings {
             chat_filter_words: String::new(),
             frequent_emotes: Vec::new(),
             muted_notifications: Vec::new(),
+            followed_categories: Vec::new(),
         }
     }
 }
@@ -143,6 +145,20 @@ impl TwitchSettings {
             }
         }
         self.muted_notifications = muted;
+        let mut fc = Vec::with_capacity(self.followed_categories.len().min(200));
+        for slug in &self.followed_categories {
+            let norm = slug.trim().to_ascii_lowercase();
+            if !norm.is_empty()
+                && norm
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                && !fc.iter().any(|x: &String| x == &norm)
+                && fc.len() < 200
+            {
+                fc.push(norm);
+            }
+        }
+        self.followed_categories = fc;
     }
 
     /// Atomically writes settings JSON via a temporary file in the same directory.
@@ -954,6 +970,7 @@ mod tests {
             chat_filter_words: "spam,bad".into(),
             frequent_emotes: vec!["KEKW".into(), "Kappa".into()],
             muted_notifications: vec!["alice".into()],
+            followed_categories: vec!["just-chatting".into()],
         };
         custom.save_atomic(&path).unwrap();
         assert!(TwitchSettings::load(&path) == custom);
