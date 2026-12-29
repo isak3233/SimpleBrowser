@@ -396,6 +396,7 @@ export component PopupWindow inherits Window {
     callback menu-zoom-in();
     callback menu-print();
     callback menu-downloads();
+    callback menu-extensions();
     callback menu-settings();
     callback menu-exit();
     callback menu-restart();
@@ -583,6 +584,13 @@ export component PopupWindow inherits Window {
                 icon: @image-url("icons/download.svg");
                 destination: "simple://nedladdningar";
                 clicked => { root.menu-downloads(); }
+            }
+
+            MenuItemRow {
+                label: "Tillägg";
+                icon: @image-url("icons/extension.svg");
+                destination: "simple://tillagg";
+                clicked => { root.menu-extensions(); }
             }
 
             MenuItemRow {

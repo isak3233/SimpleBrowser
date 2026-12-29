@@ -20,6 +20,7 @@ pub enum TabKind {
     Bookmarks,
     Settings,
     Downloads,
+    Extensions,
 }
 
 impl TabKind {
@@ -35,6 +36,7 @@ impl TabKind {
             Self::Bookmarks => "bookmarks",
             Self::Settings => "settings",
             Self::Downloads => "downloads",
+            Self::Extensions => "extensions",
         }
     }
 

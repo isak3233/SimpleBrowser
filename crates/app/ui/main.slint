@@ -1,7 +1,7 @@
 export { NativeLinks } from "native_link.slint";
 import { Theme, TabInfo, PageKind } from "theme.slint";
 import { TabStrip } from "tab_strip.slint";
-import { Toolbar } from "toolbar.slint";
+import { Toolbar, ToolbarExtensionItem } from "toolbar.slint";
 import { NewTabPage } from "new_tab_page.slint";
 import { ErrorPage } from "error_page.slint";
 import {
@@ -57,6 +57,10 @@ import {
     DownloadRow,
     DownloadRowState,
 } from "downloads_page.slint";
+import {
+    ExtensionsPage,
+    ExtensionRow,
+} from "extensions_page.slint";
 
 export {
     TabInfo,
@@ -93,6 +97,8 @@ export {
     UpdateView,
     DownloadRow,
     DownloadRowState,
+    ExtensionRow,
+    ToolbarExtensionItem,
 }
 
 export component MainWindow inherits Window {
@@ -196,6 +202,12 @@ export component MainWindow inherits Window {
     in property <int> downloads-active-count: 0;
     in property <string> downloads-dir-display: "";
     in property <string> downloads-status-message: "";
+    in property <[ExtensionRow]> extension-rows: [];
+    in property <[ToolbarExtensionItem]> toolbar-extensions: [];
+    in property <bool> extensions-enabled: false;
+    in property <bool> extensions-active-in-session: false;
+    in property <bool> extensions-restart-required: false;
+    in property <string> extensions-status-message: "";
     in property <SettingsData> settings-data;
     in property <[string]> adblock-paused-sites: [];
     in property <bool> settings-read-only: false;
@@ -247,6 +259,15 @@ export component MainWindow inherits Window {
     callback download-remove(int);
     callback downloads-clear-finished();
     callback downloads-open-folder();
+    callback extension-toolbar-clicked(string, length, length);
+    callback extensions-set-enabled(bool);
+    callback extensions-pick-and-add();
+    callback extensions-refresh();
+    callback extension-toggle-enabled(string, bool);
+    callback extension-toggle-pinned(string, bool);
+    callback extension-remove(string);
+    callback extension-open-popup(string);
+    callback extension-open-options(string);
     callback confirm-close-with-downloads();
     callback cancel-close-with-downloads();
     callback settings-set-search-engine(string);
@@ -340,6 +361,7 @@ export component MainWindow inherits Window {
             suggestions-open: root.suggestions-open;
             downloads-active: root.downloads-active;
             downloads-progress: root.downloads-progress;
+            extension-buttons: root.toolbar-extensions;
 
             navigate(raw) => { root.navigate(raw); }
             address-edited(txt) => { root.address-edited(txt); }
@@ -356,6 +378,7 @@ export component MainWindow inherits Window {
             toggle-adblock-site => { root.toggle-adblock-site(); }
             toggle-bookmark => { root.toggle-bookmark(); }
             toggle-menu => { root.toggle-menu(); }
+            extension-button-clicked(id, x, y) => { root.extension-toolbar-clicked(id, x, y); }
         }
 
         if !root.fullscreen && root.bookmark-bar-visible : BookmarkBar {
@@ -572,6 +595,24 @@ export component MainWindow inherits Window {
                 remove-download(id) => { root.download-remove(id); }
                 clear-finished => { root.downloads-clear-finished(); }
                 open-download-folder => { root.downloads-open-folder(); }
+            }
+
+            if root.page-kind == PageKind.extensions : ExtensionsPage {
+                width: parent.width;
+                height: parent.height;
+                rows: root.extension-rows;
+                extensions-enabled: root.extensions-enabled;
+                active-in-session: root.extensions-active-in-session;
+                restart-required: root.extensions-restart-required;
+                status-message: root.extensions-status-message;
+                set-extensions-enabled(v) => { root.extensions-set-enabled(v); }
+                pick-and-add => { root.extensions-pick-and-add(); }
+                refresh-list => { root.extensions-refresh(); }
+                toggle-enabled(id, v) => { root.extension-toggle-enabled(id, v); }
+                toggle-pinned(id, v) => { root.extension-toggle-pinned(id, v); }
+                remove-extension(id) => { root.extension-remove(id); }
+                open-popup(id) => { root.extension-open-popup(id); }
+                open-options(id) => { root.extension-open-options(id); }
             }
         }
     }

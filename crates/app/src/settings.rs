@@ -165,6 +165,8 @@ pub struct Settings {
     pub suspend_after_minutes: u32,
     /// Default web page zoom percentage (25..=500).
     pub default_zoom_percent: i32,
+    /// Enable unpacked WebView2 browser extensions (off by default = zero overhead).
+    pub extensions_enabled: bool,
 }
 
 impl Default for Settings {
@@ -185,6 +187,7 @@ impl Default for Settings {
             twitch_block_ads: true,
             suspend_after_minutes: 5,
             default_zoom_percent: 100,
+            extensions_enabled: false,
         }
     }
 }
@@ -294,6 +297,10 @@ impl Settings {
         map.insert(
             "default_zoom_percent".to_string(),
             Value::from(self.default_zoom_percent),
+        );
+        map.insert(
+            "extensions_enabled".to_string(),
+            Value::Bool(self.extensions_enabled),
         );
         Value::Object(map)
     }
@@ -533,6 +540,9 @@ pub fn parse_settings_json(raw: &str) -> Settings {
         && (25..=500).contains(&n)
     {
         out.default_zoom_percent = n as i32;
+    }
+    if let Some(b) = map.get("extensions_enabled").and_then(Value::as_bool) {
+        out.extensions_enabled = b;
     }
 
     out
@@ -912,7 +922,10 @@ mod tests {
             twitch_block_ads: false,
             suspend_after_minutes: 15,
             default_zoom_percent: 125,
+            extensions_enabled: true,
         };
+
+        assert!(!Settings::default().extensions_enabled);
 
         writer.save(&s);
         writer.flush();

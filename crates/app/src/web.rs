@@ -52,15 +52,16 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_SERVICE_WORKER,
     COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_SHARED_WORKER, ICoreWebView2, ICoreWebView2_2,
     ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8, ICoreWebView2_13, ICoreWebView2_15,
-    ICoreWebView2_16, ICoreWebView2_22, ICoreWebView2_28, ICoreWebView2Controller,
-    ICoreWebView2Deferral, ICoreWebView2DownloadOperation, ICoreWebView2DownloadStartingEventArgs,
-    ICoreWebView2Environment, ICoreWebView2Environment15, ICoreWebView2Frame2,
-    ICoreWebView2HttpRequestHeaders, ICoreWebView2NavigationCompletedEventArgs2,
-    ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2Profile2,
-    ICoreWebView2WebResourceRequestedEventArgs2,
+    ICoreWebView2_16, ICoreWebView2_22, ICoreWebView2_28, ICoreWebView2BrowserExtension,
+    ICoreWebView2Controller, ICoreWebView2Deferral, ICoreWebView2DownloadOperation,
+    ICoreWebView2DownloadStartingEventArgs, ICoreWebView2Environment, ICoreWebView2Environment15,
+    ICoreWebView2Frame2, ICoreWebView2HttpRequestHeaders,
+    ICoreWebView2NavigationCompletedEventArgs2, ICoreWebView2NewWindowRequestedEventArgs,
+    ICoreWebView2Profile2, ICoreWebView2Profile7, ICoreWebView2WebResourceRequestedEventArgs2,
 };
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
+    BrowserExtensionEnableCompletedHandler, BrowserExtensionRemoveCompletedHandler,
     BytesReceivedChangedEventHandler,
     ClearBrowsingDataCompletedHandler, ContainsFullScreenElementChangedEventHandler,
     ContentLoadingEventHandler, DOMContentLoadedEventHandler,
@@ -70,9 +71,11 @@ use webview2_com::{
     FrameCreatedEventHandler, FrameNavigationStartingEventHandler, GetFaviconCompletedHandler,
     HistoryChangedEventHandler, IsDocumentPlayingAudioChangedEventHandler,
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
-    StateChangedEventHandler, TrySuspendCompletedHandler, WebResourceRequestedEventHandler,
-    WindowCloseRequestedEventHandler, ZoomFactorChangedEventHandler, take_pwstr,
+    NewWindowRequestedEventHandler, ProcessFailedEventHandler,
+    ProfileAddBrowserExtensionCompletedHandler, ProfileGetBrowserExtensionsCompletedHandler,
+    SourceChangedEventHandler, StateChangedEventHandler, TrySuspendCompletedHandler,
+    WebResourceRequestedEventHandler, WindowCloseRequestedEventHandler,
+    ZoomFactorChangedEventHandler, take_pwstr,
 };
 use windows::Win32::System::Com::IStream;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
@@ -414,7 +417,7 @@ impl PhysicalBounds {
     }
 }
 
-struct ParentHwndHandle(isize);
+pub(crate) struct ParentHwndHandle(pub(crate) isize);
 
 impl HasWindowHandle for ParentHwndHandle {
     fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
@@ -727,6 +730,8 @@ pub struct WebTabCreateParams {
     pub tab_id: i32,
     pub parent_hwnd: isize,
     pub shared_env: Option<ICoreWebView2Environment>,
+    /// Applied only when `shared_env` is `None` (WebView2 locks this per userDataFolder).
+    pub extensions_enabled: bool,
     pub bounds: PhysicalBounds,
     pub visible: bool,
     pub focused: bool,
@@ -853,6 +858,8 @@ impl WebTab {
 
         if let Some(env) = params.shared_env {
             builder = builder.with_environment(env);
+        } else {
+            builder = builder.with_browser_extensions_enabled(params.extensions_enabled);
         }
 
         let parent = ParentHwndHandle(params.parent_hwnd);
@@ -2050,6 +2057,234 @@ impl WebTab {
 
         Ok(())
     }
+}
+
+// ---------------------------------------------------------------------------
+// WebView2 Browser Extensions (`ICoreWebView2Profile7`)
+// ---------------------------------------------------------------------------
+
+/// Live extension metadata returned by WebView2's `ICoreWebView2Profile7`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebViewExtensionInfo {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+}
+
+fn read_extension_info(ext: &ICoreWebView2BrowserExtension) -> Result<WebViewExtensionInfo, String> {
+    unsafe {
+        let mut id_pw = PWSTR::null();
+        ext.Id(&mut id_pw)
+            .map_err(|e| format!("Kunde inte läsa tilläggets ID: {e}"))?;
+        let id = take_pwstr(id_pw);
+
+        let mut name_pw = PWSTR::null();
+        ext.Name(&mut name_pw)
+            .map_err(|e| format!("Kunde inte läsa tilläggets namn: {e}"))?;
+        let name = take_pwstr(name_pw);
+
+        let mut enabled = BOOL::from(false);
+        ext.IsEnabled(&mut enabled)
+            .map_err(|e| format!("Kunde inte läsa tilläggets status: {e}"))?;
+
+        Ok(WebViewExtensionInfo {
+            id,
+            name,
+            enabled: enabled.as_bool(),
+        })
+    }
+}
+
+fn profile7(core: &ICoreWebView2) -> Result<ICoreWebView2Profile7, String> {
+    let core13: ICoreWebView2_13 = core
+        .cast()
+        .map_err(|e| format!("ICoreWebView2_13 saknas: {e}"))?;
+    let profile = unsafe { core13.Profile() }
+        .map_err(|e| format!("Kunde inte hämta WebView2-profil: {e}"))?;
+    profile
+        .cast()
+        .map_err(|e| format!("ICoreWebView2Profile7 saknas (tillägg stöds ej av runtime): {e}"))
+}
+
+pub fn get_browser_extensions(
+    core: &ICoreWebView2,
+    on_done: Box<dyn FnOnce(Result<Vec<WebViewExtensionInfo>, String>)>,
+) {
+    let profile = match profile7(core) {
+        Ok(p) => p,
+        Err(e) => {
+            on_done(Err(e));
+            return;
+        }
+    };
+    let on_done = Rc::new(RefCell::new(Some(on_done)));
+    let on_done_cb = Rc::clone(&on_done);
+    let handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |hr, list| {
+        let Some(cb) = on_done_cb.borrow_mut().take() else {
+            return Ok(());
+        };
+        let res = (|| -> Result<Vec<WebViewExtensionInfo>, String> {
+            hr.map_err(|e| format!("Kunde inte hämta tillägg: {e}"))?;
+            let Some(list) = list else {
+                return Ok(Vec::new());
+            };
+            let mut count = 0u32;
+            unsafe { list.Count(&mut count) }
+                .map_err(|e| format!("Kunde inte läsa antal tillägg: {e}"))?;
+            let mut out = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let ext = unsafe { list.GetValueAtIndex(i) }
+                    .map_err(|e| format!("Kunde inte läsa tillägg {i}: {e}"))?;
+                out.push(read_extension_info(&ext)?);
+            }
+            Ok(out)
+        })();
+        cb(res);
+        Ok(())
+    }));
+    if let Err(e) = unsafe { profile.GetBrowserExtensions(&handler) }
+        && let Some(cb) = on_done.borrow_mut().take()
+    {
+        cb(Err(format!("GetBrowserExtensions misslyckades: {e}")));
+    }
+}
+
+pub fn add_browser_extension(
+    core: &ICoreWebView2,
+    folder_path: &std::path::Path,
+    on_done: Box<dyn FnOnce(Result<WebViewExtensionInfo, String>)>,
+) {
+    let profile = match profile7(core) {
+        Ok(p) => p,
+        Err(e) => {
+            on_done(Err(e));
+            return;
+        }
+    };
+    let folder_h = HSTRING::from(folder_path.as_os_str());
+    let on_done = Rc::new(RefCell::new(Some(on_done)));
+    let on_done_cb = Rc::clone(&on_done);
+    let handler = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |hr, ext| {
+        let Some(cb) = on_done_cb.borrow_mut().take() else {
+            return Ok(());
+        };
+        let res = (|| -> Result<WebViewExtensionInfo, String> {
+            hr.map_err(|e| format!("Kunde inte lägga till tillägg: {e}"))?;
+            let ext = ext.ok_or_else(|| "WebView2 returnerade inget tillägg.".to_string())?;
+            read_extension_info(&ext)
+        })();
+        cb(res);
+        Ok(())
+    }));
+    if let Err(e) = unsafe { profile.AddBrowserExtension(&folder_h, &handler) }
+        && let Some(cb) = on_done.borrow_mut().take()
+    {
+        cb(Err(format!("AddBrowserExtension misslyckades: {e}")));
+    }
+}
+
+fn find_browser_extension(
+    core: &ICoreWebView2,
+    target_id: &str,
+    on_found: Box<dyn FnOnce(Result<ICoreWebView2BrowserExtension, String>)>,
+) {
+    let profile = match profile7(core) {
+        Ok(p) => p,
+        Err(e) => {
+            on_found(Err(e));
+            return;
+        }
+    };
+    let target_id = target_id.to_string();
+    let on_found = Rc::new(RefCell::new(Some(on_found)));
+    let on_found_cb = Rc::clone(&on_found);
+    let handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |hr, list| {
+        let Some(cb) = on_found_cb.borrow_mut().take() else {
+            return Ok(());
+        };
+        let res = (|| -> Result<ICoreWebView2BrowserExtension, String> {
+            hr.map_err(|e| format!("Kunde inte hämta tillägg: {e}"))?;
+            let list = list.ok_or_else(|| "Tilläggslistan saknas.".to_string())?;
+            let mut count = 0u32;
+            unsafe { list.Count(&mut count) }
+                .map_err(|e| format!("Kunde inte läsa antal tillägg: {e}"))?;
+            for i in 0..count {
+                let ext = unsafe { list.GetValueAtIndex(i) }
+                    .map_err(|e| format!("Kunde inte läsa tillägg {i}: {e}"))?;
+                let mut id_pw = PWSTR::null();
+                if unsafe { ext.Id(&mut id_pw) }.is_ok() && take_pwstr(id_pw) == target_id {
+                    return Ok(ext);
+                }
+            }
+            Err("Tillägget hittades inte i WebView2-profilen.".to_string())
+        })();
+        cb(res);
+        Ok(())
+    }));
+    if let Err(e) = unsafe { profile.GetBrowserExtensions(&handler) }
+        && let Some(cb) = on_found.borrow_mut().take()
+    {
+        cb(Err(format!("GetBrowserExtensions misslyckades: {e}")));
+    }
+}
+
+pub fn set_browser_extension_enabled(
+    core: &ICoreWebView2,
+    id: &str,
+    enabled: bool,
+    on_done: Box<dyn FnOnce(Result<(), String>)>,
+) {
+    find_browser_extension(
+        core,
+        id,
+        Box::new(move |res| match res {
+            Err(e) => on_done(Err(e)),
+            Ok(ext) => {
+                let on_done = Rc::new(RefCell::new(Some(on_done)));
+                let on_done_cb = Rc::clone(&on_done);
+                let handler = BrowserExtensionEnableCompletedHandler::create(Box::new(move |hr| {
+                    if let Some(cb) = on_done_cb.borrow_mut().take() {
+                        cb(hr.map_err(|e| format!("Kunde inte ändra tilläggets status: {e}")));
+                    }
+                    Ok(())
+                }));
+                if let Err(e) = unsafe { ext.Enable(enabled, &handler) }
+                    && let Some(cb) = on_done.borrow_mut().take()
+                {
+                    cb(Err(format!("Enable misslyckades: {e}")));
+                }
+            }
+        }),
+    );
+}
+
+pub fn remove_browser_extension(
+    core: &ICoreWebView2,
+    id: &str,
+    on_done: Box<dyn FnOnce(Result<(), String>)>,
+) {
+    find_browser_extension(
+        core,
+        id,
+        Box::new(move |res| match res {
+            Err(e) => on_done(Err(e)),
+            Ok(ext) => {
+                let on_done = Rc::new(RefCell::new(Some(on_done)));
+                let on_done_cb = Rc::clone(&on_done);
+                let handler = BrowserExtensionRemoveCompletedHandler::create(Box::new(move |hr| {
+                    if let Some(cb) = on_done_cb.borrow_mut().take() {
+                        cb(hr.map_err(|e| format!("Kunde inte ta bort tillägget: {e}")));
+                    }
+                    Ok(())
+                }));
+                if let Err(e) = unsafe { ext.Remove(&handler) }
+                    && let Some(cb) = on_done.borrow_mut().take()
+                {
+                    cb(Err(format!("Remove misslyckades: {e}")));
+                }
+            }
+        }),
+    );
 }
 
 // ---------------------------------------------------------------------------

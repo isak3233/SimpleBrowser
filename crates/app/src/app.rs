@@ -36,8 +36,10 @@ use crate::downloads::{
     DownloadItem, DownloadState, DownloadStore, choose_download_filename, default_downloads_dir,
     format_bytes_sv, format_eta_sv, format_speed_sv, interrupt_reason_sv,
     resolve_collision_free_path, stored_url, shell_open_file, shell_open_folder, shell_show_in_folder,
-    show_pick_folder_dialog_blocking, show_save_file_dialog_blocking,
+    show_pick_folder_dialog_blocking, show_pick_folder_dialog_with_title_blocking,
+    show_save_file_dialog_blocking,
 };
+use crate::extensions::{ExtensionPopupHost, ExtensionStore, parse_unpacked_manifest};
 use crate::memory::{self, RamSnapshot};
 use crate::player::{
     DEFAULT_VIDEO_URL, MpvPlayer, preload_library, reap_teardowns, wait_for_teardowns,
@@ -68,11 +70,13 @@ use crate::twitch_integrity::{self, CachedIntegrity};
 use crate::twitch_login;
 use crate::web::{
     ActiveDownloadOp, DecodedFavicon, DeferralGuard, PhysicalBounds, PopupDecision, WebEvent,
-    WebTab, WebTabCreateParams, decide_popup,
+    WebTab, WebTabCreateParams, add_browser_extension, decide_popup, get_browser_extensions,
+    remove_browser_extension, set_browser_extension_enabled,
 };
 use crate::{
-    BookmarkItem, ContextAction, DownloadRow, DownloadRowState, HistoryClearRange, HistoryRow,
-    MainWindow, MenuState, PageKind, PopupMode, SettingsData, SuggestionKind, TabInfo, window_ops,
+    BookmarkItem, ContextAction, DownloadRow, DownloadRowState, ExtensionRow, HistoryClearRange,
+    HistoryRow, MainWindow, MenuState, PageKind, PopupMode, SettingsData, SuggestionKind, TabInfo,
+    ToolbarExtensionItem, window_ops,
 };
 
 const DOWNLOAD_UI_THROTTLE: Duration = Duration::from_millis(250);
@@ -353,6 +357,15 @@ pub enum UiCommand {
     DownloadRemove(i32),
     DownloadsClearFinished,
     DownloadsOpenFolder,
+    ExtensionToolbarClicked(String, f32, f32),
+    ExtensionsSetEnabled(bool),
+    ExtensionsPickAndAdd,
+    ExtensionsRefresh,
+    ExtensionToggleEnabled(String, bool),
+    ExtensionTogglePinned(String, bool),
+    ExtensionRemove(String),
+    ExtensionOpenPopup(String),
+    ExtensionOpenOptions(String),
     ConfirmCloseWithDownloads,
     CancelCloseWithDownloads,
     SettingsSetSearchEngine(String),
@@ -412,6 +425,8 @@ pub enum AppEvent {
     },
     /// Background Windows Folder Picker completed for Settings -> download folder.
     DownloadDirPicked(Result<Option<PathBuf>, String>),
+    /// Background Windows Folder Picker completed for Extensions -> add unpacked.
+    ExtensionDirPicked(Result<Option<PathBuf>, String>),
     /// Active WebView2 download progress update.
     DownloadProgress {
         download_id: u64,
@@ -817,8 +832,14 @@ pub struct AppController {
     tab_model: Rc<VecModel<TabInfo>>,
     tab_model_attached: Cell<bool>,
 
-    // Owned popup and native page models
+    /// Owned popup and native page models
     popup: PopupController,
+    ext_popup: Rc<ExtensionPopupHost>,
+    extension_rows_model: Rc<VecModel<ExtensionRow>>,
+    extension_rows_attached: Cell<bool>,
+    toolbar_extensions_model: Rc<VecModel<ToolbarExtensionItem>>,
+    toolbar_extensions_attached: Cell<bool>,
+    extensions_status: RefCell<String>,
     settings_feedback: RefCell<SettingsUiFeedback>,
     adblock_paused_model: Rc<VecModel<SharedString>>,
     adblock_paused_attached: Cell<bool>,
@@ -891,6 +912,11 @@ pub struct SharedApp {
     pending_forwarded: RefCell<Vec<ForwardedLaunch>>,
     exiting: Cell<bool>,
     web_env: RefCell<Option<ICoreWebView2Environment>>,
+    /// The `extensions_enabled` value used when `web_env` was first created (`None` = no env yet).
+    web_env_extensions_enabled: Cell<Option<bool>>,
+    extensions_synced_once: Cell<bool>,
+    extension_store: RefCell<ExtensionStore>,
+    temp_extension_webview: RefCell<Option<Rc<WebTab>>>,
     adblock_runtime: Rc<AdblockRuntime>,
     adblock_ready_cache: RefCell<Option<ReadyCacheInfo>>,
     /// Key of a cache that could not be loaded, so it is rebuilt only once.
@@ -927,6 +953,7 @@ impl SharedApp {
             .map(VecDeque::from)
             .unwrap_or_default();
         let data_dir = memory::app_data_dir();
+        let extension_store = ExtensionStore::load(&data_dir, cfg.read_only);
         let store = Rc::new(Store::new(data_dir.clone()));
         store.set_error_callback(move |message| {
             let _ = slint::invoke_from_event_loop(move || {
@@ -982,6 +1009,10 @@ impl SharedApp {
             pending_forwarded: RefCell::new(Vec::new()),
             exiting: Cell::new(false),
             web_env: RefCell::new(None),
+            web_env_extensions_enabled: Cell::new(None),
+            extensions_synced_once: Cell::new(false),
+            extension_store: RefCell::new(extension_store),
+            temp_extension_webview: RefCell::new(None),
             adblock_runtime,
             adblock_ready_cache: RefCell::new(None),
             adblock_failed_key: Cell::new(None),
@@ -1039,6 +1070,15 @@ impl SharedApp {
             )
         };
         let popup = PopupController::new(0);
+        let ext_win_id = window_id;
+        let ext_shared_weak = Rc::downgrade(self);
+        let ext_popup = Rc::new(ExtensionPopupHost::new(Rc::new(move |_| {
+            if let Some(shared) = ext_shared_weak.upgrade()
+                && let Some(win) = shared.window_by_id(ext_win_id)
+            {
+                win.sync_toolbar_extensions();
+            }
+        })));
         let shared_weak = Rc::downgrade(self);
         let twitch = TwitchController::new(
             window_id,
@@ -1093,6 +1133,12 @@ impl SharedApp {
             tab_model: Rc::new(VecModel::default()),
             tab_model_attached: Cell::new(false),
             popup,
+            ext_popup,
+            extension_rows_model: Rc::new(VecModel::default()),
+            extension_rows_attached: Cell::new(false),
+            toolbar_extensions_model: Rc::new(VecModel::default()),
+            toolbar_extensions_attached: Cell::new(false),
+            extensions_status: RefCell::new(String::new()),
             settings_feedback: RefCell::new(SettingsUiFeedback::default()),
             adblock_paused_model: Rc::new(VecModel::default()),
             adblock_paused_attached: Cell::new(false),
@@ -1648,6 +1694,11 @@ impl SharedApp {
             AppEvent::DownloadDirPicked(result) => {
                 if let Some(win) = self.last_active_window() {
                     win.handle_download_dir_picked(result);
+                }
+            }
+            AppEvent::ExtensionDirPicked(result) => {
+                if let Some(win) = self.last_active_window() {
+                    win.handle_extension_dir_picked(result);
                 }
             }
             AppEvent::DownloadProgress {
@@ -2224,6 +2275,7 @@ impl AppController {
 
     pub fn hide_popup(&self) {
         self.popup.hide();
+        self.ext_popup.close();
         self.sync_popup_ui_flags();
     }
 
@@ -2237,6 +2289,7 @@ impl AppController {
         *self.downloads_ui_timer.borrow_mut() = Timer::default();
         self.downloads_ui_timer_armed.set(false);
         self.popup.close_for_exit();
+        self.ext_popup.close();
         self.twitch.close_hover_for_exit();
         self.sync_popup_ui_flags();
     }
@@ -2695,10 +2748,12 @@ impl AppController {
             .get()
             .ok_or_else(|| "fönstret är inte redo".to_string())?;
         let shared_env = self.shared.web_env.borrow().clone();
+        let ext_enabled = self.shared.settings.borrow().extensions_enabled;
         let view = WebTab::create(WebTabCreateParams {
             tab_id: -998,
             parent_hwnd: hwnd,
             shared_env,
+            extensions_enabled: ext_enabled,
             bounds: PhysicalBounds {
                 x: 0,
                 y: 0,
@@ -2727,6 +2782,7 @@ impl AppController {
         let mut env = self.shared.web_env.borrow_mut();
         if env.is_none() {
             *env = Some(view.environment());
+            self.shared.web_env_extensions_enabled.set(Some(ext_enabled));
         }
         drop(env);
         Ok(Rc::new(view))
@@ -2789,10 +2845,12 @@ impl AppController {
             .get()
             .ok_or_else(|| "fönstret är inte redo".to_string())?;
         let shared_env = self.shared.web_env.borrow().clone();
+        let ext_enabled = self.shared.settings.borrow().extensions_enabled;
         let created = WebTab::create(WebTabCreateParams {
             tab_id: -999,
             parent_hwnd: hwnd,
             shared_env,
+            extensions_enabled: ext_enabled,
             bounds: PhysicalBounds {
                 x: 0,
                 y: 0,
@@ -2992,6 +3050,19 @@ impl AppController {
             UiCommand::DownloadRemove(id) => self.cmd_download_remove(id),
             UiCommand::DownloadsClearFinished => self.cmd_downloads_clear_finished(),
             UiCommand::DownloadsOpenFolder => self.cmd_downloads_open_folder(),
+            UiCommand::ExtensionToolbarClicked(id, x, y) => {
+                self.cmd_extension_toolbar_clicked(&id, (x, y));
+            }
+            UiCommand::ExtensionsSetEnabled(v) => self.cmd_extensions_set_enabled(v),
+            UiCommand::ExtensionsPickAndAdd => self.cmd_extensions_pick_and_add(),
+            UiCommand::ExtensionsRefresh => self.sync_extensions_from_profile(false),
+            UiCommand::ExtensionToggleEnabled(id, v) => {
+                self.cmd_extension_set_enabled(&id, v);
+            }
+            UiCommand::ExtensionTogglePinned(id, v) => self.cmd_extension_set_pinned(&id, v),
+            UiCommand::ExtensionRemove(id) => self.cmd_extension_remove(&id),
+            UiCommand::ExtensionOpenPopup(id) => self.cmd_extension_open_popup_default(&id),
+            UiCommand::ExtensionOpenOptions(id) => self.cmd_extension_open_options(&id),
             UiCommand::ConfirmCloseWithDownloads => self.cmd_confirm_close_with_downloads(),
             UiCommand::CancelCloseWithDownloads => self.cmd_cancel_close_with_downloads(),
             UiCommand::SettingsSetSearchEngine(e) => self.cmd_settings_set_search_engine(&e),
@@ -3041,6 +3112,7 @@ impl AppController {
             MenuAction::ZoomIn => self.cmd_zoom_in(),
             MenuAction::Print => self.cmd_print(),
             MenuAction::Downloads => self.cmd_open_downloads(),
+            MenuAction::Extensions => self.cmd_open_extensions(),
             MenuAction::Settings => self.cmd_open_settings(),
             MenuAction::Restart | MenuAction::Exit => {
                 if action == MenuAction::Restart
@@ -4357,7 +4429,8 @@ impl AppController {
             | TabKind::History
             | TabKind::Bookmarks
             | TabKind::Settings
-            | TabKind::Downloads => {
+            | TabKind::Downloads
+            | TabKind::Extensions => {
                 let prev = self
                     .tabs
                     .borrow_mut()
@@ -4412,6 +4485,10 @@ impl AppController {
                     self.navigate_tab_to_settings(tab_id, false);
                 } else if entry.url.eq_ignore_ascii_case("simple://nedladdningar") {
                     self.navigate_tab_to_downloads(tab_id, false);
+                } else if entry.url.eq_ignore_ascii_case("simple://tillagg")
+                    || entry.url.eq_ignore_ascii_case("simple://extensions")
+                {
+                    self.navigate_tab_to_extensions(tab_id, false);
                 } else if let RouteTarget::Native(route) = crate::router::resolve(&entry.url) {
                     self.navigate_tab_to_twitch(tab_id, route, false, true);
                 } else {
@@ -4503,6 +4580,9 @@ impl AppController {
             TabKind::Downloads => {
                 self.refresh_downloads_page();
             }
+            TabKind::Extensions => {
+                self.refresh_extensions_page();
+            }
             TabKind::NewTab => {}
         }
     }
@@ -4571,6 +4651,10 @@ impl AppController {
             }
             if lower == "simple://nedladdningar" {
                 self.navigate_tab_to_downloads(tab_id, true);
+                return;
+            }
+            if lower == "simple://tillagg" || lower == "simple://extensions" {
+                self.navigate_tab_to_extensions(tab_id, true);
                 return;
             }
             if lower == "simple://video" || lower.starts_with("simple://video?") {
@@ -5198,10 +5282,13 @@ impl AppController {
         // Create WebView2 WITHOUT an initial URL (and hidden) so a bad URL can never fail
         // inside wry's builder and leak an orphaned container HWND. Zero RefCell borrows held!
         let tab_muted = self.tabs.borrow().get(tab_id).is_some_and(|t| t.muted);
+        let ext_enabled = self.shared.settings.borrow().extensions_enabled;
+        let had_env = shared_env.is_some();
         let created = WebTab::create(WebTabCreateParams {
             tab_id,
             parent_hwnd: hwnd,
             shared_env,
+            extensions_enabled: ext_enabled,
             bounds,
             visible: false,
             focused: false,
@@ -5231,11 +5318,19 @@ impl AppController {
                 }
 
                 // Store shared environment if this was the first web tab.
-                {
+                let first_ext_env = {
                     let mut env_slot = self.shared.web_env.borrow_mut();
                     if env_slot.is_none() {
                         *env_slot = Some(wv.environment());
+                        self.shared.web_env_extensions_enabled.set(Some(ext_enabled));
+                        !had_env && ext_enabled
+                    } else {
+                        false
                     }
+                };
+                if first_ext_env && !self.shared.extensions_synced_once.get() {
+                    self.shared.extensions_synced_once.set(true);
+                    self.sync_extensions_from_profile(true);
                 }
 
                 // Apply configured default zoom level on new WebTab.
@@ -5424,6 +5519,7 @@ impl AppController {
             tab_id: new_id,
             parent_hwnd: hwnd,
             shared_env: Some(env),
+            extensions_enabled: false,
             bounds,
             visible: activate,
             focused: activate && !self.shared.cfg.no_activate,
@@ -5658,6 +5754,8 @@ impl AppController {
             self.refresh_settings_page();
         } else if tab_kind == Some(TabKind::Downloads) {
             self.refresh_downloads_page();
+        } else if tab_kind == Some(TabKind::Extensions) {
+            self.refresh_extensions_page();
         }
 
         if matches!(
@@ -5671,6 +5769,7 @@ impl AppController {
                     | TabKind::Bookmarks
                     | TabKind::Settings
                     | TabKind::Downloads
+                    | TabKind::Extensions
             )
         ) {
             self.focus_host();
@@ -5732,9 +5831,12 @@ impl AppController {
             && self.shared.pending_save_dialogs.borrow().is_empty()
             && self.shared.temp_clear_webview.borrow().is_none()
             && self.shared.temp_cookie_webviews.borrow().is_empty()
+            && self.shared.temp_extension_webview.borrow().is_none()
             && self.shared.integrity_job.borrow().is_none();
         if should_release {
             let env = self.shared.web_env.borrow_mut().take();
+            self.shared.web_env_extensions_enabled.set(None);
+            self.shared.extensions_synced_once.set(false);
             if env.is_some() {
                 drop(env);
                 memory::log_ram_line("[web] released last WebView2 tab and shared environment");
@@ -5845,6 +5947,7 @@ impl AppController {
             return;
         }
         self.last_bounds.set(Some(bounds));
+        self.ext_popup.close();
 
         let active_info = self
             .tabs
@@ -6118,6 +6221,7 @@ impl AppController {
                 TabKind::Bookmarks => PageKind::Bookmarks,
                 TabKind::Settings => PageKind::Settings,
                 TabKind::Downloads => PageKind::Downloads,
+                TabKind::Extensions => PageKind::Extensions,
             };
             ui.set_page_kind(page_kind);
             ui.set_can_go_back(active.can_go_back);
@@ -6591,6 +6695,26 @@ impl AppController {
                 self.cmd_open_downloads();
                 self.schedule_script_step(Duration::ZERO);
             }
+            ScriptCommand::OpenExtensions => {
+                self.cmd_open_extensions();
+                self.schedule_script_step(Duration::ZERO);
+            }
+            ScriptCommand::ExtensionAdd(path) => {
+                self.cmd_extension_add_path(PathBuf::from(path));
+                self.schedule_script_step(Duration::ZERO);
+            }
+            ScriptCommand::ExtensionSetEnabled(id, on) => {
+                self.cmd_extension_set_enabled(&id, on);
+                self.schedule_script_step(Duration::ZERO);
+            }
+            ScriptCommand::ExtensionRemove(id) => {
+                self.cmd_extension_remove(&id);
+                self.schedule_script_step(Duration::ZERO);
+            }
+            ScriptCommand::ExtensionOpenPopup(id) => {
+                self.cmd_extension_open_popup_default(&id);
+                self.schedule_script_step(Duration::ZERO);
+            }
             ScriptCommand::SettingSet(key, value) => {
                 self.script_setting_set(&key, &value);
                 self.schedule_script_step(Duration::ZERO);
@@ -6877,6 +7001,7 @@ impl AppController {
         );
         let settings_json = Some(self.format_settings_dump_json());
         let downloads_json = Some(self.format_downloads_dump_json());
+        let extensions_json = Some(self.format_extensions_dump_json());
         let windows = self.shared.window_dump_list();
         let line = {
             let tabs = self.tabs.borrow();
@@ -6893,6 +7018,7 @@ impl AppController {
                 phase5_json: phase5_json.as_deref(),
                 settings_json: settings_json.as_deref(),
                 downloads_json: downloads_json.as_deref(),
+                extensions_json: extensions_json.as_deref(),
             })
         };
 
@@ -7020,6 +7146,7 @@ impl AppController {
         let on_history_page = active_kind == Some(TabKind::History);
         let on_bookmarks_page = active_kind == Some(TabKind::Bookmarks);
         let on_downloads_page = active_kind == Some(TabKind::Downloads);
+        let on_extensions_page = active_kind == Some(TabKind::Extensions);
         let on_settings_page = active_kind == Some(TabKind::Settings);
         if !on_history_page {
             self.clear_history_model();
@@ -7029,6 +7156,9 @@ impl AppController {
         }
         if !on_downloads_page && self.downloads_model.row_count() > 0 {
             self.downloads_model.set_vec(Vec::new());
+        }
+        if !on_extensions_page && self.extension_rows_model.row_count() > 0 {
+            self.extension_rows_model.set_vec(Vec::new());
         }
         if !on_settings_page && self.adblock_paused_model.row_count() > 0 {
             self.adblock_paused_model.set_vec(Vec::new());
@@ -7839,6 +7969,9 @@ impl AppController {
             TabKind::Downloads => {
                 self.navigate_tab_to_downloads(tab_id, true);
             }
+            TabKind::Extensions => {
+                self.navigate_tab_to_extensions(tab_id, true);
+            }
             TabKind::TwitchChannel | TabKind::TwitchHome => {
                 if let RouteTarget::Native(route) = crate::router::resolve(&url) {
                     // Restored Twitch tabs start paused if they were not the active tab.
@@ -7909,6 +8042,15 @@ fn plan_session_restore(
                 TabKind::Downloads,
                 "simple://nedladdningar".to_string(),
                 "Nedladdningar".to_string(),
+                !allow_active_load,
+            ))
+        } else if trimmed.eq_ignore_ascii_case("simple://tillagg")
+            || trimmed.eq_ignore_ascii_case("simple://extensions")
+        {
+            Some((
+                TabKind::Extensions,
+                "simple://tillagg".to_string(),
+                "Tillägg".to_string(),
                 !allow_active_load,
             ))
         } else if is_simple_scheme(trimmed) || is_dangerous_scheme(trimmed) {
@@ -7985,6 +8127,7 @@ fn parse_menu_action_name(name: &str) -> Option<MenuAction> {
         "zoom-in" | "zoom_in" => Some(MenuAction::ZoomIn),
         "print" | "skriv-ut" => Some(MenuAction::Print),
         "downloads" | "nedladdningar" => Some(MenuAction::Downloads),
+        "extensions" | "tillagg" => Some(MenuAction::Extensions),
         "settings" | "installningar" => Some(MenuAction::Settings),
         "exit" | "avsluta" | "quit" => Some(MenuAction::Exit),
         _ => None,
@@ -8067,7 +8210,8 @@ fn is_bookmarkable_tab(tab: &TabEntry) -> Option<(String, String)> {
         | TabKind::History
         | TabKind::Bookmarks
         | TabKind::Settings
-        | TabKind::Downloads => None,
+        | TabKind::Downloads
+        | TabKind::Extensions => None,
     }
 }
 
@@ -8126,6 +8270,11 @@ fn build_session_snapshot(tabs: &TabStore) -> Session {
             TabKind::Downloads => Some(SessionTab {
                 url: "simple://nedladdningar".to_string(),
                 title: "Nedladdningar".to_string(),
+                native: true,
+            }),
+            TabKind::Extensions => Some(SessionTab {
+                url: "simple://tillagg".to_string(),
+                title: "Tillägg".to_string(),
                 native: true,
             }),
             TabKind::NewTab => Some(SessionTab {
@@ -8780,6 +8929,577 @@ impl AppController {
         }
         self.maybe_unload_history();
         self.schedule_session_save();
+    }
+
+    fn cmd_open_extensions(self: &Rc<Self>) {
+        self.hide_popup();
+        let active_info = self.tabs.borrow().active_tab().map(|t| (t.id, t.kind));
+        match active_info {
+            Some((_, TabKind::Extensions)) => {
+                self.refresh_extensions_page();
+            }
+            Some((id, TabKind::NewTab)) => {
+                self.navigate_tab_to_extensions(id, true);
+            }
+            _ => {
+                let prev_active = self.tabs.borrow().active_id();
+                let new_id = self
+                    .tabs
+                    .borrow_mut()
+                    .open_tab_for_page(OpenPosition::End, true);
+                self.hide_tab_view(prev_active, false);
+                self.navigate_tab_to_extensions(new_id, true);
+            }
+        }
+    }
+
+    fn navigate_tab_to_extensions(self: &Rc<Self>, tab_id: i32, push_history: bool) {
+        self.hide_popup();
+        let is_active = {
+            let mut tabs = self.tabs.borrow_mut();
+            let active = tabs.active_id() == tab_id;
+            let Some(t) = tabs.get_mut(tab_id) else {
+                return;
+            };
+            if push_history
+                && t.kind == TabKind::Web
+                && let Some(prev_url) = t.committed_url.clone()
+            {
+                t.history.update_current_url(HistoryMode::Web, &prev_url);
+            }
+            t.kind = TabKind::Extensions;
+            t.twitch_force_web = false;
+            t.url = "simple://tillagg".to_string();
+            t.committed_url = None;
+            t.last_good_url = None;
+            t.last_recorded_url = None;
+            t.error_in_history = false;
+            t.title = "Tillägg".to_string();
+            t.loading = false;
+            t.audible = false;
+            t.web_can_go_back = false;
+            t.web_can_go_forward = false;
+            t.suspended = false;
+            t.unloaded = false;
+            t.zoom_percent = 100;
+            t.error_text.clear();
+            t.has_favicon = true;
+            if push_history {
+                t.history
+                    .push("simple://tillagg".to_string(), HistoryMode::Native);
+            }
+            t.refresh_nav_flags();
+            active
+        };
+
+        self.spa_visits.borrow_mut().cancel(tab_id);
+        self.arm_spa_visit_timer();
+        self.flush_and_remove_tab_title(tab_id);
+        self.destroy_web_tab(tab_id);
+        self.destroy_video_tab(tab_id);
+        self.twitch.close_tab(tab_id);
+        self.favicons
+            .borrow_mut()
+            .insert(tab_id, make_extensions_tab_icon());
+        self.video_urls.borrow_mut().remove(&tab_id);
+
+        if is_active {
+            self.clear_address_focus();
+            self.refresh_extensions_page();
+            if self.extensions_active_in_session() && !self.shared.extensions_synced_once.get() {
+                self.shared.extensions_synced_once.set(true);
+                self.sync_extensions_from_profile(true);
+            }
+            self.focus_host();
+            self.sync_ui(true);
+        } else {
+            self.sync_ui(false);
+        }
+        self.maybe_unload_history();
+        self.schedule_session_save();
+    }
+
+    fn extensions_active_in_session(&self) -> bool {
+        let enabled = self.shared.settings.borrow().extensions_enabled;
+        let env_ext = self.shared.web_env_extensions_enabled.get();
+        match env_ext {
+            Some(active) => active,
+            None => enabled,
+        }
+    }
+
+    fn extensions_restart_required(&self) -> bool {
+        let enabled = self.shared.settings.borrow().extensions_enabled;
+        self.shared
+            .web_env_extensions_enabled
+            .get()
+            .is_some_and(|env_ext| env_ext != enabled)
+    }
+
+    fn refresh_extensions_page(&self) {
+        let Some(ui) = self.ui.upgrade() else {
+            return;
+        };
+        if !self.extension_rows_attached.replace(true) {
+            ui.set_extension_rows(self.extension_rows_model.clone().into());
+        }
+        let rows = self.shared.extension_store.borrow_mut().build_rows();
+        self.extension_rows_model.set_vec(rows);
+        ui.set_extensions_enabled(self.shared.settings.borrow().extensions_enabled);
+        ui.set_extensions_active_in_session(self.extensions_active_in_session());
+        ui.set_extensions_restart_required(self.extensions_restart_required());
+        ui.set_extensions_status_message(SharedString::from(
+            self.extensions_status.borrow().as_str(),
+        ));
+        self.sync_toolbar_extensions();
+    }
+
+    fn sync_toolbar_extensions(&self) {
+        let Some(ui) = self.ui.upgrade() else {
+            return;
+        };
+        if !self.toolbar_extensions_attached.replace(true) {
+            ui.set_toolbar_extensions(self.toolbar_extensions_model.clone().into());
+        }
+        if !self.extensions_active_in_session() {
+            if self.toolbar_extensions_model.row_count() > 0 {
+                self.toolbar_extensions_model.set_vec(Vec::new());
+            }
+            return;
+        }
+        let active_id = self.ext_popup.active_id();
+        let items = self
+            .shared
+            .extension_store
+            .borrow_mut()
+            .build_toolbar_items(active_id.as_deref());
+        self.toolbar_extensions_model.set_vec(items);
+    }
+
+    fn set_extensions_status(&self, msg: impl Into<String>) {
+        let msg = msg.into();
+        *self.extensions_status.borrow_mut() = msg.clone();
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_extensions_status_message(SharedString::from(msg.as_str()));
+        }
+    }
+
+    fn refresh_all_windows_extensions(&self) {
+        for win in self.shared.windows_snapshot() {
+            win.sync_toolbar_extensions();
+            let on_page = win
+                .tabs
+                .borrow()
+                .active_tab()
+                .is_some_and(|t| t.kind == TabKind::Extensions);
+            if on_page {
+                win.refresh_extensions_page();
+            }
+        }
+    }
+
+    fn cmd_extensions_set_enabled(self: &Rc<Self>, enabled: bool) {
+        {
+            let mut s = self.shared.settings.borrow_mut();
+            s.extensions_enabled = enabled;
+            self.shared.settings_writer.save(&s);
+        }
+        if !enabled {
+            self.ext_popup.close();
+            let helper = self.shared.temp_extension_webview.borrow_mut().take();
+            drop(helper);
+            self.release_env_if_no_web_tabs();
+        }
+        if self.extensions_restart_required() {
+            self.set_extensions_status(
+                "Starta om SimpleBrowser för att ändringen ska gälla.",
+            );
+        } else if enabled {
+            self.set_extensions_status("Tilläggsstöd är aktiverat.");
+        } else {
+            self.set_extensions_status("Tilläggsstöd är avstängt.");
+        }
+        self.refresh_all_windows_extensions();
+    }
+
+    fn cmd_extensions_pick_and_add(self: &Rc<Self>) {
+        if !self.extensions_active_in_session() {
+            self.set_extensions_status(
+                "Aktivera tillägg och starta om SimpleBrowser först.",
+            );
+            return;
+        }
+        let owner = self.parent_hwnd.get();
+        let initial = memory::app_data_dir();
+        let _ = std::thread::Builder::new()
+            .name("sb-ext-picker".into())
+            .spawn(move || {
+                let res = show_pick_folder_dialog_with_title_blocking(
+                    owner,
+                    &initial,
+                    "Välj mapp med uppackat tillägg (manifest.json)",
+                );
+                post_app_event_from_bg(move || AppEvent::ExtensionDirPicked(res));
+            });
+    }
+
+    fn handle_extension_dir_picked(self: &Rc<Self>, result: Result<Option<PathBuf>, String>) {
+        match result {
+            Ok(Some(folder)) => self.cmd_extension_add_path(folder),
+            Ok(None) => {}
+            Err(err) => self.set_extensions_status(err),
+        }
+    }
+
+    fn existing_any_core_webview(&self) -> Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2> {
+        if let Some(wv) = self.web_tabs.borrow().values().next() {
+            return Some(wv.core_webview());
+        }
+        for win in self.shared.windows_snapshot() {
+            if let Some(wv) = win.web_tabs.borrow().values().next() {
+                return Some(wv.core_webview());
+            }
+        }
+        self.shared
+            .temp_extension_webview
+            .borrow()
+            .as_ref()
+            .map(|wv| wv.core_webview())
+    }
+
+    fn ensure_extension_core_webview(
+        self: &Rc<Self>,
+    ) -> Result<(webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2, bool), String> {
+        if !self.extensions_active_in_session() {
+            return Err("Tilläggsstöd är inte aktivt i denna session. Starta om SimpleBrowser.".to_string());
+        }
+        if let Some(core) = self.existing_any_core_webview() {
+            return Ok((core, false));
+        }
+        let hwnd = self
+            .parent_hwnd
+            .get()
+            .ok_or_else(|| "Fönstret är inte redo.".to_string())?;
+        let shared_env = self.shared.web_env.borrow().clone();
+        let wv = WebTab::create(WebTabCreateParams {
+            tab_id: -997,
+            parent_hwnd: hwnd,
+            shared_env,
+            extensions_enabled: true,
+            bounds: PhysicalBounds {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+            visible: false,
+            focused: false,
+            muted: true,
+            adblock: Rc::clone(&self.shared.adblock_runtime),
+            adblock_env_disabled: true,
+            is_fullscreen: Rc::clone(&self.is_fullscreen_flag),
+            twitch_force_web: false,
+            popup: false,
+            on_event: Rc::new(|_| {}),
+            on_blocked_activity: Rc::new(|| {}),
+        })?;
+        {
+            let mut env_slot = self.shared.web_env.borrow_mut();
+            if env_slot.is_none() {
+                *env_slot = Some(wv.environment());
+                self.shared.web_env_extensions_enabled.set(Some(true));
+            }
+        }
+        let core = wv.core_webview();
+        *self.shared.temp_extension_webview.borrow_mut() = Some(Rc::new(wv));
+        Ok((core, true))
+    }
+
+    fn schedule_release_temp_extension_webview(self: &Rc<Self>, created_temp: bool) {
+        if !created_temp {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        Timer::single_shot(Duration::from_millis(500), move || {
+            if let Some(this) = weak.upgrade() {
+                if this.ext_popup.active_id().is_some() {
+                    return;
+                }
+                let prev = this.shared.temp_extension_webview.borrow_mut().take();
+                drop(prev);
+                this.release_env_if_no_web_tabs();
+            }
+        });
+    }
+
+    fn sync_extensions_from_profile(self: &Rc<Self>, silent: bool) {
+        let (core, created_temp) = match self.ensure_extension_core_webview() {
+            Ok(v) => v,
+            Err(err) => {
+                if !silent {
+                    self.set_extensions_status(err);
+                }
+                return;
+            }
+        };
+        let weak = Rc::downgrade(self);
+        get_browser_extensions(
+            &core,
+            Box::new(move |res| {
+                let Some(this) = weak.upgrade() else {
+                    return;
+                };
+                match res {
+                    Ok(live) => {
+                        let count = live.len();
+                        this.shared
+                            .extension_store
+                            .borrow_mut()
+                            .reconcile_with_profile(&live);
+                        if !silent {
+                            this.set_extensions_status(format!("{count} tillägg synkroniserade."));
+                        }
+                        this.refresh_all_windows_extensions();
+                    }
+                    Err(err) => {
+                        if !silent {
+                            this.set_extensions_status(err);
+                        }
+                    }
+                }
+                this.schedule_release_temp_extension_webview(created_temp);
+            }),
+        );
+    }
+
+    fn cmd_extension_add_path(self: &Rc<Self>, folder: PathBuf) {
+        let manifest = match parse_unpacked_manifest(&folder) {
+            Ok(m) => m,
+            Err(err) => {
+                self.set_extensions_status(err);
+                return;
+            }
+        };
+        let (core, created_temp) = match self.ensure_extension_core_webview() {
+            Ok(v) => v,
+            Err(err) => {
+                self.set_extensions_status(err);
+                return;
+            }
+        };
+        let weak = Rc::downgrade(self);
+        let folder_cb = folder.clone();
+        add_browser_extension(
+            &core,
+            &folder,
+            Box::new(move |res| {
+                let Some(this) = weak.upgrade() else {
+                    return;
+                };
+                match res {
+                    Ok(info) => {
+                        let name = manifest.name.clone();
+                        let mv = manifest.manifest_version;
+                        this.shared
+                            .extension_store
+                            .borrow_mut()
+                            .upsert_from_install(info, &folder_cb, &manifest);
+                        this.set_extensions_status(format!("Lade till \"{name}\" (MV{mv})."));
+                        this.refresh_all_windows_extensions();
+                    }
+                    Err(err) => {
+                        this.set_extensions_status(err);
+                    }
+                }
+                this.schedule_release_temp_extension_webview(created_temp);
+            }),
+        );
+    }
+
+    fn cmd_extension_set_enabled(self: &Rc<Self>, id: &str, enabled: bool) {
+        if !enabled && self.ext_popup.active_id().as_deref() == Some(id) {
+            self.ext_popup.close();
+        }
+        let (core, created_temp) = match self.ensure_extension_core_webview() {
+            Ok(v) => v,
+            Err(err) => {
+                self.set_extensions_status(err);
+                return;
+            }
+        };
+        let id_owned = id.to_string();
+        let weak = Rc::downgrade(self);
+        set_browser_extension_enabled(
+            &core,
+            id,
+            enabled,
+            Box::new(move |res| {
+                let Some(this) = weak.upgrade() else {
+                    return;
+                };
+                match res {
+                    Ok(()) => {
+                        this.shared
+                            .extension_store
+                            .borrow_mut()
+                            .set_enabled(&id_owned, enabled);
+                        this.set_extensions_status(if enabled {
+                            "Tillägget aktiverades."
+                        } else {
+                            "Tillägget stängdes av."
+                        });
+                        this.refresh_all_windows_extensions();
+                    }
+                    Err(err) => this.set_extensions_status(err),
+                }
+                this.schedule_release_temp_extension_webview(created_temp);
+            }),
+        );
+    }
+
+    fn cmd_extension_set_pinned(self: &Rc<Self>, id: &str, pinned: bool) {
+        self.shared.extension_store.borrow_mut().set_pinned(id, pinned);
+        self.refresh_all_windows_extensions();
+    }
+
+    fn cmd_extension_remove(self: &Rc<Self>, id: &str) {
+        if self.ext_popup.active_id().as_deref() == Some(id) {
+            self.ext_popup.close();
+        }
+        let (core, created_temp) = match self.ensure_extension_core_webview() {
+            Ok(v) => v,
+            Err(err) => {
+                self.set_extensions_status(err);
+                return;
+            }
+        };
+        let id_owned = id.to_string();
+        let weak = Rc::downgrade(self);
+        remove_browser_extension(
+            &core,
+            id,
+            Box::new(move |res| {
+                let Some(this) = weak.upgrade() else {
+                    return;
+                };
+                match res {
+                    Ok(()) => {
+                        this.shared.extension_store.borrow_mut().remove(&id_owned);
+                        this.set_extensions_status("Tillägget togs bort.");
+                        this.refresh_all_windows_extensions();
+                    }
+                    Err(err) => this.set_extensions_status(err),
+                }
+                this.schedule_release_temp_extension_webview(created_temp);
+            }),
+        );
+    }
+
+    fn cmd_extension_open_options(self: &Rc<Self>, id: &str) {
+        let url = self
+            .shared
+            .extension_store
+            .borrow()
+            .find(id)
+            .and_then(|r| r.options_url());
+        if let Some(url) = url {
+            self.open_extension_page_in_new_tab(url);
+        }
+    }
+
+    fn open_extension_page_in_new_tab(self: &Rc<Self>, url: String) {
+        let prev_active = self.tabs.borrow().active_id();
+        let new_id = self
+            .tabs
+            .borrow_mut()
+            .open_tab_for_page(OpenPosition::End, true);
+        self.hide_tab_view(prev_active, false);
+        self.navigate_tab_to_web(new_id, url, true, false);
+    }
+
+    fn cmd_extension_open_popup_default(self: &Rc<Self>, id: &str) {
+        let anchor = self
+            .ui
+            .upgrade()
+            .map(|u| (u.get_menu_button_x(), u.get_menu_button_y() + u.get_menu_button_height()))
+            .unwrap_or((100.0, 84.0));
+        self.cmd_extension_toolbar_clicked(id, anchor);
+    }
+
+    fn cmd_extension_toolbar_clicked(self: &Rc<Self>, id: &str, anchor_logical: (f32, f32)) {
+        self.popup.hide();
+        let rec = self
+            .shared
+            .extension_store
+            .borrow()
+            .find(id)
+            .cloned();
+        let Some(rec) = rec else {
+            self.cmd_open_extensions();
+            return;
+        };
+        if !rec.enabled {
+            self.cmd_open_extensions();
+            return;
+        }
+        let Some(popup_url) = rec.popup_url() else {
+            if let Some(options_url) = rec.options_url() {
+                self.open_extension_page_in_new_tab(options_url);
+            } else {
+                self.cmd_open_extensions();
+            }
+            return;
+        };
+        let Some(owner_hwnd) = self.parent_hwnd.get() else {
+            return;
+        };
+        if let Err(err) = self.ensure_extension_core_webview() {
+            self.set_extensions_status(err);
+            return;
+        }
+        let Some(env) = self.shared.web_env.borrow().clone() else {
+            self.set_extensions_status("WebView2-miljön är inte redo ännu.");
+            return;
+        };
+        if let Err(err) = self.ext_popup.open_or_toggle(
+            owner_hwnd,
+            env,
+            rec.id,
+            popup_url,
+            anchor_logical,
+        ) {
+            self.set_extensions_status(err);
+        }
+    }
+
+    fn format_extensions_dump_json(&self) -> String {
+        let store = self.shared.extension_store.borrow();
+        let items: Vec<serde_json::Value> = store
+            .records()
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "id": r.id,
+                    "name": r.name,
+                    "version": r.version,
+                    "manifest_version": r.manifest_version,
+                    "enabled": r.enabled,
+                    "pinned": r.pinned,
+                    "has_popup": r.popup_url().is_some(),
+                    "has_options": r.options_url().is_some(),
+                    "path": r.path,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "enabled": self.shared.settings.borrow().extensions_enabled,
+            "active_in_env": self.shared.web_env_extensions_enabled.get(),
+            "restart_required": self.extensions_restart_required(),
+            "popup_open_id": self.ext_popup.active_id(),
+            "status": self.extensions_status.borrow().as_str(),
+            "items": items,
+        })
+        .to_string()
     }
 
     fn navigate_tab_to_downloads(self: &Rc<Self>, tab_id: i32, push_history: bool) {
@@ -10150,6 +10870,10 @@ impl AppController {
                     self.cmd_settings_set_default_zoom(z);
                 }
             }
+            "extensions" | "extensions_enabled" | "extensions-enabled" => {
+                let on = matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes");
+                self.cmd_extensions_set_enabled(on);
+            }
             _ => {}
         }
     }
@@ -10281,6 +11005,30 @@ fn make_settings_tab_icon() -> Image {
             "......####......",
         ],
         [0xfb, 0x54, 0x2b, 0xff],
+    )
+}
+
+fn make_extensions_tab_icon() -> Image {
+    render_16x16_icon(
+        [
+            "......####......",
+            "......####......",
+            "...###.##.###...",
+            "..###########...",
+            "..###########...",
+            "..###########...",
+            ".####.####.####.",
+            ".####.####.####.",
+            "..###########...",
+            "..###########...",
+            "..###########...",
+            "..###..##..###..",
+            "..###..##..###..",
+            "..###..##..###..",
+            "................",
+            "................",
+        ],
+        [251, 84, 43, 255],
     )
 }
 

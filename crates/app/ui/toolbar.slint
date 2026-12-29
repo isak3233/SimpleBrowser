@@ -1,5 +1,13 @@
 import { Theme } from "theme.slint";
 
+export struct ToolbarExtensionItem {
+    id: string,
+    name: string,
+    icon: image,
+    has-icon: bool,
+    active: bool,
+}
+
 component NavIconButton inherits Rectangle {
     in property <image> icon;
     in property <bool> enabled: true;
@@ -59,6 +67,7 @@ export component Toolbar inherits Rectangle {
     in property <bool> suggestions-open: false;
     in property <bool> downloads-active: false;
     in property <float> downloads-progress: 0.0;
+    in property <[ToolbarExtensionItem]> extension-buttons: [];
     out property <bool> address-focused: address-input.has-focus;
     out property <length> address-bar-x: addr-pill.absolute-position.x;
     out property <length> address-bar-y: addr-pill.absolute-position.y;
@@ -84,6 +93,7 @@ export component Toolbar inherits Rectangle {
     callback toggle-adblock-site();
     callback toggle-bookmark();
     callback toggle-menu();
+    callback extension-button-clicked(string, length, length);
 
     // Snapshot of the committed URL so Escape cleanly restores it.
     property <string> saved-url: root.address-text;
@@ -387,6 +397,58 @@ export component Toolbar inherits Rectangle {
                     : "Annonsblockering pausad för " + root.adblock-site + ". Klicka för att aktivera";
                 clicked => {
                     root.toggle-adblock-site();
+                }
+            }
+        }
+
+        // Pinned extension buttons (hidden on very narrow windows so nothing ever clips)
+        if root.extension-buttons.length > 0 && root.width >= 540px : HorizontalLayout {
+            horizontal-stretch: 0;
+            spacing: 2px;
+            alignment: center;
+
+            for ext in root.extension-buttons : Rectangle {
+                width: 30px;
+                height: 30px;
+                border-radius: Theme.radius-sm;
+                background: (ext-touch.pressed || ext.active)
+                    ? Theme.bg-surface-active
+                    : (ext-touch.has-hover ? Theme.bg-surface-hover : transparent);
+
+                animate background { duration: 90ms; }
+
+                if ext.has-icon : Image {
+                    x: (parent.width - 16px) / 2;
+                    y: (parent.height - 16px) / 2;
+                    width: 16px;
+                    height: 16px;
+                    source: ext.icon;
+                    image-fit: contain;
+                }
+
+                if !ext.has-icon : Image {
+                    x: (parent.width - 15px) / 2;
+                    y: (parent.height - 15px) / 2;
+                    width: 15px;
+                    height: 15px;
+                    source: @image-url("icons/extension.svg");
+                    colorize: (ext-touch.has-hover || ext.active)
+                        ? Theme.text-primary
+                        : Theme.text-secondary;
+                    image-fit: contain;
+                }
+
+                ext-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    accessible-role: button;
+                    accessible-label: ext.name;
+                    clicked => {
+                        root.extension-button-clicked(
+                            ext.id,
+                            parent.absolute-position.x,
+                            parent.absolute-position.y + parent.height
+                        );
+                    }
                 }
             }
         }

@@ -1,0 +1,465 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+export struct ExtensionRow {
+    id: string,
+    name: string,
+    version: string,
+    description: string,
+    manifest-version: int,
+    enabled: bool,
+    pinned: bool,
+    has-popup: bool,
+    has-options: bool,
+    path: string,
+    icon: image,
+    has-icon: bool,
+}
+
+component ExtActionButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
+    in property <bool> toggled: false;
+    callback clicked();
+
+    height: 30px;
+    border-radius: 7px;
+    background: !root.enabled
+        ? Theme.bg-badge
+        : (root.danger
+            ? (touch.pressed ? #a82020 : (touch.has-hover ? #d93636 : #c22d2d))
+            : (root.primary
+                ? (touch.pressed ? Theme.accent-pressed : (touch.has-hover ? Theme.accent-hover : Theme.accent))
+                : (root.toggled
+                    ? (touch.has-hover ? Theme.bg-surface-active : #3b3f4a)
+                    : (touch.pressed
+                        ? Theme.bg-surface-active
+                        : (touch.has-hover ? Theme.bg-surface-hover : Theme.bg-surface)))));
+    border-width: (root.primary || root.danger) ? 0px : 1px;
+    border-color: root.toggled
+        ? Theme.accent
+        : (touch.has-hover && root.enabled ? Theme.border-strong : Theme.border-subtle);
+
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 11px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            color: !root.enabled
+                ? Theme.text-disabled
+                : ((root.primary || root.danger) ? #ffffff : Theme.text-primary);
+            font-family: Theme.font-family;
+            font-size: 12px;
+            font-weight: (root.primary || root.danger) ? 600 : 500;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        accessible-role: button;
+        accessible-label: root.label;
+        clicked => { root.clicked(); }
+    }
+}
+
+component ExtToggleSwitch inherits Rectangle {
+    in property <bool> checked: false;
+    in property <bool> enabled: true;
+    in property <string> accessible-name;
+    callback toggled(bool);
+
+    width: 38px;
+    height: 22px;
+    border-radius: 11px;
+    background: !root.enabled
+        ? Theme.bg-badge
+        : (root.checked ? Theme.accent : Theme.bg-surface-active);
+    border-width: 1px;
+    border-color: root.checked ? Theme.accent : Theme.border-strong;
+
+    animate background { duration: 110ms; }
+
+    Rectangle {
+        x: root.checked ? parent.width - self.width - 3px : 3px;
+        y: (parent.height - self.height) / 2;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        background: root.enabled ? #ffffff : Theme.text-disabled;
+
+        animate x { duration: 110ms; }
+    }
+
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        accessible-role: switch;
+        accessible-label: root.accessible-name;
+        clicked => { root.toggled(!root.checked); }
+    }
+}
+
+export component ExtensionsPage inherits Rectangle {
+    in property <[ExtensionRow]> rows: [];
+    in property <bool> extensions-enabled: false;
+    in property <bool> active-in-session: false;
+    in property <bool> restart-required: false;
+    in property <string> status-message: "";
+
+    callback set-extensions-enabled(bool);
+    callback pick-and-add();
+    callback refresh-list();
+    callback toggle-enabled(string, bool);
+    callback toggle-pinned(string, bool);
+    callback remove-extension(string);
+    callback open-popup(string);
+    callback open-options(string);
+
+    background: Theme.bg-window;
+
+    VerticalLayout {
+        padding: 28px;
+        spacing: 16px;
+        alignment: stretch;
+
+        // Header + master toggle
+        HorizontalLayout {
+            spacing: 16px;
+            alignment: stretch;
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 4px;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: start;
+
+                    Image {
+                        y: (parent.height - self.height) / 2;
+                        width: 22px;
+                        height: 22px;
+                        source: @image-url("icons/extension.svg");
+                        colorize: Theme.accent;
+                        image-fit: contain;
+                    }
+
+                    Text {
+                        text: "Tillägg";
+                        color: Theme.text-primary;
+                        font-family: Theme.font-family;
+                        font-size: 22px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Text {
+                    text: "Hantera uppackade WebView2-tillägg (MV3 och teststöd för MV2). Avstängt = noll extra minnesanvändning.";
+                    color: Theme.text-secondary;
+                    font-family: Theme.font-family;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+            }
+
+            HorizontalLayout {
+                horizontal-stretch: 0;
+                spacing: 10px;
+                alignment: center;
+
+                Text {
+                    text: root.extensions-enabled ? "På" : "Av";
+                    color: root.extensions-enabled ? Theme.text-primary : Theme.text-secondary;
+                    font-family: Theme.font-family;
+                    font-size: 13px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+
+                ExtToggleSwitch {
+                    y: (parent.height - self.height) / 2;
+                    checked: root.extensions-enabled;
+                    accessible-name: "Aktivera webbläsartillägg";
+                    toggled(v) => { root.set-extensions-enabled(v); }
+                }
+            }
+        }
+
+        // Restart banner when setting diverges from active WebView2 environment
+        if root.restart-required : Rectangle {
+            height: restart-lay.preferred-height;
+            border-radius: Theme.radius-md;
+            background: #36281c;
+            border-width: 1px;
+            border-color: #7c542e;
+
+            restart-lay := HorizontalLayout {
+                padding: 12px;
+                spacing: 10px;
+
+                Text {
+                    text: "Starta om SimpleBrowser för att ändringen av tilläggsstöd ska gälla.";
+                    color: #f6d7b0;
+                    font-family: Theme.font-family;
+                    font-size: 13px;
+                    font-weight: 500;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        // Action bar
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: start;
+
+            ExtActionButton {
+                label: "Lägg till uppackat tillägg…";
+                primary: true;
+                enabled: root.extensions-enabled && root.active-in-session;
+                clicked => { root.pick-and-add(); }
+            }
+
+            ExtActionButton {
+                label: "Uppdatera lista";
+                enabled: root.extensions-enabled && root.active-in-session;
+                clicked => { root.refresh-list(); }
+            }
+
+            if root.status-message != "" : Text {
+                horizontal-stretch: 1;
+                text: root.status-message;
+                color: Theme.text-secondary;
+                font-family: Theme.font-family;
+                font-size: 12.5px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        // Empty state
+        if root.rows.length == 0 : Rectangle {
+            vertical-stretch: 1;
+            border-radius: Theme.radius-md;
+            background: Theme.bg-card;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+
+            VerticalLayout {
+                alignment: center;
+                spacing: 8px;
+                padding: 24px;
+
+                Text {
+                    text: root.extensions-enabled
+                        ? (root.active-in-session
+                            ? "Inga tillägg installerade ännu"
+                            : "Starta om SimpleBrowser för att börja lägga till tillägg")
+                        : "Webbläsartillägg är avstängda";
+                    color: Theme.text-primary;
+                    font-family: Theme.font-family;
+                    font-size: 15px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                }
+
+                Text {
+                    text: root.extensions-enabled
+                        ? "Klicka på \"Lägg till uppackat tillägg…\" och välj en mapp som innehåller manifest.json."
+                        : "Slå på reglaget uppe till höger och starta om webbläsaren för att aktivera stöd för tillägg.";
+                    color: Theme.text-secondary;
+                    font-family: Theme.font-family;
+                    font-size: 12.5px;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        // Installed extension list
+        if root.rows.length > 0 : ListView {
+            vertical-stretch: 1;
+
+            for ext in root.rows : Rectangle {
+                height: card-col.preferred-height + 10px;
+                background: transparent;
+
+                Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: card-col.preferred-height;
+                    border-radius: Theme.radius-md;
+                    background: Theme.bg-card;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+
+                    card-col := VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+
+                        HorizontalLayout {
+                            spacing: 12px;
+                            alignment: stretch;
+
+                            // Icon
+                            Rectangle {
+                                width: 38px;
+                                height: 38px;
+                                border-radius: Theme.radius-sm;
+                                background: Theme.bg-input;
+                                horizontal-stretch: 0;
+
+                                if ext.has-icon : Image {
+                                    x: 5px;
+                                    y: 5px;
+                                    width: 28px;
+                                    height: 28px;
+                                    source: ext.icon;
+                                    image-fit: contain;
+                                }
+
+                                if !ext.has-icon : Image {
+                                    x: 10px;
+                                    y: 10px;
+                                    width: 18px;
+                                    height: 18px;
+                                    source: @image-url("icons/extension.svg");
+                                    colorize: ext.enabled ? Theme.accent : Theme.text-muted;
+                                    image-fit: contain;
+                                }
+                            }
+
+                            // Name, badges, description, path
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 3px;
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: start;
+
+                                    Text {
+                                        text: ext.name;
+                                        color: ext.enabled ? Theme.text-primary : Theme.text-secondary;
+                                        font-family: Theme.font-family;
+                                        font-size: 14.5px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+
+                                    if ext.version != "" : Text {
+                                        text: "v" + ext.version;
+                                        color: Theme.text-muted;
+                                        font-family: Theme.font-family;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                    }
+
+                                    if ext.manifest-version > 0 : Rectangle {
+                                        y: (parent.height - self.height) / 2;
+                                        height: 18px;
+                                        width: mv-lbl.preferred-width + 10px;
+                                        border-radius: 4px;
+                                        background: ext.manifest-version == 3 ? #233349 : #3c2f1e;
+
+                                        mv-lbl := Text {
+                                            text: "MV" + ext.manifest-version;
+                                            color: ext.manifest-version == 3 ? #7eb8ff : #f2b76b;
+                                            font-family: Theme.font-family;
+                                            font-size: 10.5px;
+                                            font-weight: 600;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                if ext.description != "" : Text {
+                                    text: ext.description;
+                                    color: Theme.text-secondary;
+                                    font-family: Theme.font-family;
+                                    font-size: 12.5px;
+                                    wrap: word-wrap;
+                                }
+
+                                if ext.path != "" : Text {
+                                    text: ext.path;
+                                    color: Theme.text-muted;
+                                    font-family: Theme.font-family;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                }
+                            }
+
+                            // Enabled switch
+                            HorizontalLayout {
+                                horizontal-stretch: 0;
+                                spacing: 8px;
+                                alignment: center;
+
+                                Text {
+                                    text: ext.enabled ? "Aktiverad" : "Avstängd";
+                                    color: ext.enabled ? Theme.text-secondary : Theme.text-muted;
+                                    font-family: Theme.font-family;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+
+                                ExtToggleSwitch {
+                                    y: (parent.height - self.height) / 2;
+                                    checked: ext.enabled;
+                                    enabled: root.active-in-session;
+                                    accessible-name: "Aktivera " + ext.name;
+                                    toggled(v) => { root.toggle-enabled(ext.id, v); }
+                                }
+                            }
+                        }
+
+                        // Action buttons row
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+
+                            ExtActionButton {
+                                label: ext.pinned ? "Fäst" : "Fäst i verktygsfältet";
+                                toggled: ext.pinned;
+                                clicked => { root.toggle-pinned(ext.id, !ext.pinned); }
+                            }
+
+                            if ext.enabled && ext.has-popup : ExtActionButton {
+                                label: "Öppna popup";
+                                enabled: root.active-in-session;
+                                clicked => { root.open-popup(ext.id); }
+                            }
+
+                            if ext.enabled && ext.has-options : ExtActionButton {
+                                label: "Inställningar";
+                                enabled: root.active-in-session;
+                                clicked => { root.open-options(ext.id); }
+                            }
+
+                            Rectangle { horizontal-stretch: 1; }
+
+                            ExtActionButton {
+                                label: "Ta bort";
+                                danger: true;
+                                enabled: root.active-in-session;
+                                clicked => { root.remove-extension(ext.id); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

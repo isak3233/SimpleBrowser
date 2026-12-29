@@ -1334,6 +1334,15 @@ pub fn show_pick_folder_dialog_blocking(
     owner: Option<isize>,
     initial_dir: &Path,
 ) -> Result<Option<PathBuf>, String> {
+    show_pick_folder_dialog_with_title_blocking(owner, initial_dir, "Välj nedladdningsmapp")
+}
+
+/// Runs the native Windows Folder Picker dialog with a custom title on a dedicated STA thread.
+pub fn show_pick_folder_dialog_with_title_blocking(
+    owner: Option<isize>,
+    initial_dir: &Path,
+    title: &str,
+) -> Result<Option<PathBuf>, String> {
     let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     let need_uninit = com_hr.is_ok();
 
@@ -1344,7 +1353,8 @@ pub fn show_pick_folder_dialog_blocking(
         unsafe {
             let opts = dialog.GetOptions().unwrap_or_default();
             let _ = dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
-            let _ = dialog.SetTitle(w!("Välj nedladdningsmapp"));
+            let title_h = HSTRING::from(title);
+            let _ = dialog.SetTitle(PCWSTR(title_h.as_ptr()));
 
             if initial_dir.is_dir() {
                 let dir_h = HSTRING::from(initial_dir.as_os_str());

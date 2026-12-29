@@ -85,6 +85,11 @@ pub enum ScriptCommand {
     OpenBookmarks,
     OpenSettings,
     OpenDownloads,
+    OpenExtensions,
+    ExtensionAdd(String),
+    ExtensionSetEnabled(String, bool),
+    ExtensionRemove(String),
+    ExtensionOpenPopup(String),
     HistorySearch(String),
     HistoryDelete(String),
     HistoryClear(String),
@@ -431,6 +436,36 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptCommand>, String> {
             "open-bookmarks" | "open_bookmarks" => ScriptCommand::OpenBookmarks,
             "open-settings" | "open_settings" => ScriptCommand::OpenSettings,
             "open-downloads" | "open_downloads" => ScriptCommand::OpenDownloads,
+            "open-extensions" | "open_extensions" => ScriptCommand::OpenExtensions,
+            "ext-add" | "ext_add" => {
+                if arg.is_empty() {
+                    return Err("script: 'ext-add' requires a folder path".into());
+                }
+                ScriptCommand::ExtensionAdd(arg.to_string())
+            }
+            "ext-toggle" | "ext_toggle" => {
+                let (id, state) = arg
+                    .split_once(char::is_whitespace)
+                    .ok_or_else(|| "script: 'ext-toggle' requires <id> <on|off>".to_string())?;
+                let on = match state.trim().to_ascii_lowercase().as_str() {
+                    "1" | "true" | "on" | "yes" => true,
+                    "0" | "false" | "off" | "no" => false,
+                    _ => return Err("script: 'ext-toggle' state must be on or off".into()),
+                };
+                ScriptCommand::ExtensionSetEnabled(id.trim().to_string(), on)
+            }
+            "ext-remove" | "ext_remove" => {
+                if arg.is_empty() {
+                    return Err("script: 'ext-remove' requires an extension id".into());
+                }
+                ScriptCommand::ExtensionRemove(arg.to_string())
+            }
+            "ext-popup" | "ext_popup" => {
+                if arg.is_empty() {
+                    return Err("script: 'ext-popup' requires an extension id".into());
+                }
+                ScriptCommand::ExtensionOpenPopup(arg.to_string())
+            }
             "setting-set" | "setting_set" => {
                 let (key, val) = match arg.split_once(char::is_whitespace) {
                     Some((k, v)) => (k.trim().to_ascii_lowercase(), v.trim().to_string()),
@@ -609,6 +644,7 @@ pub struct DumpContext<'a> {
     pub phase5_json: Option<&'a str>,
     pub settings_json: Option<&'a str>,
     pub downloads_json: Option<&'a str>,
+    pub extensions_json: Option<&'a str>,
 }
 
 pub fn format_dump_json_line(ctx: &DumpContext<'_>) -> String {
@@ -625,6 +661,7 @@ pub fn format_dump_json_line(ctx: &DumpContext<'_>) -> String {
         phase5_json,
         settings_json,
         downloads_json,
+        extensions_json,
     } = *ctx;
     let mut out = String::with_capacity(512);
     out.push('{');
@@ -741,6 +778,11 @@ pub fn format_dump_json_line(ctx: &DumpContext<'_>) -> String {
         out.push_str(downloads);
     }
 
+    if let Some(extensions) = extensions_json {
+        out.push_str(",\"extensions\":");
+        out.push_str(extensions);
+    }
+
     out.push('}');
     out
 }
@@ -855,6 +897,7 @@ mod tests {
             phase5_json: Some("{\"popup_visible\":false}"),
             settings_json: Some("{\"search_engine\":\"google\"}"),
             downloads_json: Some("{\"active_count\":0}"),
+            extensions_json: Some("{\"enabled\":false}"),
         });
         assert!(!line.contains('\n'));
         assert!(line.contains("\"label\":\"init\""));

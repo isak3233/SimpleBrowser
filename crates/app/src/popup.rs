@@ -64,8 +64,8 @@ const SUGGESTIONS_MIN_WIDTH_LOGICAL: f32 = 280.0;
 const SUGGESTIONS_MAX_WIDTH_LOGICAL: f32 = 760.0;
 
 const MENU_WIDTH_LOGICAL: f32 = 276.0;
-/// 12px padding + 10*32px items + 34px zoom row + 3*9px dividers = 393px.
-const MENU_HEIGHT_LOGICAL: f32 = 393.0;
+/// 12px padding + 11*32px items + 34px zoom row + 3*9px dividers = 425px.
+const MENU_HEIGHT_LOGICAL: f32 = 425.0;
 
 const POPUP_GAP_LOGICAL: f32 = 4.0;
 const MONITOR_EDGE_MARGIN_LOGICAL: f32 = 4.0;
@@ -111,6 +111,7 @@ pub enum MenuAction {
     ZoomIn,
     Print,
     Downloads,
+    Extensions,
     Settings,
     Restart,
     Exit,
@@ -1401,6 +1402,7 @@ impl PopupController {
         popup.on_menu_zoom_in(wire_menu(MenuAction::ZoomIn, false));
         popup.on_menu_print(wire_menu(MenuAction::Print, true));
         popup.on_menu_downloads(wire_menu(MenuAction::Downloads, true));
+        popup.on_menu_extensions(wire_menu(MenuAction::Extensions, true));
         popup.on_menu_settings(wire_menu(MenuAction::Settings, true));
         popup.on_menu_restart(wire_menu(MenuAction::Restart, true));
         popup.on_menu_exit(wire_menu(MenuAction::Exit, true));
