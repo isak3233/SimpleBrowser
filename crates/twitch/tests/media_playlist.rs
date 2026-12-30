@@ -159,6 +159,25 @@ fn broken_and_oversize_snapshots_never_certify_a_clean_edge() {
 }
 
 #[test]
+fn detects_ad_daterange_without_class_via_attributes_or_id() {
+    let by_attr = "#EXTM3U
+#EXT-X-DATERANGE:ID=\"custom-1\",DURATION=4,X-TV-TWITCH-AD-ROLL-TYPE=\"MIDROLL\"
+#EXTINF:2,live
+a.ts";
+    let p = parse_media_playlist(by_attr).unwrap();
+    assert!(p.has_any_ad());
+    assert_eq!(p.report().edge, Content::Ad);
+
+    let by_id = "#EXTM3U
+#EXT-X-DATERANGE:ID=\"stitched-ad-99\",DURATION=4
+#EXTINF:2,live
+a.ts";
+    let p2 = parse_media_playlist(by_id).unwrap();
+    assert!(p2.has_any_ad());
+    assert_eq!(p2.report().edge, Content::Ad);
+}
+
+#[test]
 fn debug_hides_all_remote_text() {
     let text = "#EXTM3U\n#EXT-X-DATERANGE:ID=SECRET,CLASS=SECRET,X-TV-TWITCH-AD-A=SECRET\n#EXTINF:2,SECRET\nhttps://SECRET";
     let debug = format!("{:?}", parse_media_playlist(text).unwrap());

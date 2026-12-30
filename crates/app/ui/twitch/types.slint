@@ -228,7 +228,6 @@ export enum TwitchView {
 
 export enum TwitchLoginState {
     logged-out,
-    needs-client-id,
     requesting,
     waiting,
     error,
@@ -271,15 +270,10 @@ export global TwitchShell {
 
 export global TwitchLogin {
     in property <TwitchLoginState> state: TwitchLoginState.logged-out;
-    in property <string> user-code: "";
     in property <string> message: "";
-    in-out property <string> client-id-text: "";
 
-    callback submit-client-id(string);
     callback open-verification();
-    callback copy-code();
     callback cancel();
-    callback open-help();
 }
 
 export global TwitchChannel {
@@ -399,6 +393,7 @@ export global TwitchChannel {
     in-out property <bool> chat-animated-emotes: true;
     in-out property <bool> chat-readable-colors: true;
     in-out property <bool> chat-pause-on-hover: false;
+    in-out property <bool> chat-show-deleted: false;
     in-out property <string> chat-filter-words: "";
     in property <[string]> chat-rules: [];
 
@@ -434,7 +429,7 @@ export global TwitchChannel {
     callback open-reply-thread(string);
     callback close-reply-thread();
     callback toggle-viewer-list(bool);
-    callback update-chat-settings(bool, int, bool, bool, bool, string);
+    callback update-chat-settings(bool, int, bool, bool, bool, bool, string);
     callback popout-chat();
     callback record-emote-used(string);
     callback chat-input-edited(string);

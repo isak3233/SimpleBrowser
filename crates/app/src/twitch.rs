@@ -44,7 +44,9 @@ use crate::memory::{self, app_data_dir};
 use crate::player::{
     MpvPlaybackState, MpvPlayer, preload_library, release_preloaded_library, trim_after_teardowns,
 };
-use crate::player_overlay::{OverlayAction, OverlayState, StreamMarker};
+#[cfg(test)]
+use crate::player_overlay::StreamMarker;
+use crate::player_overlay::{OverlayAction, OverlayState};
 use crate::twitch_util::{
     RetryDecision, SettingsWriter, StreamRetryState, TwitchSettings, format_short_sv,
     format_uptime, format_viewers_sv, local_hhmm, localize_category_sv, match_preferred_quality,
@@ -172,6 +174,7 @@ pub enum TwitchEvent {
         animated_emotes: bool,
         readable_colors: bool,
         pause_on_hover: bool,
+        show_deleted: bool,
         filter_words: String,
     },
     PopoutChat,
@@ -542,11 +545,19 @@ fn place_video(client: (i32, i32), video: PhysicalBounds, top: i32) -> (Physical
     (bounds, top.saturating_sub(video.y).clamp(0, bounds.height))
 }
 
-/// How long a muted or paused background tab keeps decoding video.
+/// Default delay before a muted or paused background tab stops decoding video.
 const HIDDEN_VIDEO_GRACE: Duration = Duration::from_secs(60);
 
-fn hidden_video_expired(hidden_since: Option<Instant>, unheard: bool, now: Instant) -> bool {
-    unheard && hidden_since.is_some_and(|t| now.duration_since(t) >= HIDDEN_VIDEO_GRACE)
+fn hidden_video_expired(
+    hidden_since: Option<Instant>,
+    unheard: bool,
+    grace: Option<Duration>,
+    now: Instant,
+) -> bool {
+    let Some(grace) = grace else {
+        return false;
+    };
+    unheard && hidden_since.is_some_and(|t| now.duration_since(t) >= grace)
 }
 
 impl ChannelTabState {
@@ -867,12 +878,13 @@ pub fn wire_ui(ui: &MainWindow, post: EventPoster) {
     on!(TwitchChannel.on_open_reply_thread(id) => E::OpenReplyThread(id.into()));
     on!(TwitchChannel.on_close_reply_thread() => E::CloseReplyThread);
     on!(TwitchChannel.on_toggle_viewer_list(open) => E::ToggleViewerList(open));
-    on!(TwitchChannel.on_update_chat_settings(ts, fs, anim, read, pause, filt) => E::UpdateChatSettings {
+    on!(TwitchChannel.on_update_chat_settings(ts, fs, anim, read, pause, show_del, filt) => E::UpdateChatSettings {
         timestamps: ts,
         font_size: fs,
         animated_emotes: anim,
         readable_colors: read,
         pause_on_hover: pause,
+        show_deleted: show_del,
         filter_words: filt.into(),
     });
     on!(TwitchChannel.on_popout_chat() => E::PopoutChat);
@@ -1104,6 +1116,7 @@ pub struct TwitchController {
     /// Kept while the app runs, so that a new client needs no new page.
     integrity: RefCell<Option<CachedIntegrity>>,
     auto_claim: Cell<bool>,
+    hidden_video_grace: Cell<Option<Duration>>,
     /// Channel ids being followed or unfollowed, for `dump`.
     following_busy: RefCell<HashSet<String>>,
     shown_order: Cell<u64>,
@@ -1175,10 +1188,15 @@ impl TwitchController {
             web_epoch: Cell::new(0),
             integrity: RefCell::new(None),
             auto_claim: Cell::new(false),
+            hidden_video_grace: Cell::new(Some(HIDDEN_VIDEO_GRACE)),
             following_busy: RefCell::default(),
             shown_order: Cell::new(0),
             ads: Default::default(),
         })
+    }
+
+    pub fn set_hidden_video_grace(&self, grace: Option<Duration>) {
+        self.hidden_video_grace.set(grace);
     }
 
     pub fn set_owner_hwnd(&self, hwnd: isize) {
@@ -1770,16 +1788,18 @@ impl TwitchController {
         // Bound to locals first: a `Ref` in the `if let` would live through the body, and
         // opening borrows the maps mutably.
         let ch_info = self.channels.borrow().get(&tab_id).map(|c| {
-            let live_url = (c.status == TwitchStatus::Live)
-                .then(|| c.current_quality().map(|q| q.url.clone()))
+            let live_q = (c.status == TwitchStatus::Live)
+                .then(|| c.current_quality().map(|q| (q.id.clone(), q.url.clone())))
                 .flatten()
-                .filter(|u| !u.is_empty());
-            (c.login.clone(), c.muted, live_url)
+                .filter(|(_, u)| !u.is_empty());
+            (c.login.clone(), c.muted, live_q)
         });
-        if let Some((login, prev_muted, live_url)) = ch_info {
+        if let Some((login, prev_muted, live_q)) = ch_info {
             let is_active = self.active_tab_id.get() == Some(tab_id);
             let existing_player = self.players.borrow().get(&tab_id).cloned();
-            if let (Some(url), Some(player)) = (live_url, existing_player)
+            let play_url = live_q
+                .map(|(qid, url)| self.ads_playback_url(tab_id, &login, &qid, &url));
+            if let (Some(url), Some(player)) = (play_url, existing_player)
                 && player.load_url(&url).is_ok()
             {
                 self.ads_main_loaded(tab_id);
@@ -2303,6 +2323,7 @@ impl TwitchController {
                 animated_emotes,
                 readable_colors,
                 pause_on_hover,
+                show_deleted,
                 filter_words,
             } => {
                 let fs = font_size.clamp(12, 18) as u8;
@@ -2312,6 +2333,7 @@ impl TwitchController {
                     s.chat_animated_emotes = animated_emotes;
                     s.chat_readable_colors = readable_colors;
                     s.chat_pause_on_hover = pause_on_hover;
+                    s.chat_show_deleted = show_deleted;
                     s.chat_filter_words = filter_words.clone();
                 });
                 if !animated_emotes {
@@ -2327,6 +2349,7 @@ impl TwitchController {
                         tc.set_chat_animated_emotes(animated_emotes);
                         tc.set_chat_readable_colors(readable_colors);
                         tc.set_chat_pause_on_hover(pause_on_hover);
+                        tc.set_chat_show_deleted(show_deleted);
                         tc.set_chat_filter_words(SharedString::from(filter_words.as_str()));
                     }
                     self.repopulate_chat_model_for_tab(tab_id);
@@ -2593,6 +2616,7 @@ impl TwitchController {
 
     /// Stops video decoding in background tabs nobody listens to (muted or paused) to save memory.
     fn stop_unheard_hidden_video(&self, now: Instant) {
+        let grace = self.hidden_video_grace.get();
         let settings = self.current_settings();
         let vol_zero = settings.volume <= 0.001;
         let stop: Vec<i32> = self
@@ -2601,7 +2625,7 @@ impl TwitchController {
             .iter_mut()
             .filter(|(_, ch)| {
                 let unheard = self.env_muted || ch.muted || vol_zero || ch.paused;
-                ch.vid_enabled && hidden_video_expired(ch.hidden_since, unheard, now)
+                ch.vid_enabled && hidden_video_expired(ch.hidden_since, unheard, grace, now)
             })
             .map(|(&id, ch)| {
                 ch.vid_enabled = false;
@@ -3223,7 +3247,14 @@ impl TwitchController {
 
         let player = self.players.borrow().get(&tab_id).cloned();
         if let Some(player) = player {
-            let _ = player.load_url(&chosen.url);
+            let login = self
+                .channels
+                .borrow()
+                .get(&tab_id)
+                .map(|c| c.login.clone())
+                .unwrap_or_default();
+            let play_url = self.ads_playback_url(tab_id, &login, &chosen.id, &chosen.url);
+            let _ = player.load_url(&play_url);
             self.ads_main_loaded(tab_id);
             self.sync_active_mpv_bounds(parent_hwnd, true);
         }
@@ -3250,23 +3281,24 @@ impl TwitchController {
         {
             return self.start_awaited_stream(tab_id);
         }
-        let (paused, resume_url, ch_muted) = {
+        let (paused, resume_info, ch_muted) = {
             let mut channels = self.channels.borrow_mut();
             if let Some(ch) = channels.get_mut(&tab_id) {
                 if ch.status != TwitchStatus::Live {
                     return Vec::new();
                 }
                 ch.paused = !ch.paused;
-                let resume_url = if !ch.paused {
+                let resume_info = if !ch.paused {
                     ch.retry.reset();
                     ch.fetch_started = None;
                     ch.mpv_loaded_at = Some(Instant::now());
                     ch.mpv_stalled_since = None;
-                    ch.current_quality().map(|q| q.url.clone())
+                    ch.current_quality()
+                        .map(|q| (ch.login.clone(), q.id.clone(), q.url.clone()))
                 } else {
                     None
                 };
-                (ch.paused, resume_url, ch.muted)
+                (ch.paused, resume_info, ch.muted)
             } else {
                 drop(channels);
                 let mut homes = self.homes.borrow_mut();
@@ -3297,9 +3329,10 @@ impl TwitchController {
         if let Some(player) = player {
             if paused {
                 let _ = player.set_paused(true);
-            } else if let Some(url) = resume_url {
+            } else if let Some((login, qid, url)) = resume_info {
                 // Jump to live edge on resume by reloading the variant stream URL.
-                let _ = player.load_url(&url);
+                let play_url = self.ads_playback_url(tab_id, &login, &qid, &url);
+                let _ = player.load_url(&play_url);
                 self.ads_resumed(tab_id);
             } else {
                 let _ = player.set_paused(false);
@@ -3754,11 +3787,6 @@ impl TwitchController {
             let channels = self.channels.borrow();
             if let Some(ch) = channels.get(&tab_id) {
                 let live = ch.status == TwitchStatus::Live;
-                let markers = if live {
-                    build_overlay_markers(&ch.stream_markers)
-                } else {
-                    Vec::new()
-                };
                 OverlayState {
                     playing: live && !ch.paused,
                     muted: self.env_muted || ch.muted,
@@ -3783,7 +3811,7 @@ impl TwitchController {
                     } else {
                         String::new()
                     },
-                    markers,
+                    markers: Vec::new(),
                 }
             } else {
                 drop(channels);
@@ -4105,10 +4133,17 @@ impl TwitchController {
 
                 let settings = self.current_settings();
                 let eff_muted = self.env_muted || ch_muted;
+                let login = self
+                    .channels
+                    .borrow()
+                    .get(&tab_id)
+                    .map(|c| c.login.clone())
+                    .unwrap_or_default();
+                let play_url = self.ads_playback_url(tab_id, &login, &chosen.id, &chosen.url);
                 let _ = player.set_volume(settings.volume);
                 let _ = player.set_mute(eff_muted);
                 let _ = player.set_video_enabled(vid_enabled);
-                let _ = player.load_url(&chosen.url);
+                let _ = player.load_url(&play_url);
                 if paused {
                     let _ = player.set_paused(true);
                 }
@@ -5562,6 +5597,7 @@ impl TwitchController {
         tc.set_chat_animated_emotes(s.chat_animated_emotes);
         tc.set_chat_readable_colors(s.chat_readable_colors);
         tc.set_chat_pause_on_hover(s.chat_pause_on_hover);
+        tc.set_chat_show_deleted(s.chat_show_deleted);
         tc.set_chat_filter_words(SharedString::from(s.chat_filter_words.as_str()));
         self.sync_channel_about_ui(tab_id, tc);
         self.sync_channel_content_ui(tab_id, tc);
@@ -6488,7 +6524,8 @@ impl TwitchController {
         let msg = &stored.msg;
         let settings = self.current_settings();
         let [r, g, b] = name_color_rgb_opt(&msg.login, msg.color, settings.chat_readable_colors);
-        let animate_emotes = settings.chat_animated_emotes;
+        let animate_emotes = settings.chat_animated_emotes && !stored.deleted;
+        let show_deleted = settings.chat_show_deleted;
         let mut referenced_urls = Vec::new();
 
         let mut badge_items = Vec::new();
@@ -6509,7 +6546,7 @@ impl TwitchController {
 
         let mut tokens = Vec::new();
         let mut animated_tokens = Vec::new();
-        if !stored.deleted {
+        if !stored.deleted || show_deleted {
             for frag in &msg.fragments {
                 match frag {
                     Fragment::Text(text) => {
@@ -8192,6 +8229,7 @@ fn push_stream_marker(ch: &mut ChannelTabState, key: &str, label: String) -> boo
     true
 }
 
+#[cfg(test)]
 fn build_overlay_markers(events: &[(Instant, String)]) -> Vec<StreamMarker> {
     if events.is_empty() {
         return Vec::new();
@@ -8528,11 +8566,33 @@ mod tests {
     #[test]
     fn hidden_video_stops_only_when_unheard_for_a_while() {
         let start = Instant::now();
+        let grace = Some(HIDDEN_VIDEO_GRACE);
         let later = start + HIDDEN_VIDEO_GRACE;
-        assert!(!hidden_video_expired(None, true, later));
-        assert!(!hidden_video_expired(Some(start), false, later));
-        assert!(!hidden_video_expired(Some(start), true, start));
-        assert!(hidden_video_expired(Some(start), true, later));
+        assert!(!hidden_video_expired(None, true, grace, later));
+        assert!(!hidden_video_expired(Some(start), false, grace, later));
+        assert!(!hidden_video_expired(Some(start), true, grace, start));
+        assert!(hidden_video_expired(Some(start), true, grace, later));
+        // "Aldrig" (`None`) never disables background video decoding.
+        assert!(!hidden_video_expired(
+            Some(start),
+            true,
+            None,
+            start + Duration::from_secs(24 * 3600)
+        ));
+        // Custom 5 minute timeout.
+        let five_min = Some(Duration::from_secs(5 * 60));
+        assert!(!hidden_video_expired(
+            Some(start),
+            true,
+            five_min,
+            start + Duration::from_secs(299)
+        ));
+        assert!(hidden_video_expired(
+            Some(start),
+            true,
+            five_min,
+            start + Duration::from_secs(300)
+        ));
     }
 
     #[test]
@@ -9083,6 +9143,59 @@ mod tests {
 
         assert_eq!(localize_badge_title_sv("broadcaster", Some("Broadcaster")), "Sändare");
         assert_eq!(localize_badge_title_sv("subscriber", Some("6-Month Subscriber")), "6-Month Subscriber");
+    }
+
+    #[test]
+    fn deleted_messages_keep_original_fragments_for_bttv_toggle() {
+        let mut ch = ChannelTabState::new("demo".into(), 1);
+        let msg = ChatMessage {
+            id: "m1".into(),
+            login: "alice".into(),
+            display_name: "Alice".into(),
+            color: None,
+            badges: Vec::new(),
+            fragments: vec![Fragment::Text("borttaget men synligt".into())],
+            is_action: false,
+            reply_to: None,
+            reply_parent_id: None,
+            reply_body: None,
+            is_highlight: false,
+            bits: 0,
+            system_text: None,
+            system_kind: SystemKind::None,
+            gift_count: 0,
+            announcement: None,
+        };
+        let mut msg2 = msg.clone();
+        msg2.id = "m2".into();
+        msg2.login = "bob".into();
+        msg2.display_name = "Bob".into();
+        msg2.fragments = vec![Fragment::Text("rensad användare".into())];
+
+        let _ = TwitchController::apply_chat_event_to_storage(&mut ch, ChatEvent::Message(msg), 100);
+        let _ = TwitchController::apply_chat_event_to_storage(&mut ch, ChatEvent::Message(msg2), 100);
+        let _ = TwitchController::apply_chat_event_to_storage(
+            &mut ch,
+            ChatEvent::DeleteMessage { id: "m1".into() },
+            100,
+        );
+        let _ = TwitchController::apply_chat_event_to_storage(
+            &mut ch,
+            ChatEvent::ClearUser {
+                login: "bob".into(),
+            },
+            100,
+        );
+        assert!(ch.stored_chat[0].deleted);
+        assert_eq!(
+            ch.stored_chat[0].msg.fragments,
+            vec![Fragment::Text("borttaget men synligt".into())]
+        );
+        assert!(ch.stored_chat[1].deleted);
+        assert_eq!(
+            ch.stored_chat[1].msg.fragments,
+            vec![Fragment::Text("rensad användare".into())]
+        );
     }
 
     #[test]

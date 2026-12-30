@@ -161,6 +161,8 @@ pub struct Settings {
     pub twitch_auto_claim: bool,
     /// Play another stream line while Twitch runs an ad.
     pub twitch_block_ads: bool,
+    /// Minutes before muted/paused background Twitch tabs disable video decoding: `0` (never), `1`, `5`, `15`, or `60`.
+    pub twitch_hidden_video_minutes: u32,
     /// Hidden tab auto-suspend delay in minutes: `0` (off), `5`, `15`, or `60`.
     pub suspend_after_minutes: u32,
     /// Default web page zoom percentage (25..=500).
@@ -187,6 +189,7 @@ impl Default for Settings {
             auto_update: true,
             twitch_auto_claim: true,
             twitch_block_ads: true,
+            twitch_hidden_video_minutes: 1,
             suspend_after_minutes: 5,
             default_zoom_percent: 100,
             extensions_enabled: false,
@@ -222,6 +225,16 @@ impl Settings {
     #[cfg(test)]
     pub fn search_url(&self, query: &str) -> String {
         build_search_url(self.effective_search_template(), query)
+    }
+
+    pub fn twitch_hidden_video_grace(&self) -> Option<Duration> {
+        if self.twitch_hidden_video_minutes == 0 {
+            None
+        } else {
+            Some(Duration::from_secs(
+                u64::from(self.twitch_hidden_video_minutes) * 60,
+            ))
+        }
     }
 
     pub fn suspend_duration(&self) -> Option<Duration> {
@@ -292,6 +305,10 @@ impl Settings {
         map.insert(
             "twitch_block_ads".to_string(),
             Value::Bool(self.twitch_block_ads),
+        );
+        map.insert(
+            "twitch_hidden_video_minutes".to_string(),
+            Value::from(self.twitch_hidden_video_minutes),
         );
         map.insert(
             "suspend_after_minutes".to_string(),
@@ -444,6 +461,13 @@ pub fn build_search_url(template: &str, query: &str) -> String {
     }
 }
 
+pub fn normalize_twitch_hidden_video_minutes(raw: u32) -> Option<u32> {
+    match raw {
+        0 | 1 | 5 | 15 | 60 => Some(raw),
+        _ => None,
+    }
+}
+
 pub fn normalize_suspend_minutes(raw: u32) -> Option<u32> {
     match raw {
         0 | 5 | 15 | 60 => Some(raw),
@@ -531,6 +555,13 @@ pub fn parse_settings_json(raw: &str) -> Settings {
     }
     if let Some(b) = map.get("twitch_block_ads").and_then(Value::as_bool) {
         out.twitch_block_ads = b;
+    }
+
+    if let Some(n) = map.get("twitch_hidden_video_minutes").and_then(Value::as_u64)
+        && let Ok(m) = u32::try_from(n)
+        && let Some(valid) = normalize_twitch_hidden_video_minutes(m)
+    {
+        out.twitch_hidden_video_minutes = valid;
     }
 
     if let Some(n) = map.get("suspend_after_minutes").and_then(Value::as_u64)
@@ -927,12 +958,35 @@ mod tests {
             auto_update: false,
             twitch_auto_claim: false,
             twitch_block_ads: false,
+            twitch_hidden_video_minutes: 15,
             suspend_after_minutes: 15,
             default_zoom_percent: 125,
             extensions_enabled: true,
             light_theme: true,
         };
 
+        assert_eq!(Settings::default().twitch_hidden_video_minutes, 1);
+        assert_eq!(
+            Settings::default().twitch_hidden_video_grace(),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            Settings {
+                twitch_hidden_video_minutes: 0,
+                ..Settings::default()
+            }
+            .twitch_hidden_video_grace(),
+            None
+        );
+        for valid in [0, 1, 5, 15, 60] {
+            assert_eq!(normalize_twitch_hidden_video_minutes(valid), Some(valid));
+        }
+        assert_eq!(normalize_twitch_hidden_video_minutes(99), None);
+        assert_eq!(
+            parse_settings_json(r#"{"twitch_hidden_video_minutes": 99}"#)
+                .twitch_hidden_video_minutes,
+            1
+        );
         assert!(!Settings::default().extensions_enabled);
         assert!(!Settings::default().light_theme);
 

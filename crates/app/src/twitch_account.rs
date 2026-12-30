@@ -1,5 +1,9 @@
-//! The Twitch account: logging in through a web tab, the saved login, following, chat sending and
-//! the emote picker.
+//! The Twitch account backed by a single twitch.tv web session (`auth-token` cookie).
+//!
+//! No custom OAuth Client-ID is required: logging in opens Twitch's normal sign-in page
+//! (or reuses an existing twitch.tv cookie session immediately), validates it once, fetches
+//! the user's profile via `currentUser`, and uses that single session for playback, followed
+//! live streams, follow state, channel points, user emotes, and sending chat messages.
 //!
 //! Everything here runs on the UI thread. Requests and file work go to short-lived workers that
 //! report back as [`AccountEvent`]s. A token never appears in an event's `Debug` output, a
@@ -14,8 +18,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use sb_twitch::{
-    AuthError, EmoteMap, Endpoints, FollowAge, HelixClient, HelixError, OAUTH_SCOPES, SendError,
-    StreamCard, UserEmote, Validated, WebError,
+    AuthError, EmoteMap, Endpoints, FollowAge, StreamCard, TwitchClient, UserEmote, Validated,
+    WebAuth, WebChatError, WebError,
 };
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel, Weak};
 use webview2_com::GetCookiesCompletedHandler;
@@ -23,9 +27,9 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2, ICoreWebView2
 use windows_core::{HSTRING, Interface, PWSTR};
 
 use crate::twitch::{AccountView, TwitchController};
-use crate::twitch_login::{self, Redirect, Secret};
+use crate::twitch_login::{self, Secret};
 use crate::twitch_util::{format_short_sv, parse_rfc3339_utc_secs};
-use crate::twitch_vault::{self, Saved, WebSaved};
+use crate::twitch_vault::{self, WebSaved};
 use crate::{
     EmoteItem, MainWindow, SidebarChannel, TwitchChannel, TwitchLogin, TwitchLoginState,
     TwitchShell,
@@ -35,6 +39,7 @@ const VALIDATE_EVERY: Duration = Duration::from_secs(60 * 60);
 const VALIDATE_RETRY: Duration = Duration::from_secs(5 * 60);
 const FOLLOWED_EVERY: Duration = Duration::from_secs(60);
 const FOLLOWING_EVERY: Duration = Duration::from_secs(60);
+const LOGIN_POLL_EVERY: Duration = Duration::from_millis(1500);
 const SIDEBAR_MAX: usize = 50;
 /// As many as the front page shows: every card has a thumbnail in memory.
 const FOLLOWING_VIEW_MAX: usize = 30;
@@ -45,24 +50,19 @@ const EMOTE_DIM: (u32, u32) = (56, 56);
 const WORKER_STACK_SIZE: usize = 256 * 1024;
 const FOLLOW_ERROR_SHOWN: Duration = Duration::from_secs(8);
 const MSG_FOLLOW_FAILED: &str = "Kunde inte ändra. Öppna kanalen som webbsida och försök där.";
-
-/// Points the account at a server on this computer instead of Twitch, for tests. Only
-/// `http://127.0.0.1:<port>` is accepted, and such a run has its own account file, so a real
-/// token never gets near it.
-const TEST_SERVER_VAR: &str = "SIMPLEBROWSER_TWITCH_TEST_SERVER";
-
 const MSG_EXPIRED: &str = "Logga in igen – inloggningen har gått ut.";
 const MSG_CANCELLED: &str = "Inloggningen avbröts. Du är inte inloggad.";
 const MSG_NOT_LOGGED_IN: &str = " Du är inte inloggad.";
-const MSG_WEB_CONNECTING: &str = "Kopplar uppspelningen…";
-const MSG_WEB_MISSING: &str = "Inloggad uppspelning kunde inte kopplas. Uppspelningen är anonym.";
-const MSG_WEB_OTHER: &str =
-    "Webbinloggningen gäller ett annat Twitch-konto. Uppspelningen är anonym.";
-const MSG_WEB_EXPIRED: &str =
-    "Inloggad uppspelning har gått ut. Logga in igen för att koppla den.";
+const MSG_LOGIN_TAB_WAIT: &str =
+    "Logga in på Twitch i fliken som öppnades. Fönstret stängs automatiskt när du är klar.";
+
+/// Points the account at a server on this computer instead of Twitch, for tests. Only
+/// `http://127.0.0.1:<port>` is accepted, and such a run has its own account file.
+const TEST_SERVER_VAR: &str = "SIMPLEBROWSER_TWITCH_TEST_SERVER";
 
 /// The public client id of twitch.tv itself, which its web token belongs to.
 const WEB_CLIENT_ID: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
+const TWITCH_LOGIN_URL: &str = "https://www.twitch.tv/login";
 
 #[derive(Debug)]
 pub enum AccountEvent {
@@ -73,7 +73,6 @@ pub enum AccountEvent {
     Logout,
     /// Log out here and remove the twitch.tv cookies of the web pages.
     LogoutWeb,
-    SaveClientId(String),
     SendChat(String),
     BeginReply(String),
     CancelReply,
@@ -81,16 +80,14 @@ pub enum AccountEvent {
     EmoteSearch(String),
     EmotesVisible(i32, i32),
     Script(String),
-    /// "Koppla uppspelning" in the settings.
-    ConnectWeb,
-    /// "Följ"/"Följer" with a web session.
+    /// "Följ"/"Följer" with the web session.
     ToggleFollowing,
 
     // From the browser.
-    /// The login tab's redirect has been caught.
-    Redirect,
     /// The login tab was closed or turned into something else.
     LoginTabGone(i32),
+    /// Periodic check while the Twitch login tab is open.
+    PollLoginCookies,
     ImagesReady,
     /// The answer to [`AccountAction::ReadWebSession`].
     WebCookies {
@@ -107,40 +104,41 @@ pub enum AccountEvent {
     // From workers. `epoch` changes with every login and logout; older results are ignored.
     Loaded {
         epoch: u64,
-        saved: Option<Saved>,
         web: Option<WebSaved>,
-    },
-    WebChecked {
-        epoch: u64,
-        result: Result<WebSaved, WebRefused>,
-    },
-    Checked {
-        epoch: u64,
-        result: Result<Validated, AuthError>,
     },
     Completed {
         epoch: u64,
         result: Result<Completed, String>,
     },
+    ProfileRefreshed {
+        epoch: u64,
+        result: Result<ProfileInfo, WebError>,
+    },
+    Checked {
+        epoch: u64,
+        result: Result<Validated, AuthError>,
+    },
     Followed {
         epoch: u64,
-        result: Result<Vec<StreamCard>, HelixError>,
+        result: Result<Vec<StreamCard>, WebError>,
     },
     FollowingKnown {
         epoch: u64,
         channel_id: String,
-        result: Result<Option<String>, HelixError>,
+        result: Result<Option<String>, WebError>,
     },
     Sent {
         epoch: u64,
         channel_id: String,
         text: String,
-        result: Result<(), SendError>,
+        reply: Option<String>,
+        fresh: bool,
+        result: Result<(), WebChatError>,
     },
     UserEmotes {
         epoch: u64,
         channel_id: String,
-        result: Result<Vec<UserEmote>, HelixError>,
+        result: Result<Vec<UserEmote>, WebError>,
     },
     Revoked {
         ok: bool,
@@ -174,38 +172,38 @@ pub struct WebCookies {
     pub device_id: Option<Secret>,
 }
 
-/// Why a web session was not taken into use.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WebRefused {
-    /// The token no longer works.
-    Invalid,
-    OtherAccount,
-    Unreachable,
+/// Cached user profile fields refreshed via `currentUser`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileInfo {
+    pub login: String,
+    pub display_name: String,
+    pub avatar_url: Option<String>,
 }
 
-/// A finished login.
+/// A finished web-session login.
 #[derive(Debug)]
 pub struct Completed {
-    pub saved: Saved,
+    pub saved: WebSaved,
     /// False if the account file could not be written.
     pub stored: bool,
 }
 
 struct Session {
-    saved: Saved,
-    helix: HelixClient,
+    saved: WebSaved,
+    client: TwitchClient,
 }
 
 struct Flow {
-    state: String,
-    client_id: String,
     started: Instant,
     /// The tab "Logga in" was pressed in.
     origin: i32,
     /// Whether that was a Twitch page, which then shows the login panel.
     from_twitch: bool,
     login_tab: Option<i32>,
-    /// The token has arrived and is being checked.
+    last_poll: Instant,
+    /// Waiting for an initial cookie check before opening the login tab.
+    checking_existing: bool,
+    /// The token has arrived and is being validated.
     completing: bool,
 }
 
@@ -222,6 +220,15 @@ struct Draft {
     /// Message id, name and text.
     reply: Option<(String, String, String)>,
     error: String,
+}
+
+struct PendingChat {
+    window_id: Option<u64>,
+    channel_id: String,
+    login: String,
+    text: String,
+    reply: Option<String>,
+    waiting: bool,
 }
 
 struct PickerEmote {
@@ -248,8 +255,7 @@ struct Picker {
     with_image: HashSet<usize>,
 }
 
-/// Per-window UI tracking inside [`TwitchAccount`] (kept apart so multiple windows can view
-/// different Twitch pages or channels at the same time).
+/// Per-window UI tracking inside [`TwitchAccount`].
 #[derive(Default)]
 struct WindowUiState {
     models_live: bool,
@@ -284,15 +290,9 @@ struct Inner {
     epoch: u64,
     stored: Stored,
     session: Option<Session>,
-    /// The web session of the same account, for logged-in playback.
-    web: Option<WebSaved>,
-    /// The web session is being read because of "Koppla uppspelning": log in if there is none.
-    web_connect: bool,
     flow: Option<Flow>,
     /// Shown in the settings page.
     notice: String,
-    /// `None` until read from disk.
-    client_override: Option<Option<String>>,
     had_tabs: bool,
     checking: bool,
     next_check: Instant,
@@ -317,6 +317,7 @@ struct Inner {
     drafts: HashMap<String, Draft>,
     /// Channel id of the message being sent; one at a time.
     sending: Option<String>,
+    pending_chat: Option<PendingChat>,
     picker: Option<Picker>,
 }
 
@@ -326,11 +327,8 @@ impl Inner {
             epoch: 1,
             stored: Stored::Unread,
             session: None,
-            web: None,
-            web_connect: false,
             flow: None,
             notice: String::new(),
-            client_override: None,
             had_tabs: false,
             checking: false,
             next_check: Instant::now(),
@@ -347,11 +345,11 @@ impl Inner {
             window_ui: HashMap::new(),
             drafts: HashMap::new(),
             sending: None,
+            pending_chat: None,
             picker: None,
         }
     }
 
-    /// Forgets everything that belongs to the account that was logged in.
     fn forget_user_data(&mut self) {
         self.followed = Vec::new();
         self.followed_loaded = false;
@@ -363,6 +361,7 @@ impl Inner {
         self.follow_jobs.clear();
         self.follow_failed = None;
         self.sending = None;
+        self.pending_chat = None;
         self.checking = false;
         self.version += 1;
     }
@@ -370,8 +369,7 @@ impl Inner {
 
 pub struct TwitchAccount {
     windows: RefCell<Vec<WindowTarget>>,
-    data_dir: PathBuf,
-    file: PathBuf,
+    legacy_file: PathBuf,
     web_file: PathBuf,
     endpoints: Endpoints,
     read_only: bool,
@@ -397,84 +395,50 @@ fn spawn_worker(task: impl FnOnce() -> AccountEvent + Send + 'static) {
         });
 }
 
-fn has_all_scopes(granted: &[String]) -> bool {
-    OAUTH_SCOPES
-        .split_whitespace()
-        .all(|scope| granted.iter().any(|g| g == scope))
+fn make_web_client(endpoints: &Endpoints, saved: &WebSaved) -> TwitchClient {
+    let device_id = saved.device_id.as_ref().map(|d| d.expose().to_string());
+    let auth = WebAuth::new(
+        saved.token.expose().to_string(),
+        saved.user_id.clone(),
+        device_id,
+    );
+    endpoints.web_client(auth)
 }
 
-/// Everything between the redirect and being logged in: check the token, ask who it is, save.
-/// Blocking. `file` is `None` in read-only mode.
-pub fn complete_login(
+/// Validates the twitch.tv `auth-token` cookie, fetches `currentUser` profile metadata,
+/// and saves `twitch_web.bin`. Blocking.
+pub fn complete_web_login(
     endpoints: &Endpoints,
-    client_id: &str,
-    token: Secret,
+    cookies: WebCookies,
     file: Option<&Path>,
 ) -> Result<Completed, String> {
     let validated = endpoints
-        .validate(token.expose())
+        .validate(cookies.token.expose())
         .map_err(|err| match err {
             AuthError::Invalid => "Twitch godkände inte inloggningen. Försök igen.".to_string(),
             other => other.user_message_sv(),
         })?;
-    if validated.client_id != client_id {
-        return Err("Inloggningen gäller ett annat klient-ID. Försök igen.".to_string());
-    }
-    if !has_all_scopes(&validated.scopes) {
-        let _ = endpoints.revoke(client_id, token.expose());
-        return Err("Alla behörigheter beviljades inte. Försök igen.".to_string());
-    }
-    let expires_at_unix = match validated.expires_in.as_secs() {
-        0 => 0,
-        secs => now_unix().saturating_add(secs as i64),
-    };
-    let helix = endpoints.implicit_client(
-        client_id.to_string(),
-        token.expose().to_string(),
-        expires_at_unix,
+    let device_str = cookies.device_id.as_ref().map(|d| d.expose().to_string());
+    let auth = WebAuth::new(
+        cookies.token.expose().to_string(),
         validated.user_id.clone(),
+        device_str,
     );
-    let me = helix.me().map_err(|err| err.user_message_sv())?;
-    let saved = Saved {
-        client_id: client_id.to_string(),
-        token,
-        user_id: validated.user_id,
-        login: validated.login,
-        display_name: me.display_name,
-        avatar_url: me.avatar_url,
-        expires_at_unix,
+    let client = endpoints.web_client(auth);
+    let (login, display_name, avatar_url) = match client.web_me() {
+        Ok(me) => (me.login, me.display_name, me.avatar_url),
+        Err(_) => (validated.login.clone(), validated.login.clone(), None),
     };
-    let stored = file.is_none_or(|path| twitch_vault::save(path, &saved).is_ok());
-    Ok(Completed { saved, stored })
-}
-
-/// Asks Twitch whose the web token is. Only the account that is logged in is accepted. Blocking.
-pub fn check_web_session(
-    endpoints: &Endpoints,
-    cookies: WebCookies,
-    user_id: &str,
-) -> Result<WebSaved, WebRefused> {
-    let validated = endpoints
-        .validate(cookies.token.expose())
-        .map_err(|err| match err {
-            AuthError::Invalid => WebRefused::Invalid,
-            _ => WebRefused::Unreachable,
-        })?;
-    if validated.user_id != user_id {
-        return Err(WebRefused::OtherAccount);
-    }
-    Ok(WebSaved {
+    let saved = WebSaved {
         token: cookies.token,
         user_id: validated.user_id,
         device_id: cookies.device_id,
-    })
-}
-
-/// Whether a re-validation still describes the saved login.
-fn still_same_login(saved: &Saved, validated: &Validated) -> bool {
-    validated.client_id == saved.client_id
-        && validated.user_id == saved.user_id
-        && has_all_scopes(&validated.scopes)
+        login,
+        display_name,
+        avatar_url,
+    };
+    let stored = file.is_none_or(|path| twitch_vault::save_web(path, &saved).is_ok());
+    Ok(Completed { saved, stored })
 }
 
 fn emote_source_info(url: &str) -> (&'static str, i32) {
@@ -487,8 +451,6 @@ fn emote_source_info(url: &str) -> (&'static str, i32) {
     }
 }
 
-/// The emotes for the picker: the account's own first by group, owner and name, then third-party
-/// ones with a name not taken.
 fn picker_list(channel_id: &str, user: &[UserEmote], third_party: &EmoteMap) -> Vec<PickerEmote> {
     let mut seen = HashSet::new();
     let mut all: Vec<PickerEmote> = Vec::new();
@@ -563,15 +525,10 @@ fn filter_emotes(
         .collect()
 }
 
-/// The hook for a tab's `NavigationStarting`. `true`: this was the login's redirect, so cancel
-/// it; `url`, which held the token, has been wiped.
-pub fn take_redirect(tab_id: i32, url: &mut String) -> bool {
-    if !twitch_login::with_guard(|g| g.intercept(tab_id, url, Instant::now())) {
-        return false;
-    }
-    twitch_login::wipe_string(url);
-    crate::app::post_account_event_from_bg(AccountEvent::Redirect);
-    true
+/// Kept as a clean hook for `web.rs`: login tabs use Twitch's regular sign-in page now
+/// rather than an OAuth localhost redirect, so no navigation is cancelled.
+pub fn take_redirect(_tab_id: i32, _url: &mut String) -> bool {
+    false
 }
 
 /// The callbacks of the Twitch UI and the settings page that belong to the account.
@@ -599,18 +556,15 @@ pub fn wire_ui(ui: &MainWindow, window_id: u64) {
     ui.on_twitch_login(move || post(E::Login));
     ui.on_twitch_logout(move || post(E::Logout));
     ui.on_twitch_logout_web(move || post(E::LogoutWeb));
-    ui.on_twitch_connect_web(move || post(E::ConnectWeb));
-    ui.on_twitch_save_client_id(move |id| post(E::SaveClientId(id.to_string())));
 }
 
 impl TwitchAccount {
-    /// Reads nothing: the saved login is loaded when the first Twitch tab (or the settings
-    /// page) is opened.
+    /// Reads nothing until the first Twitch tab or the settings page opens.
     pub fn new(data_dir: PathBuf, read_only: bool) -> Rc<Self> {
         let test = std::env::var(TEST_SERVER_VAR)
             .ok()
             .and_then(|origin| Endpoints::loopback(origin.trim()));
-        let file = data_dir.join(if test.is_some() {
+        let legacy_file = data_dir.join(if test.is_some() {
             "twitch_account_test.bin"
         } else {
             "twitch_account.bin"
@@ -622,8 +576,7 @@ impl TwitchAccount {
         });
         Rc::new(Self {
             windows: RefCell::new(Vec::new()),
-            data_dir,
-            file,
+            legacy_file,
             web_file,
             endpoints: test.unwrap_or_else(Endpoints::twitch),
             read_only,
@@ -643,9 +596,9 @@ impl TwitchAccount {
             t.set_account_image_sink(Box::new(|| {
                 crate::app::post_account_event_from_bg(AccountEvent::ImagesReady);
             }));
-            let web_auth = self.inner.borrow().web.as_ref().map(|w| {
-                let device_id = w.device_id.as_ref().map(|d| d.expose().to_string());
-                (w.token.clone(), w.user_id.clone(), device_id)
+            let web_auth = self.inner.borrow().session.as_ref().map(|s| {
+                let device_id = s.saved.device_id.as_ref().map(|d| d.expose().to_string());
+                (s.saved.token.clone(), s.saved.user_id.clone(), device_id)
             });
             if web_auth.is_some() {
                 t.set_web_auth(web_auth);
@@ -701,34 +654,17 @@ impl TwitchAccount {
             .any(|(_, _, t)| t.has_integrity())
     }
 
-    fn any_client(&self) -> Option<sb_twitch::TwitchClient> {
+    fn any_client(&self) -> Option<TwitchClient> {
         self.live_windows()
             .into_iter()
             .find_map(|(_, _, t)| t.client())
-    }
-
-    fn client_id_file(&self) -> PathBuf {
-        self.data_dir.join("twitch_client_id.txt")
-    }
-
-    /// The client ID from settings, if the user has given one. A few bytes, read once.
-    fn client_override(&self) -> Option<String> {
-        if let Some(known) = &self.inner.borrow().client_override {
-            return known.clone();
-        }
-        let read = std::fs::read_to_string(self.client_id_file())
-            .ok()
-            .filter(|s| s.len() < 256)
-            .and_then(|s| twitch_login::valid_client_id(&s).map(str::to_string));
-        self.inner.borrow_mut().client_override = Some(read.clone());
-        read
+            .or_else(|| self.inner.borrow().session.as_ref().map(|s| s.client.clone()))
     }
 
     // -----------------------------------------------------------------------
     // Events
     // -----------------------------------------------------------------------
 
-    /// `active_tab` is the id of the tab the user is looking at in `window_id`.
     pub fn handle(
         &self,
         event: AccountEvent,
@@ -738,15 +674,29 @@ impl TwitchAccount {
         use AccountEvent as E;
         let mut actions = Vec::new();
         match event {
-            E::Login => actions = self.login(window_id, active_tab, false),
-            E::ConnectWeb => self.connect_web(&mut actions),
+            E::Login => actions = self.login(window_id, active_tab),
+            E::PollLoginCookies => {
+                if let Some(epoch) = {
+                    let mut i = self.inner.borrow_mut();
+                    let epoch = i.epoch;
+                    i.flow.as_mut().and_then(|f| {
+                        (!f.completing
+                            && !f.checking_existing
+                            && f.login_tab.is_some()
+                            && f.last_poll.elapsed() >= LOGIN_POLL_EVERY)
+                            .then(|| {
+                                f.last_poll = Instant::now();
+                                epoch
+                            })
+                    })
+                } {
+                    actions.push(AccountAction::ReadWebSession { epoch });
+                }
+            }
             E::WebCookies { epoch, session } => {
-                self.web_cookies(epoch, session, window_id, active_tab, &mut actions)
+                self.web_cookies(epoch, session, &mut actions)
             }
-            E::WebChecked { epoch, result } => {
-                self.web_checked(epoch, result, window_id, active_tab, &mut actions)
-            }
-            E::WebAuthRejected => self.web_rejected(),
+            E::WebAuthRejected => self.expire(),
             E::ToggleFollowing => self.toggle_following(window_id, &mut actions),
             E::IntegrityDone { ok } => self.integrity_done(ok),
             E::FollowDone {
@@ -762,15 +712,10 @@ impl TwitchAccount {
             }
             E::Logout => self.logout(&mut actions),
             E::LogoutWeb => {
-                // Before the cookies go: they are the other copy of this token.
-                if let Some(web) = self.known_web() {
-                    self.revoke(WEB_CLIENT_ID.to_string(), web.token);
-                }
                 self.logout(&mut actions);
                 self.set_notice("Loggar ut från twitch.tv…");
                 actions.push(AccountAction::ClearTwitchCookies);
             }
-            E::SaveClientId(raw) => self.save_client_id(&raw),
             E::SendChat(text) => self.send_chat(window_id, text),
             E::BeginReply(id) => self.begin_reply(window_id, &id),
             E::CancelReply => self.cancel_reply(window_id),
@@ -784,12 +729,12 @@ impl TwitchAccount {
                 self.load_emote_images();
             }
             E::Script(command) => actions = self.script(&command, window_id, active_tab),
-            E::Redirect => self.redirect(&mut actions),
             E::LoginTabGone(tab_id) => self.login_tab_gone(tab_id),
             E::ImagesReady => self.load_images(),
-            E::Loaded { epoch, saved, web } => self.loaded(epoch, saved, web),
-            E::Checked { epoch, result } => self.checked(epoch, result),
+            E::Loaded { epoch, web } => self.loaded(epoch, web),
             E::Completed { epoch, result } => self.completed(epoch, result, &mut actions),
+            E::ProfileRefreshed { epoch, result } => self.profile_refreshed(epoch, result),
+            E::Checked { epoch, result } => self.checked(epoch, result),
             E::Followed { epoch, result } => self.followed(epoch, result),
             E::FollowingKnown {
                 epoch,
@@ -800,8 +745,10 @@ impl TwitchAccount {
                 epoch,
                 channel_id,
                 text,
+                reply,
+                fresh,
                 result,
-            } => self.sent(epoch, &channel_id, &text, result),
+            } => self.sent(epoch, &channel_id, &text, reply, fresh, result, &mut actions),
             E::UserEmotes {
                 epoch,
                 channel_id,
@@ -819,10 +766,21 @@ impl TwitchAccount {
         actions
     }
 
-    /// Brings the account and what it shows up to date with the tabs. Cheap when nothing has
-    /// changed; called after events and once a second.
     pub fn sync(&self) {
         self.expire_old_flow();
+        let should_poll_login = {
+            let i = self.inner.borrow();
+            i.flow.as_ref().is_some_and(|f| {
+                !f.completing
+                    && !f.checking_existing
+                    && f.login_tab.is_some()
+                    && f.last_poll.elapsed() >= LOGIN_POLL_EVERY
+            })
+        };
+        if should_poll_login {
+            crate::app::post_account_event_from_bg(AccountEvent::PollLoginCookies);
+        }
+
         let windows = self.live_windows();
         let has_tabs = windows.iter().any(|(_, _, t)| t.has_any_tabs());
         let had_tabs = std::mem::replace(&mut self.inner.borrow_mut().had_tabs, has_tabs);
@@ -870,25 +828,25 @@ impl TwitchAccount {
             let due = !i.followed_busy && i.next_followed.is_none_or(|t| now >= t);
             match &i.session {
                 Some(s) if due => {
-                    let helix = s.helix.clone();
+                    let client = s.client.clone();
                     let epoch = i.epoch;
                     i.followed_busy = true;
                     i.next_followed = Some(now + FOLLOWED_EVERY);
-                    Some((helix, epoch))
+                    Some((client, epoch))
                 }
                 _ => None,
             }
         };
-        if let Some((helix, epoch)) = fetch {
+        if let Some((client, epoch)) = fetch {
             spawn_worker(move || AccountEvent::Followed {
                 epoch,
-                result: helix.followed_live(),
+                result: client.web_followed_live(),
             });
         }
     }
 
     // -----------------------------------------------------------------------
-    // Loading, validating and dropping the login
+    // Loading, validating and dropping the session
     // -----------------------------------------------------------------------
 
     fn read(&self) {
@@ -900,27 +858,29 @@ impl TwitchAccount {
             i.stored = Stored::Reading;
             i.epoch
         };
-        let (file, web_file, read_only) =
-            (self.file.clone(), self.web_file.clone(), self.read_only);
-        spawn_worker(move || {
-            let saved = twitch_vault::load(&file);
-            let user = saved.as_ref().map(|s| s.user_id.as_str());
-            let web = twitch_vault::load_web_for(&web_file, user, read_only);
-            AccountEvent::Loaded { epoch, saved, web }
+        let web_file = self.web_file.clone();
+        spawn_worker(move || AccountEvent::Loaded {
+            epoch,
+            web: twitch_vault::load_web(&web_file),
         });
     }
 
-    fn session_for(&self, saved: Saved) -> Session {
-        let helix = self.endpoints.implicit_client(
-            saved.client_id.clone(),
-            saved.token.expose().to_string(),
-            saved.expires_at_unix,
-            saved.user_id.clone(),
-        );
-        Session { saved, helix }
+    fn session_for(&self, saved: WebSaved) -> Session {
+        let client = make_web_client(&self.endpoints, &saved);
+        Session { saved, client }
     }
 
-    fn loaded(&self, epoch: u64, saved: Option<Saved>, web: Option<WebSaved>) {
+    fn push_web_auth(&self, saved: Option<&WebSaved>) {
+        let payload = saved.map(|w| {
+            let device_id = w.device_id.as_ref().map(|d| d.expose().to_string());
+            (w.token.clone(), w.user_id.clone(), device_id)
+        });
+        for (_, _, twitch) in self.live_windows() {
+            twitch.set_web_auth(payload.clone());
+        }
+    }
+
+    fn loaded(&self, epoch: u64, web: Option<WebSaved>) {
         {
             let mut i = self.inner.borrow_mut();
             i.stored = Stored::Read;
@@ -928,19 +888,58 @@ impl TwitchAccount {
                 return;
             }
         }
-        if let Some(saved) = saved {
-            let session = self.session_for(saved);
+        if let Some(saved) = web {
+            let need_profile = saved.display_name.is_empty() || saved.login.is_empty();
+            let session = self.session_for(saved.clone());
+            let client = session.client.clone();
             {
                 let mut i = self.inner.borrow_mut();
                 i.session = Some(session);
                 i.next_check = Instant::now();
             }
-            self.set_web(web);
+            self.push_web_auth(Some(&saved));
             for (_, _, t) in self.live_windows() {
                 t.set_all_channels_follow_age(FollowAge::Unknown);
             }
+            if need_profile {
+                spawn_worker(move || AccountEvent::ProfileRefreshed {
+                    epoch,
+                    result: client.web_me().map(|me| ProfileInfo {
+                        login: me.login,
+                        display_name: me.display_name,
+                        avatar_url: me.avatar_url,
+                    }),
+                });
+            }
         }
         self.inner.borrow_mut().version += 1;
+        self.show_settings_state();
+    }
+
+    fn profile_refreshed(&self, epoch: u64, result: Result<ProfileInfo, WebError>) {
+        let Ok(profile) = result else {
+            return;
+        };
+        let to_save = {
+            let mut i = self.inner.borrow_mut();
+            if epoch != i.epoch {
+                return;
+            }
+            let saved = {
+                let Some(session) = i.session.as_mut() else {
+                    return;
+                };
+                session.saved.login = profile.login;
+                session.saved.display_name = profile.display_name;
+                session.saved.avatar_url = profile.avatar_url;
+                session.saved.clone()
+            };
+            i.version += 1;
+            saved
+        };
+        if !self.read_only {
+            let _ = twitch_vault::save_web(&self.web_file, &to_save);
+        }
         self.show_settings_state();
     }
 
@@ -950,25 +949,17 @@ impl TwitchAccount {
             let Some(saved) = i.session.as_ref().map(|s| &s.saved) else {
                 return;
             };
-            if saved.expires_at_unix > 0 && now_unix() >= saved.expires_at_unix {
-                None
-            } else {
-                let token = saved.token.clone();
-                i.checking = true;
-                i.next_check = Instant::now() + VALIDATE_EVERY;
-                Some((token, i.epoch))
-            }
+            let token = saved.token.clone();
+            i.checking = true;
+            i.next_check = Instant::now() + VALIDATE_EVERY;
+            (token, i.epoch)
         };
-        match job {
-            Some((token, epoch)) => {
-                let endpoints = self.endpoints.clone();
-                spawn_worker(move || AccountEvent::Checked {
-                    epoch,
-                    result: endpoints.validate(token.expose()),
-                });
-            }
-            None => self.expire(),
-        }
+        let (token, epoch) = job;
+        let endpoints = self.endpoints.clone();
+        spawn_worker(move || AccountEvent::Checked {
+            epoch,
+            result: endpoints.validate(token.expose()),
+        });
     }
 
     fn checked(&self, epoch: u64, result: Result<Validated, AuthError>) {
@@ -982,9 +973,8 @@ impl TwitchAccount {
                 return;
             };
             match result {
-                Ok(v) => !still_same_login(&session.saved, &v),
+                Ok(v) => v.user_id != session.saved.user_id,
                 Err(AuthError::Invalid) => true,
-                // Twitch cannot be reached: keep the login and ask again soon.
                 Err(_) => {
                     i.next_check = Instant::now() + VALIDATE_RETRY;
                     false
@@ -996,13 +986,13 @@ impl TwitchAccount {
         }
     }
 
-    fn delete_file(&self) {
+    fn delete_files(&self) {
         if !self.read_only {
-            let _ = std::fs::remove_file(&self.file);
+            let _ = std::fs::remove_file(&self.web_file);
+            let _ = std::fs::remove_file(&self.legacy_file);
         }
     }
 
-    /// Twitch no longer accepts the token.
     fn expire(&self) {
         {
             let mut i = self.inner.borrow_mut();
@@ -1012,8 +1002,8 @@ impl TwitchAccount {
             i.epoch += 1;
             i.forget_user_data();
         }
-        self.delete_file();
-        self.forget_web();
+        self.delete_files();
+        self.push_web_auth(None);
         self.close_picker();
         for (_, _, t) in self.live_windows() {
             t.set_all_channels_follow_age(FollowAge::LoggedOut);
@@ -1030,13 +1020,12 @@ impl TwitchAccount {
 
     fn logout(&self, actions: &mut Vec<AccountAction>) {
         self.cancel_login(actions);
-        // Logging out before the file has been read must still revoke what is in it.
         let unread = {
             let i = self.inner.borrow();
             i.session.is_none() && i.stored != Stored::Read
         };
-        let saved = if unread {
-            twitch_vault::load(&self.file)
+        let saved_disk = if unread {
+            twitch_vault::load_web(&self.web_file)
         } else {
             None
         };
@@ -1048,11 +1037,11 @@ impl TwitchAccount {
             i.drafts.clear();
             i.session.take().map(|s| s.saved)
         };
-        if let Some(saved) = session_saved.or(saved) {
-            self.revoke(saved.client_id, saved.token);
+        if let Some(saved) = session_saved.or(saved_disk) {
+            self.revoke(saved.token);
         }
-        self.delete_file();
-        self.forget_web();
+        self.delete_files();
+        self.push_web_auth(None);
         self.close_picker();
         for (_, _, t) in self.live_windows() {
             t.set_all_channels_follow_age(FollowAge::LoggedOut);
@@ -1060,160 +1049,13 @@ impl TwitchAccount {
         self.set_notice("Du är utloggad.");
     }
 
-    // -----------------------------------------------------------------------
-    // The web session of twitch.tv
-    // -----------------------------------------------------------------------
-
-    /// Every change of the web session goes through here, so that playback always has the same.
-    fn set_web(&self, web: Option<WebSaved>) {
-        let changed =
-            self.inner.borrow().web.as_ref().map(|w| &w.token) != web.as_ref().map(|w| &w.token);
-        if changed {
-            let mut i = self.inner.borrow_mut();
-            i.follow_jobs.clear();
-            i.follow_failed = None;
-        }
-        for (_, _, twitch) in self.live_windows() {
-            twitch.set_web_auth(web.as_ref().map(|w| {
-                let device_id = w.device_id.as_ref().map(|d| d.expose().to_string());
-                (w.token.clone(), w.user_id.clone(), device_id)
-            }));
-        }
-        self.inner.borrow_mut().web = web;
-        self.show_settings_state();
-    }
-
-    /// The web session in memory, or the saved one if nothing has been read yet.
-    fn known_web(&self) -> Option<WebSaved> {
-        let (web, unread) = {
-            let i = self.inner.borrow();
-            (i.web.clone(), i.stored != Stored::Read)
-        };
-        web.or_else(|| {
-            unread
-                .then(|| twitch_vault::load_web(&self.web_file))
-                .flatten()
-        })
-    }
-
-    fn forget_web(&self) {
-        self.set_web(None);
-        if !self.read_only {
-            let _ = std::fs::remove_file(&self.web_file);
-        }
-    }
-
-    fn connect_web(&self, actions: &mut Vec<AccountAction>) {
-        let epoch = {
-            let mut i = self.inner.borrow_mut();
-            if i.session.is_none() || i.web.is_some() || i.flow.is_some() {
-                return;
-            }
-            i.web_connect = true;
-            i.epoch
-        };
-        self.set_notice(MSG_WEB_CONNECTING);
-        actions.push(AccountAction::ReadWebSession { epoch });
-    }
-
-    fn web_cookies(
-        &self,
-        epoch: u64,
-        cookies: Option<WebCookies>,
-        window_id: Option<u64>,
-        active_tab: i32,
-        actions: &mut Vec<AccountAction>,
-    ) {
-        let user_id = {
-            let i = self.inner.borrow();
-            match &i.session {
-                Some(s) if epoch == i.epoch => s.saved.user_id.clone(),
-                _ => return,
-            }
-        };
-        match cookies {
-            Some(cookies) => {
-                let endpoints = self.endpoints.clone();
-                spawn_worker(move || AccountEvent::WebChecked {
-                    epoch,
-                    result: check_web_session(&endpoints, cookies, &user_id),
-                });
-            }
-            None => self.no_web_session(window_id, active_tab, actions),
-        }
-    }
-
-    fn web_checked(
-        &self,
-        epoch: u64,
-        result: Result<WebSaved, WebRefused>,
-        window_id: Option<u64>,
-        active_tab: i32,
-        actions: &mut Vec<AccountAction>,
-    ) {
-        {
-            let i = self.inner.borrow();
-            if epoch != i.epoch || i.session.is_none() {
-                return;
-            }
-        }
-        match result {
-            Ok(web) => {
-                if !self.read_only {
-                    // If it cannot be written it still works until the browser is closed.
-                    let _ = twitch_vault::save_web(&self.web_file, &web);
-                }
-                let connecting = {
-                    let mut i = self.inner.borrow_mut();
-                    i.web_connect = false;
-                    i.notice == MSG_WEB_CONNECTING
-                };
-                self.set_web(Some(web));
-                if connecting {
-                    self.set_notice("");
-                }
-            }
-            Err(WebRefused::Invalid) => self.no_web_session(window_id, active_tab, actions),
-            Err(refused) => {
-                self.inner.borrow_mut().web_connect = false;
-                self.set_notice(match refused {
-                    WebRefused::OtherAccount => MSG_WEB_OTHER,
-                    _ => MSG_WEB_MISSING,
-                });
-            }
-        }
-    }
-
-    /// twitch.tv is not logged in. If the user asked for the connection, logging in makes it so.
-    fn no_web_session(
-        &self,
-        window_id: Option<u64>,
-        active_tab: i32,
-        actions: &mut Vec<AccountAction>,
-    ) {
-        if std::mem::take(&mut self.inner.borrow_mut().web_connect) {
-            actions.extend(self.login(window_id, active_tab, true));
-        } else {
-            self.set_notice(MSG_WEB_MISSING);
-        }
-    }
-
-    fn web_rejected(&self) {
-        if self.inner.borrow().web.is_none() {
-            return;
-        }
-        self.forget_web();
-        self.set_notice(MSG_WEB_EXPIRED);
-    }
-
-    fn revoke(&self, client_id: String, token: Secret) {
+    fn revoke(&self, token: Secret) {
         let endpoints = self.endpoints.clone();
         spawn_worker(move || AccountEvent::Revoked {
-            ok: endpoints.revoke(&client_id, token.expose()).is_ok(),
+            ok: endpoints.revoke(WEB_CLIENT_ID, token.expose()).is_ok(),
         });
     }
 
-    /// The last Twitch tab is gone: drop lists, images and drafts, keep only the login itself.
     fn release(&self) {
         {
             let mut i = self.inner.borrow_mut();
@@ -1246,21 +1088,20 @@ impl TwitchAccount {
     }
 
     // -----------------------------------------------------------------------
-    // Logging in
+    // Logging in (single unified twitch.tv web session)
     // -----------------------------------------------------------------------
 
-    /// `relink`: go through the login although logged in, to get twitch.tv logged in too.
-    fn login(&self, window_id: Option<u64>, origin: i32, relink: bool) -> Vec<AccountAction> {
+    fn login(&self, window_id: Option<u64>, origin: i32) -> Vec<AccountAction> {
         {
             let i = self.inner.borrow();
-            if i.session.is_some() && !relink {
+            if i.session.is_some() {
                 drop(i);
                 self.panel(TwitchLoginState::LoggedOut, "");
                 self.show_settings_state();
                 return Vec::new();
             }
             if let Some(flow) = &i.flow {
-                if flow.completing {
+                if flow.completing || flow.checking_existing {
                     return Vec::new();
                 }
                 if let Some(tab) = flow.login_tab {
@@ -1271,46 +1112,103 @@ impl TwitchAccount {
         let from_twitch = self
             .live_window(window_id)
             .is_some_and(|(_, _, t)| t.account_view() != AccountView::None);
-        let Some(state) = twitch_login::random_state() else {
-            self.fail(from_twitch, "Windows kunde inte ge slumptal för inloggningen.");
-            return Vec::new();
+        let epoch = {
+            let mut i = self.inner.borrow_mut();
+            i.flow = Some(Flow {
+                started: Instant::now(),
+                origin,
+                from_twitch,
+                login_tab: None,
+                last_poll: Instant::now(),
+                checking_existing: true,
+                completing: false,
+            });
+            i.epoch
         };
-        let client_id = self
-            .client_override()
-            .unwrap_or_else(|| twitch_login::DEFAULT_CLIENT_ID.to_string());
-        let url = twitch_login::authorize_url(
-            &self.endpoints.authorize_endpoint(),
-            &client_id,
-            OAUTH_SCOPES,
-            &state,
-        );
-        self.inner.borrow_mut().flow = Some(Flow {
-            state,
-            client_id,
-            started: Instant::now(),
-            origin,
-            from_twitch,
-            login_tab: None,
-            completing: false,
-        });
         if from_twitch {
-            self.panel(TwitchLoginState::Waiting, "");
+            self.panel(TwitchLoginState::Requesting, "Kontrollerar inloggning…");
         }
-        self.set_notice("Logga in i fliken som öppnades.");
-        vec![AccountAction::OpenLoginTab { url }]
+        self.set_notice("Kontrollerar om du redan är inloggad på twitch.tv…");
+        vec![AccountAction::ReadWebSession { epoch }]
     }
 
-    /// The tab for [`AccountAction::OpenLoginTab`] exists but has loaded nothing yet.
     pub fn login_tab_opened(&self, tab_id: i32) {
         let mut i = self.inner.borrow_mut();
         if let Some(flow) = i.flow.as_mut() {
             flow.login_tab = Some(tab_id);
-            let (state, started) = (flow.state.clone(), flow.started);
-            twitch_login::with_guard(|g| g.bind(tab_id, state, started));
+            flow.last_poll = Instant::now();
+            twitch_login::with_guard(|g| g.bind(tab_id));
         }
     }
 
-    /// A login that did not finish leaves an earlier one in place, which the message must not deny.
+    fn web_cookies(
+        &self,
+        epoch: u64,
+        cookies: Option<WebCookies>,
+        actions: &mut Vec<AccountAction>,
+    ) {
+        let (checking_existing, completable, from_twitch, login_tab, origin) = {
+            let i = self.inner.borrow();
+            if epoch != i.epoch {
+                return;
+            }
+            let Some(flow) = &i.flow else {
+                return;
+            };
+            if flow.completing {
+                return;
+            }
+            (
+                flow.checking_existing,
+                true,
+                flow.from_twitch,
+                flow.login_tab,
+                flow.origin,
+            )
+        };
+        if !completable {
+            return;
+        }
+        match cookies {
+            Some(cookies) => {
+                if let Some(flow) = self.inner.borrow_mut().flow.as_mut() {
+                    flow.checking_existing = false;
+                    flow.completing = true;
+                }
+                if let Some(tab_id) = login_tab {
+                    actions.push(AccountAction::CloseLoginTab {
+                        tab_id,
+                        return_to: Some(origin),
+                    });
+                }
+                if from_twitch {
+                    self.panel(TwitchLoginState::Requesting, "Slutför inloggningen…");
+                }
+                self.set_notice("Slutför inloggningen…");
+                let endpoints = self.endpoints.clone();
+                let file = (!self.read_only).then(|| self.web_file.clone());
+                spawn_worker(move || AccountEvent::Completed {
+                    epoch,
+                    result: complete_web_login(&endpoints, cookies, file.as_deref()),
+                });
+            }
+            None if checking_existing => {
+                if let Some(flow) = self.inner.borrow_mut().flow.as_mut() {
+                    flow.checking_existing = false;
+                    flow.last_poll = Instant::now();
+                }
+                if from_twitch {
+                    self.panel(TwitchLoginState::Waiting, MSG_LOGIN_TAB_WAIT);
+                }
+                self.set_notice(MSG_LOGIN_TAB_WAIT);
+                actions.push(AccountAction::OpenLoginTab {
+                    url: TWITCH_LOGIN_URL.to_string(),
+                });
+            }
+            None => {}
+        }
+    }
+
     fn still_logged_in<'a>(&self, message: &'a str) -> &'a str {
         match self.inner.borrow().session {
             Some(_) => message.strip_suffix(MSG_NOT_LOGGED_IN).unwrap_or(message),
@@ -1329,8 +1227,6 @@ impl TwitchAccount {
 
     fn cancel_login(&self, actions: &mut Vec<AccountAction>) {
         let flow = self.inner.borrow_mut().flow.take();
-        twitch_login::with_guard(|g| g.cancel());
-        // The panel's buttons "Avbryt" and "Klar" all end here.
         self.panel(TwitchLoginState::LoggedOut, "");
         let Some(flow) = flow else {
             return;
@@ -1338,7 +1234,6 @@ impl TwitchAccount {
         if flow.completing {
             let mut i = self.inner.borrow_mut();
             i.epoch += 1;
-            // Requests of an earlier login are stale now too and must be asked again.
             i.forget_user_data();
         } else if let Some(tab_id) = flow.login_tab {
             actions.push(AccountAction::CloseLoginTab {
@@ -1354,7 +1249,6 @@ impl TwitchAccount {
             Some(f) if f.login_tab == Some(tab_id) && !f.completing => f.from_twitch,
             _ => return,
         };
-        twitch_login::with_guard(|g| g.cancel());
         self.fail(from_twitch, MSG_CANCELLED);
     }
 
@@ -1365,76 +1259,26 @@ impl TwitchAccount {
             }
             _ => return,
         };
-        twitch_login::with_guard(|g| g.cancel());
         self.fail(from_twitch, "Inloggningen tog för lång tid. Försök igen.");
-    }
-
-    fn redirect(&self, actions: &mut Vec<AccountAction>) {
-        let Some((tab_id, outcome)) = twitch_login::with_guard(|g| g.take_outcome()) else {
-            return;
-        };
-        let flow = self
-            .inner
-            .borrow()
-            .flow
-            .as_ref()
-            .filter(|f| f.login_tab == Some(tab_id) && !f.completing)
-            .map(|f| (f.origin, f.from_twitch, f.client_id.clone()));
-        let Some((origin, from_twitch, client_id)) = flow else {
-            return;
-        };
-        actions.push(AccountAction::CloseLoginTab {
-            tab_id,
-            return_to: Some(origin),
-        });
-        let message = match outcome {
-            Redirect::Token(token) => {
-                let epoch = {
-                    let mut i = self.inner.borrow_mut();
-                    if let Some(f) = i.flow.as_mut() {
-                        f.completing = true;
-                    }
-                    i.epoch
-                };
-                if from_twitch {
-                    self.panel(TwitchLoginState::Requesting, "Slutför inloggningen…");
-                }
-                self.set_notice("Slutför inloggningen…");
-                let endpoints = self.endpoints.clone();
-                let file = (!self.read_only).then(|| self.file.clone());
-                spawn_worker(move || AccountEvent::Completed {
-                    epoch,
-                    result: complete_login(&endpoints, &client_id, token, file.as_deref()),
-                });
-                return;
-            }
-            Redirect::Denied => "Du avbröt inloggningen. Du är inte inloggad.",
-            Redirect::Failed => "Twitch kunde inte slutföra inloggningen. Försök igen.",
-            Redirect::WrongState => "Inloggningen kunde inte verifieras. Försök igen.",
-            Redirect::Expired => "Inloggningen tog för lång tid. Försök igen.",
-        };
-        self.fail(from_twitch, message);
     }
 
     fn completed(
         &self,
         epoch: u64,
         result: Result<Completed, String>,
-        actions: &mut Vec<AccountAction>,
+        _actions: &mut Vec<AccountAction>,
     ) {
         if epoch != self.inner.borrow().epoch {
-            // Cancelled or logged out while the token was being checked.
             if let Ok(done) = result {
-                // The file now holds the cancelled login; put back the one still in use, if any.
                 let kept = self.inner.borrow().session.as_ref().map(|s| s.saved.clone());
                 match kept {
                     Some(kept) if !self.read_only => {
-                        let _ = twitch_vault::save(&self.file, &kept);
+                        let _ = twitch_vault::save_web(&self.web_file, &kept);
                     }
                     Some(_) => {}
-                    None => self.delete_file(),
+                    None => self.delete_files(),
                 }
-                self.revoke(done.saved.client_id, done.saved.token);
+                self.revoke(done.saved.token);
             }
             return;
         }
@@ -1444,7 +1288,8 @@ impl TwitchAccount {
         };
         match result {
             Ok(done) => {
-                let session = self.session_for(done.saved);
+                let saved = done.saved;
+                let session = self.session_for(saved.clone());
                 {
                     let mut i = self.inner.borrow_mut();
                     i.stored = Stored::Read;
@@ -1452,16 +1297,11 @@ impl TwitchAccount {
                     i.forget_user_data();
                     i.session = Some(session);
                     i.next_check = Instant::now() + VALIDATE_EVERY;
-                    i.web_connect = false;
                 }
-                // Read anew: the login may have been another account than the web session's.
-                self.forget_web();
+                self.push_web_auth(Some(&saved));
                 for (_, _, t) in self.live_windows() {
                     t.set_all_channels_follow_age(FollowAge::Unknown);
                 }
-                actions.push(AccountAction::ReadWebSession {
-                    epoch: self.inner.borrow().epoch,
-                });
                 if from_twitch {
                     self.panel(TwitchLoginState::LoggedIn, "");
                 }
@@ -1479,27 +1319,24 @@ impl TwitchAccount {
     // Settings
     // -----------------------------------------------------------------------
 
-    /// The settings page is being shown.
     pub fn show_settings(&self) {
         self.read();
-        let id = self.client_override().unwrap_or_default();
         for (_, ui, _) in self.live_windows() {
             ui.set_twitch_section_visible(true);
-            if ui.get_twitch_client_id().is_empty() {
-                ui.set_twitch_client_id(id.as_str().into());
-            }
         }
         self.show_settings_state();
     }
 
     fn show_settings_state_for(&self, ui: &MainWindow) {
         let i = self.inner.borrow();
-        let user = i
-            .session
-            .as_ref()
-            .map_or("", |s| s.saved.display_name.as_str());
+        let user = i.session.as_ref().map_or("", |s| {
+            if !s.saved.display_name.is_empty() {
+                s.saved.display_name.as_str()
+            } else {
+                s.saved.login.as_str()
+            }
+        });
         ui.set_twitch_user(user.into());
-        ui.set_twitch_web(i.web.is_some());
         ui.set_twitch_status(i.notice.as_str().into());
     }
 
@@ -1514,43 +1351,6 @@ impl TwitchAccount {
         self.show_settings_state();
     }
 
-    fn save_client_id(&self, raw: &str) {
-        let trimmed = raw.trim();
-        let new = if trimmed.is_empty() {
-            None
-        } else if let Some(id) = twitch_login::valid_client_id(trimmed) {
-            Some(id.to_string())
-        } else {
-            self.set_notice("Ogiltigt klient-ID. Det består av små bokstäver och siffror.");
-            return;
-        };
-        if !self.read_only {
-            let path = self.client_id_file();
-            let written = match &new {
-                Some(id) => twitch_vault::write_atomically(&path, id.as_bytes()),
-                None => match std::fs::remove_file(&path) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-                    _ => Ok(()),
-                },
-            };
-            if written.is_err() {
-                self.set_notice("Klient-ID:t kunde inte sparas.");
-                return;
-            }
-        }
-        for (_, ui, _) in self.live_windows() {
-            ui.set_twitch_client_id(new.clone().unwrap_or_default().into());
-        }
-        let notice = if new.is_some() {
-            "Klient-ID sparat. Det används nästa gång du loggar in."
-        } else {
-            "Det inbyggda klient-ID:t används."
-        };
-        self.inner.borrow_mut().client_override = Some(new);
-        self.set_notice(notice);
-    }
-
-    /// `Err` means the engine could not be asked now.
     pub fn web_cookies_cleared(&self, result: Result<u32, ()>) {
         self.set_notice(match result {
             Ok(_) => "Du är utloggad, även från twitch.tv på webbsidor.",
@@ -1577,7 +1377,14 @@ impl TwitchAccount {
         let (name, logged_in) = {
             let i = self.inner.borrow();
             match &i.session {
-                Some(s) => (s.saved.display_name.clone(), true),
+                Some(s) => {
+                    let n = if !s.saved.display_name.is_empty() {
+                        s.saved.display_name.clone()
+                    } else {
+                        s.saved.login.clone()
+                    };
+                    (n, true)
+                }
                 None => (String::new(), false),
             }
         };
@@ -1595,7 +1402,6 @@ impl TwitchAccount {
         };
         if !visible {
             if was_live {
-                // Hidden Twitch tabs hold no images.
                 self.switch_channel(window_id, ui, None);
                 if let Some(ws) = self.inner.borrow_mut().window_ui.get_mut(&window_id) {
                     ws.sidebar_version = 0;
@@ -1625,7 +1431,6 @@ impl TwitchAccount {
         if let AccountView::Following { fed } = view {
             let version = self.inner.borrow().version;
             if *fed != version {
-                // A tab that was just opened or reloaded asks for a fresh list.
                 if *fed == 0 {
                     let mut i = self.inner.borrow_mut();
                     let stale = i
@@ -1703,7 +1508,6 @@ impl TwitchAccount {
                 shared_count: 0,
             })
             .collect();
-        // Rows are replaced in place so that the list keeps its scroll position.
         for (idx, mut row) in rows.iter().cloned().enumerate() {
             match self.sidebar.row_data(idx) {
                 Some(old) => {
@@ -1722,7 +1526,6 @@ impl TwitchAccount {
         self.load_images();
     }
 
-    /// Asks for the images that are still missing, and tells the image cache what to keep.
     fn load_images(&self) {
         if !self.any_live_models() {
             return;
@@ -1808,7 +1611,7 @@ impl TwitchAccount {
         }
     }
 
-    fn followed(&self, epoch: u64, result: Result<Vec<StreamCard>, HelixError>) {
+    fn followed(&self, epoch: u64, result: Result<Vec<StreamCard>, WebError>) {
         let expired = {
             let mut i = self.inner.borrow_mut();
             if epoch != i.epoch {
@@ -1828,13 +1631,13 @@ impl TwitchAccount {
                     }
                     false
                 }
-                Err(HelixError::LoginRequired) => true,
+                Err(WebError::AuthRejected | WebError::NotLoggedIn) => true,
                 Err(err) => {
-                    if let HelixError::RateLimited { retry_in } = err {
-                        i.next_followed = Some(Instant::now() + retry_in.max(FOLLOWED_EVERY));
-                    }
                     i.followed_loaded = true;
-                    i.followed_error = err.user_message_sv();
+                    i.followed_error = match err {
+                        WebError::Twitch(t) => t.user_message_sv(),
+                        _ => "Kunde inte hämta följda kanaler.".to_string(),
+                    };
                     i.version += 1;
                     false
                 }
@@ -1886,10 +1689,10 @@ impl TwitchAccount {
                 && !i.following_busy.contains(&channel_id);
             let job = match &i.session {
                 Some(s) if due && models_live => {
-                    let helix = s.helix.clone();
+                    let client = s.client.clone();
                     let epoch = i.epoch;
                     i.following_busy.insert(channel_id.clone());
-                    Some((helix, epoch, channel_id.clone()))
+                    Some((client, epoch, channel_id.clone()))
                 }
                 _ => None,
             };
@@ -1897,7 +1700,7 @@ impl TwitchAccount {
                 .window_ui
                 .get(&window_id)
                 .and_then(|ws| ws.shown.as_ref().map(|(_, id)| id.clone()));
-            let toggle = known.is_some() && i.web.is_some();
+            let toggle = known.is_some() && i.session.is_some();
             let busy = shown.as_ref().is_some_and(|id| i.follow_jobs.contains_key(id));
             let failed = i.follow_failed.as_ref().is_some_and(|(id, at)| {
                 Some(id) == shown.as_ref() && at.elapsed() < FOLLOW_ERROR_SHOWN
@@ -1912,10 +1715,10 @@ impl TwitchAccount {
         if let Some((_, _, twitch)) = self.live_window(Some(window_id)) {
             twitch.set_channel_follow_age(&target_channel_id, follow_age);
         }
-        if let Some((helix, epoch, channel_id)) = job {
+        if let Some((client, epoch, channel_id)) = job {
             spawn_worker(move || AccountEvent::FollowingKnown {
                 epoch,
-                result: helix.is_following(&channel_id),
+                result: client.web_is_following(&channel_id),
                 channel_id,
             });
         }
@@ -1946,7 +1749,7 @@ impl TwitchAccount {
             let Some(&(rec, _)) = i.following.get(&channel_id) else {
                 return;
             };
-            if i.web.is_none() || i.follow_jobs.contains_key(&channel_id) {
+            if i.session.is_none() || i.follow_jobs.contains_key(&channel_id) {
                 return;
             }
             i.follow_failed = None;
@@ -2022,9 +1825,35 @@ impl TwitchAccount {
                 self.end_follow(&channel_id, false);
             }
         }
+
+        // Resume any pending chat message that waited for a fresh integrity token.
+        let pending_chat = {
+            let mut i = self.inner.borrow_mut();
+            if i.pending_chat.as_ref().is_some_and(|p| p.waiting) {
+                i.pending_chat.take()
+            } else {
+                None
+            }
+        };
+        if let Some(p) = pending_chat {
+            if ok && self.has_any_integrity() {
+                self.dispatch_chat(p.window_id, p.channel_id, p.login, p.text, p.reply, true);
+            } else {
+                let epoch = self.inner.borrow().epoch;
+                let mut ignored = Vec::new();
+                self.sent(
+                    epoch,
+                    &p.channel_id,
+                    &p.text,
+                    p.reply,
+                    true,
+                    Err(WebChatError::Web(WebError::IntegrityRequired)),
+                    &mut ignored,
+                );
+            }
+        }
     }
 
-    /// Ends a job; a failed one leaves the button as it was and says so.
     fn end_follow(&self, channel_id: &str, ok: bool) {
         let updated_age = {
             let mut i = self.inner.borrow_mut();
@@ -2038,7 +1867,6 @@ impl TwitchAccount {
                 };
                 i.following
                     .insert(channel_id.to_string(), (rec, Instant::now()));
-                // The followed list has changed.
                 i.next_followed = None;
                 Some(Self::resolve_follow_age(&i, channel_id))
             } else {
@@ -2070,9 +1898,9 @@ impl TwitchAccount {
         };
         match result {
             Ok(()) => self.end_follow(&channel_id, true),
-            Err(WebError::AuthRejected) => {
+            Err(WebError::AuthRejected | WebError::NotLoggedIn) => {
                 self.end_follow(&channel_id, false);
-                self.web_rejected();
+                self.expire();
             }
             Err(WebError::IntegrityRequired) => {
                 for (_, _, t) in self.live_windows() {
@@ -2095,7 +1923,7 @@ impl TwitchAccount {
         &self,
         epoch: u64,
         channel_id: String,
-        result: Result<Option<String>, HelixError>,
+        result: Result<Option<String>, WebError>,
     ) {
         let (expired, updated_age) = {
             let mut i = self.inner.borrow_mut();
@@ -2105,7 +1933,6 @@ impl TwitchAccount {
             match result {
                 Ok(followed_at) => {
                     i.following_busy.remove(&channel_id);
-                    // An answer from before a change that is under way would undo it.
                     let age = if !i.follow_jobs.contains_key(&channel_id) {
                         let rec = FollowRecord {
                             following: followed_at.is_some(),
@@ -2121,8 +1948,7 @@ impl TwitchAccount {
                     };
                     (false, age)
                 }
-                Err(HelixError::LoginRequired) => (true, None),
-                // Stays unknown; the channel stays "busy" so that it is not asked again at once.
+                Err(WebError::AuthRejected | WebError::NotLoggedIn) => (true, None),
                 Err(_) => (false, None),
             }
         };
@@ -2140,8 +1966,6 @@ impl TwitchAccount {
     // Chat
     // -----------------------------------------------------------------------
 
-    /// A tab is about to leave the window: its half-typed message and reply target are put
-    /// away now, so that the window it goes to finds them whichever window is synced first.
     pub fn put_away_chat(&self, window_id: u64, tab_id: i32) {
         let shown = self
             .inner
@@ -2156,7 +1980,6 @@ impl TwitchAccount {
         }
     }
 
-    /// Puts the chat box of the previous channel away and brings out the new one's.
     fn switch_channel(&self, window_id: u64, ui: &MainWindow, to: Option<(i32, String)>) {
         let chat = ui.global::<TwitchChannel>();
         if self
@@ -2201,57 +2024,127 @@ impl TwitchAccount {
     }
 
     fn send_chat(&self, window_id: Option<u64>, text: String) {
-        let Some((wid, ui, _)) = self.live_window(window_id) else {
+        let Some((wid, _ui, twitch)) = self.live_window(window_id) else {
             return;
         };
-        let job = {
+        let Some((tab_id, channel_id)) = self
+            .inner
+            .borrow()
+            .window_ui
+            .get(&wid)
+            .and_then(|ws| ws.shown.clone())
+        else {
+            return;
+        };
+        if self.inner.borrow().sending.is_some() || text.trim().is_empty() {
+            return;
+        }
+        let login = twitch.channel_login(tab_id).unwrap_or_default();
+        let reply = self
+            .inner
+            .borrow_mut()
+            .drafts
+            .entry(channel_id.clone())
+            .or_default()
+            .reply
+            .as_ref()
+            .map(|(id, _, _)| id.clone());
+        self.dispatch_chat(Some(wid), channel_id, login, text, reply, false);
+    }
+
+    fn dispatch_chat(
+        &self,
+        window_id: Option<u64>,
+        channel_id: String,
+        login: String,
+        text: String,
+        reply: Option<String>,
+        fresh: bool,
+    ) {
+        let Some(client) = self.any_client() else {
+            return;
+        };
+        let epoch = {
             let mut i = self.inner.borrow_mut();
-            let Some((_, channel_id)) = i
-                .window_ui
-                .get(&wid)
-                .and_then(|ws| ws.shown.clone())
-            else {
-                return;
-            };
-            if i.sending.is_some() || text.trim().is_empty() {
-                return;
-            }
-            let Some(helix) = i.session.as_ref().map(|s| s.helix.clone()) else {
-                return;
-            };
             let draft = i.drafts.entry(channel_id.clone()).or_default();
             draft.input = text.clone();
             draft.error.clear();
-            let reply = draft.reply.as_ref().map(|(id, _, _)| id.clone());
             i.sending = Some(channel_id.clone());
-            (helix, i.epoch, channel_id, reply)
+            i.pending_chat = Some(PendingChat {
+                window_id,
+                channel_id: channel_id.clone(),
+                login,
+                text: text.clone(),
+                reply: reply.clone(),
+                waiting: false,
+            });
+            i.epoch
         };
-        let chat = ui.global::<TwitchChannel>();
-        chat.set_chat_error(SharedString::default());
-        chat.set_chat_sending(true);
-        let (helix, epoch, channel_id, reply) = job;
+        if let Some((_, ui, _)) = self.live_window(window_id) {
+            let chat = ui.global::<TwitchChannel>();
+            chat.set_chat_error(SharedString::default());
+            chat.set_chat_sending(true);
+        }
         spawn_worker(move || AccountEvent::Sent {
             epoch,
-            result: helix.send_chat(&channel_id, &text, reply.as_deref()),
+            result: client.web_send_chat(&channel_id, &text, reply.as_deref()),
             channel_id,
             text,
+            reply,
+            fresh,
         });
     }
 
-    fn sent(&self, epoch: u64, channel_id: &str, text: &str, result: Result<(), SendError>) {
+    #[allow(clippy::too_many_arguments)]
+    fn sent(
+        &self,
+        epoch: u64,
+        channel_id: &str,
+        text: &str,
+        _reply: Option<String>,
+        fresh: bool,
+        result: Result<(), WebChatError>,
+        actions: &mut Vec<AccountAction>,
+    ) {
+        if matches!(result, Err(WebChatError::Web(WebError::IntegrityRequired))) && !fresh {
+            for (_, _, t) in self.live_windows() {
+                t.forget_integrity();
+            }
+            let login = {
+                let mut i = self.inner.borrow_mut();
+                if epoch != i.epoch {
+                    return;
+                }
+                i.pending_chat.as_mut().map(|p| {
+                    p.waiting = true;
+                    p.login.clone()
+                })
+            };
+            if let Some(login) = login
+                && !login.is_empty()
+            {
+                actions.push(AccountAction::NeedIntegrity { login });
+                return;
+            }
+        }
+
         let affected_windows: Vec<u64> = {
             let mut i = self.inner.borrow_mut();
             if epoch != i.epoch {
                 return;
             }
             i.sending = None;
+            i.pending_chat = None;
             i.window_ui
                 .iter()
                 .filter(|(_, ws)| ws.shown.as_ref().is_some_and(|(_, id)| id == channel_id))
                 .map(|(&wid, _)| wid)
                 .collect()
         };
-        let expired = matches!(result, Err(SendError::Helix(HelixError::LoginRequired)));
+        let expired = matches!(
+            result,
+            Err(WebChatError::Web(WebError::AuthRejected | WebError::NotLoggedIn))
+        );
         {
             let mut i = self.inner.borrow_mut();
             let draft = i.drafts.entry(channel_id.to_string()).or_default();
@@ -2266,7 +2159,6 @@ impl TwitchAccount {
                 Err(err) => draft.error = err.user_message_sv(),
             }
         }
-        // The message itself comes back through the anonymous chat connection.
         for (wid, ui, _) in self.live_windows() {
             if !affected_windows.contains(&wid) {
                 continue;
@@ -2362,9 +2254,9 @@ impl TwitchAccount {
             self.close_picker();
         }
         let third_party = twitch.third_party_emotes(tab_id);
-        let (helix, epoch) = {
+        let (client, epoch) = {
             let mut i = self.inner.borrow_mut();
-            let Some(helix) = i.session.as_ref().map(|s| s.helix.clone()) else {
+            let Some(client) = i.session.as_ref().map(|s| s.client.clone()) else {
                 return;
             };
             i.picker = Some(Picker {
@@ -2377,7 +2269,7 @@ impl TwitchAccount {
                 visible: (0, 79),
                 with_image: HashSet::new(),
             });
-            (helix, i.epoch)
+            (client, i.epoch)
         };
         let chat = ui.global::<TwitchChannel>();
         chat.set_emote_query(SharedString::default());
@@ -2385,7 +2277,7 @@ impl TwitchAccount {
         self.fill_picker();
         spawn_worker(move || AccountEvent::UserEmotes {
             epoch,
-            result: helix.user_emotes(Some(&channel_id)),
+            result: client.web_user_emotes(Some(&channel_id)),
             channel_id,
         });
     }
@@ -2408,7 +2300,7 @@ impl TwitchAccount {
         &self,
         epoch: u64,
         channel_id: &str,
-        result: Result<Vec<UserEmote>, HelixError>,
+        result: Result<Vec<UserEmote>, WebError>,
     ) {
         if epoch != self.inner.borrow().epoch {
             return;
@@ -2425,12 +2317,12 @@ impl TwitchAccount {
                 drop(i);
                 self.fill_picker();
             }
-            Err(HelixError::LoginRequired) => self.expire(),
-            Err(err) => {
+            Err(WebError::AuthRejected | WebError::NotLoggedIn) => self.expire(),
+            Err(_) => {
                 let wid = self.inner.borrow().picker.as_ref().map(|p| p.window_id);
                 if let Some((_, ui, _)) = self.live_window(wid) {
                     ui.global::<TwitchChannel>()
-                        .set_chat_error(err.user_message_sv().into());
+                        .set_chat_error("Kunde inte hämta emotes.".into());
                 }
             }
         }
@@ -2443,7 +2335,6 @@ impl TwitchAccount {
         self.fill_picker();
     }
 
-    /// The model rows for the current search and group, without images yet.
     fn fill_picker(&self) {
         let wid = self.inner.borrow().picker.as_ref().map(|p| p.window_id);
         let Some((_, ui, _)) = self.live_window(wid) else {
@@ -2486,7 +2377,6 @@ impl TwitchAccount {
         self.load_emote_images();
     }
 
-    /// Images only for the tiles that can be seen; the others are let go.
     fn load_emote_images(&self) {
         let (wid, drop_rows, want) = {
             let mut i = self.inner.borrow_mut();
@@ -2549,7 +2439,6 @@ impl TwitchAccount {
     // Test automation
     // -----------------------------------------------------------------------
 
-    /// `twitch-account <verb> [argument]` of `SIMPLEBROWSER_SCRIPT`.
     fn script(&self, command: &str, window_id: Option<u64>, active_tab: i32) -> Vec<AccountAction> {
         use AccountEvent as E;
         let (verb, arg) = command.split_once(' ').unwrap_or((command, ""));
@@ -2561,9 +2450,7 @@ impl TwitchAccount {
             "show-login-tab" => E::ShowLoginTab,
             "logout" => E::Logout,
             "logout-web" => E::LogoutWeb,
-            "connect-web" => E::ConnectWeb,
             "web-rejected" => E::WebAuthRejected,
-            "client-id" => E::SaveClientId(arg.to_string()),
             "send" => {
                 if let Some(chat) = &chat {
                     chat.set_chat_input(arg.into());
@@ -2610,7 +2497,6 @@ impl TwitchAccount {
         self.handle(event, window_id, active_tab)
     }
 
-    /// State for `dump`. No token, no addresses.
     pub fn dump_json(&self, window_id: Option<u64>) -> serde_json::Value {
         let live = self.live_window(window_id);
         let ui = live.as_ref().map(|(_, ui, _)| ui);
@@ -2620,10 +2506,11 @@ impl TwitchAccount {
         serde_json::json!({
             "stored": format!("{:?}", i.stored),
             "logged_in": i.session.as_ref().map(|s| s.saved.login.clone()),
-            "web_session": i.web.is_some(),
+            "web_session": i.session.is_some(),
             "flow": match &i.flow {
                 None => "none",
                 Some(f) if f.completing => "completing",
+                Some(f) if f.checking_existing => "checking",
                 Some(_) => "waiting",
             },
             "notice": i.notice,
@@ -2664,8 +2551,8 @@ fn valid_device_id(value: &str) -> bool {
     (1..=64).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_graphic())
 }
 
-/// Reads the web session of twitch.tv from the profile of `webview`. Only the values of
-/// `auth-token` and `unique_id` are touched. `done` gets `None` without a usable token.
+/// Reads the web session of twitch.tv from the profile of `webview`. Only `auth-token` and
+/// `unique_id` are inspected.
 pub fn read_web_session(
     webview: &ICoreWebView2,
     done: impl FnOnce(Option<WebCookies>) + 'static,
@@ -2678,7 +2565,6 @@ pub fn read_web_session(
         let (mut token, mut device_id) = (None, None);
         if let (Ok(()), Some(list)) = (result, list) {
             let mut count = 0u32;
-            // SAFETY: COM calls on the UI thread with valid out-pointers.
             unsafe {
                 let _ = list.Count(&mut count);
                 for index in 0..count {
@@ -2705,7 +2591,6 @@ pub fn read_web_session(
                     if cookie.Value(&mut value).is_err() {
                         continue;
                     }
-                    // Wrapped at once, so that a refused value is wiped too.
                     let value = Secret::new(webview2_com::take_pwstr(value));
                     if slot.is_none() && valid(value.expose()) {
                         *slot = Some(value);
@@ -2720,8 +2605,7 @@ pub fn read_web_session(
     unsafe { manager.GetCookies(&address, &handler) }.map_err(|_| ())
 }
 
-/// Deletes the cookies of twitch.tv and its subdomains from the profile of `webview`. Only the
-/// domain of a cookie is looked at, never its value. `done` gets the number deleted.
+/// Deletes the cookies of twitch.tv and its subdomains from the profile of `webview`.
 pub fn delete_twitch_cookies(
     webview: &ICoreWebView2,
     done: impl FnOnce(Result<u32, ()>) + 'static,
@@ -2736,7 +2620,6 @@ pub fn delete_twitch_cookies(
             (Ok(()), Some(list)) => {
                 let mut deleted = 0;
                 let mut count = 0u32;
-                // SAFETY: COM calls on the UI thread with valid out-pointers.
                 unsafe {
                     let _ = list.Count(&mut count);
                     for index in 0..count {
@@ -2761,7 +2644,6 @@ pub fn delete_twitch_cookies(
         done(outcome);
         Ok(())
     }));
-    // An empty address means every cookie of the profile.
     unsafe { manager.GetCookies(&HSTRING::new(), &handler) }.map_err(|_| ())
 }
 
@@ -2772,8 +2654,6 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
-    /// A stand-in for id.twitch.tv and api.twitch.tv on 127.0.0.1. Returns its origin and the
-    /// requests it has had, as `METHOD /path?query | authorization | body`.
     fn imitation() -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
@@ -2812,10 +2692,10 @@ mod tests {
                     .push(format!("{method} {target} | {auth} | {body}"));
                 let path = target.split('?').next().unwrap_or("");
                 let token = auth.split_whitespace().nth(1).unwrap_or("");
-                let (status, reply) = respond(path, token);
+                let (status, reply) = respond(path, token, &body);
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                     reply.len()
                 );
             }
@@ -2823,141 +2703,107 @@ mod tests {
         (origin, log)
     }
 
-    fn respond(path: &str, token: &str) -> (u16, String) {
-        let scopes = match token {
-            "goodtoken" => vec!["user:read:follows", "user:write:chat", "user:read:emotes"],
-            "narrowtoken" => vec!["user:read:follows"],
-            "othertoken" => vec!["user:read:follows", "user:write:chat", "user:read:emotes"],
-            "webtoken0123456789012345" | "strangerweb012345678901" => vec![],
-            _ if path == "/oauth2/revoke" => return (200, String::new()),
-            _ => return (401, r#"{"status":401,"message":"invalid access token"}"#.into()),
-        };
-        let client = if token == "othertoken" {
-            "someoneelse0000000000"
-        } else {
-            twitch_login::DEFAULT_CLIENT_ID
-        };
-        let user = if token == "strangerweb012345678901" {
-            "999"
-        } else {
-            "4242"
-        };
-        let value = match path {
-            "/oauth2/validate" => serde_json::json!({
-                "client_id": client, "login": "tester", "user_id": user,
-                "scopes": scopes, "expires_in": 5_000_000
-            }),
-            "/helix/users" => serde_json::json!({"data": [{
-                "id": "4242", "login": "tester", "display_name": "Tester"
-            }]}),
-            "/helix/streams/followed" => serde_json::json!({"data": [{
-                "user_id": "7", "user_login": "friend", "user_name": "Friend",
-                "title": "hej", "game_name": "Spel", "viewer_count": 3
-            }]}),
-            "/helix/channels/followed" => serde_json::json!({"data": []}),
-            "/helix/chat/messages" => serde_json::json!({"data": [{
-                "message_id": "m1", "is_sent": true
-            }]}),
-            _ => serde_json::json!({}),
-        };
-        (200, value.to_string())
+    fn respond(path: &str, token: &str, body: &str) -> (u16, String) {
+        if path == "/oauth2/revoke" {
+            return (200, String::new());
+        }
+        if path == "/oauth2/validate" {
+            if token == "goodweb0123456789012345" {
+                return (
+                    200,
+                    serde_json::json!({
+                        "client_id": WEB_CLIENT_ID,
+                        "login": "tester",
+                        "user_id": "4242",
+                        "scopes": [],
+                        "expires_in": 5_000_000
+                    })
+                    .to_string(),
+                );
+            }
+            return (401, r#"{"status":401,"message":"invalid access token"}"#.into());
+        }
+        if path == "/gql" {
+            if body.contains("followedLiveUsers") {
+                return (
+                    200,
+                    r#"{"data":{"currentUser":{"followedLiveUsers":{"edges":[{"cursor":"c1","node":{"id":"7","login":"friend","displayName":"Friend","profileImageURL":"https://static-cdn.jtvnw.net/f.png","roles":{"isPartner":false},"stream":{"id":"1","title":"hej","viewersCount":3,"createdAt":"2026-01-01T00:00:00Z","previewImageURL":"https://static-cdn.jtvnw.net/p.jpg","freeformTags":[],"game":{"name":"Spel","displayName":"Spel","slug":"spel"}}}}],"pageInfo":{"hasNextPage":false}}}}}"#
+                        .into(),
+                );
+            }
+            if body.contains("followedAt") {
+                return (200, r#"{"data":{"user":{"id":"7","self":{"follower":null}}}}"#.into());
+            }
+            if body.contains("sendChatMessage") {
+                return (
+                    200,
+                    r#"{"data":{"sendChatMessage":{"message":{"id":"m1"},"dropReason":null}}}"#
+                        .into(),
+                );
+            }
+            if body.contains("profileImageURL") {
+                return (
+                    200,
+                    r#"{"data":{"currentUser":{"id":"4242","login":"tester","displayName":"Tester","profileImageURL":"https://static-cdn.jtvnw.net/me.png"}}}"#
+                        .into(),
+                );
+            }
+        }
+        (200, "{}".into())
     }
 
-    fn redirect_from(authorize: &str, token: &str) -> String {
-        let state = authorize.rsplit("state=").next().unwrap();
-        format!("http://localhost/#access_token={token}&state={state}&token_type=bearer")
-    }
-
-    /// The whole login against the imitation: address, redirect, check, save, load, use.
     #[test]
-    fn login_from_address_to_saved_account_and_helix_calls() {
+    fn unified_web_session_login_save_load_and_gql_calls() {
         let (origin, log) = imitation();
         let endpoints = Endpoints::loopback(&origin).unwrap();
-        let dir = std::env::temp_dir().join(format!("sb-account-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("sb-web-acct-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let file = dir.join("twitch_account.bin");
+        let file = dir.join("twitch_web.bin");
 
-        let state = twitch_login::random_state().unwrap();
-        let url = twitch_login::authorize_url(
-            &endpoints.authorize_endpoint(),
-            twitch_login::DEFAULT_CLIENT_ID,
-            OAUTH_SCOPES,
-            &state,
-        );
-        assert!(url.starts_with(&origin));
-
-        let mut guard = twitch_login::Guard::default();
-        guard.bind(5, state, Instant::now());
-        assert!(guard.intercept(5, &redirect_from(&url, "goodtoken"), Instant::now()));
-        let Some((5, Redirect::Token(token))) = guard.take_outcome() else {
-            panic!("no token");
+        let cookies = WebCookies {
+            token: Secret::new("goodweb0123456789012345".into()),
+            device_id: Some(Secret::new("dev123".into())),
         };
-
-        let done = complete_login(
-            &endpoints,
-            twitch_login::DEFAULT_CLIENT_ID,
-            token,
-            Some(&file),
-        )
-        .unwrap();
+        let done = complete_web_login(&endpoints, cookies, Some(&file)).unwrap();
         assert!(done.stored);
         assert_eq!(done.saved.login, "tester");
-        assert!(done.saved.expires_at_unix > now_unix());
+        assert_eq!(done.saved.display_name, "Tester");
+        assert_eq!(done.saved.user_id, "4242");
 
-        let saved = twitch_vault::load(&file).expect("saved");
-        assert_eq!(saved, done.saved);
-        let helix = endpoints.implicit_client(
-            saved.client_id.clone(),
-            saved.token.expose().to_string(),
-            saved.expires_at_unix,
-            saved.user_id.clone(),
-        );
-        let followed = helix.followed_live().unwrap();
+        let loaded = twitch_vault::load_web(&file).expect("saved web session");
+        assert_eq!(loaded, done.saved);
+
+        let client = make_web_client(&endpoints, &loaded);
+        let followed = client.web_followed_live().unwrap();
         assert_eq!(followed[0].login, "friend");
-        assert_eq!(helix.is_following("7").unwrap(), None);
-        helix.send_chat("7", "hej", None).unwrap();
-        assert!(still_same_login(
-            &saved,
-            &endpoints.validate(saved.token.expose()).unwrap()
-        ));
-        endpoints
-            .revoke(&saved.client_id, saved.token.expose())
-            .unwrap();
+        assert_eq!(client.web_is_following("7").unwrap(), None);
+        client.web_send_chat("7", "hej", None).unwrap();
+        endpoints.revoke(WEB_CLIENT_ID, loaded.token.expose()).unwrap();
 
         let log = log.lock().unwrap();
-        // The token goes in headers and the revoke form only, never in an address.
-        for line in log.iter() {
-            let target = line.split(" | ").next().unwrap();
-            assert!(!target.contains("goodtoken"), "{target}");
-        }
-        assert!(log.iter().any(|l| l.starts_with("POST /helix/chat/messages")
-            && l.contains("Bearer goodtoken")
-            && l.contains("\"message\":\"hej\"")));
+        assert!(log.iter().any(|l| l.starts_with("POST /gql")
+            && l.contains("OAuth goodweb0123456789012345")
+            && l.contains("sendChatMessage")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn web_session_is_only_taken_for_the_same_account() {
-        let (origin, log) = imitation();
+    fn invalid_web_token_is_refused_and_not_saved() {
+        let (origin, _log) = imitation();
         let endpoints = Endpoints::loopback(&origin).unwrap();
-        let check = |token: &str| {
-            let cookies = WebCookies {
-                token: Secret::new(token.into()),
-                device_id: Some(Secret::new("device".into())),
-            };
-            check_web_session(&endpoints, cookies, "4242")
-        };
-        let web = check("webtoken0123456789012345").unwrap();
-        assert_eq!(web.user_id, "4242");
-        assert_eq!(web.device_id.as_ref().map(Secret::expose), Some("device"));
-        assert_eq!(
-            check("strangerweb012345678901"),
-            Err(WebRefused::OtherAccount)
-        );
-        assert_eq!(check("expiredweb0123456789012"), Err(WebRefused::Invalid));
-        for line in log.lock().unwrap().iter() {
-            assert!(line.starts_with("GET /oauth2/validate | "), "{line}");
-        }
+        let dir = std::env::temp_dir().join(format!("sb-web-acct-bad-{}", std::process::id()));
+        let file = dir.join("twitch_web.bin");
+        let err = complete_web_login(
+            &endpoints,
+            WebCookies {
+                token: Secret::new("expired0123456789012345".into()),
+                device_id: None,
+            },
+            Some(&file),
+        )
+        .unwrap_err();
+        assert!(!err.contains("expired0123456789012345"));
+        assert!(!file.exists());
     }
 
     #[test]
@@ -2977,55 +2823,27 @@ mod tests {
         }
         assert!(valid_device_id("x"));
         assert!(valid_device_id(&"-_%".repeat(21)));
-        for no in [String::new(), "a".repeat(65), "a b".into(), "a\r\n".into(), "ö".into()] {
+        for no in [
+            String::new(),
+            "a".repeat(65),
+            "a b".into(),
+            "a\r\n".into(),
+            "ö".into(),
+        ] {
             assert!(!valid_device_id(&no), "{no:?}");
         }
     }
 
     #[test]
-    fn unusable_tokens_are_refused_and_not_saved() {
-        let (origin, _log) = imitation();
-        let endpoints = Endpoints::loopback(&origin).unwrap();
-        let dir = std::env::temp_dir().join(format!("sb-account-bad-{}", std::process::id()));
-        let file = dir.join("twitch_account.bin");
-        for token in ["expiredtoken", "narrowtoken", "othertoken"] {
-            let err = complete_login(
-                &endpoints,
-                twitch_login::DEFAULT_CLIENT_ID,
-                Secret::new(token.into()),
-                Some(&file),
-            )
-            .unwrap_err();
-            assert!(!err.contains(token), "{err}");
-            assert!(!file.exists(), "{token}");
-        }
-    }
-
-    #[test]
     fn events_do_not_print_tokens() {
-        let saved = Saved {
-            client_id: "c".into(),
-            token: Secret::new("topsecret".into()),
-            user_id: "1".into(),
-            login: "l".into(),
-            display_name: "L".into(),
-            avatar_url: None,
-            expires_at_unix: 0,
-        };
-        let event = AccountEvent::Completed {
-            epoch: 1,
-            result: Ok(Completed {
-                saved,
-                stored: true,
-            }),
-        };
-        assert!(!format!("{event:?}").contains("topsecret"));
-
         let secret = || Secret::new("topsecret".into());
         let web = WebSaved {
             token: secret(),
             user_id: "1".into(),
             device_id: Some(secret()),
+            login: "l".into(),
+            display_name: "L".into(),
+            avatar_url: None,
         };
         let cookies = WebCookies {
             token: secret(),
@@ -3036,13 +2854,15 @@ mod tests {
                 epoch: 1,
                 session: Some(cookies),
             },
-            AccountEvent::WebChecked {
+            AccountEvent::Completed {
                 epoch: 1,
-                result: Ok(web.clone()),
+                result: Ok(Completed {
+                    saved: web.clone(),
+                    stored: true,
+                }),
             },
             AccountEvent::Loaded {
                 epoch: 1,
-                saved: None,
                 web: Some(web),
             },
         ] {
@@ -3093,36 +2913,32 @@ mod tests {
     #[test]
     fn resolve_follow_age_covers_all_states() {
         let mut inner = Inner::new();
-        // Logged out -> always LoggedOut.
-        assert_eq!(TwitchAccount::resolve_follow_age(&inner, "42"), FollowAge::LoggedOut);
+        assert_eq!(
+            TwitchAccount::resolve_follow_age(&inner, "42"),
+            FollowAge::LoggedOut
+        );
 
         let endpoints = Endpoints::loopback("http://127.0.0.1:1").unwrap();
-        let saved = Saved {
-            client_id: "cid".into(),
+        let saved = WebSaved {
             token: Secret::new("tok".into()),
             user_id: "7".into(),
+            device_id: None,
             login: "me".into(),
             display_name: "Me".into(),
             avatar_url: None,
-            expires_at_unix: 0,
         };
-        let helix = endpoints.implicit_client(
-            saved.client_id.clone(),
-            saved.token.expose().to_string(),
-            0,
-            saved.user_id.clone(),
-        );
-        inner.session = Some(Session { saved, helix });
+        let client = make_web_client(&endpoints, &saved);
+        inner.session = Some(Session { saved, client });
 
-        // Broadcaster's own channel.
         assert_eq!(
             TwitchAccount::resolve_follow_age(&inner, "7"),
             FollowAge::FollowingSince(Some(0))
         );
-        // Unknown channel while lookup is in flight.
-        assert_eq!(TwitchAccount::resolve_follow_age(&inner, "42"), FollowAge::Unknown);
+        assert_eq!(
+            TwitchAccount::resolve_follow_age(&inner, "42"),
+            FollowAge::Unknown
+        );
 
-        // Confirmed not following.
         inner.following.insert(
             "42".into(),
             (
@@ -3138,7 +2954,6 @@ mod tests {
             FollowAge::NotFollowing
         );
 
-        // Confirmed following with timestamp.
         inner.following.insert(
             "42".into(),
             (

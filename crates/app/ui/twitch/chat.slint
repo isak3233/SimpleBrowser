@@ -353,6 +353,7 @@ component ChatRow inherits Rectangle {
     property <length> h-pad-left: (root.line.is-announcement || root.is-emphasized) ? 12px : 10px;
     property <length> h-pad-right: root.line.is-announcement ? 12px : 10px;
     property <length> inner-width: max(40px, root.viewport-width - root.h-pad-left - root.h-pad-right);
+    property <bool> show-deleted-body: root.line.deleted && TwitchChannel.chat-show-deleted;
     property <bool> has-body: root.line.name != "" || root.line.deleted || root.line.tokens.length > 0;
     property <color> accent-bar-color: root.line.system-kind == 2
         ? #ff75e6
@@ -559,6 +560,7 @@ component ChatRow inherits Rectangle {
             if TwitchChannel.chat-timestamps && root.line.timestamp != "" : Text {
                 text: root.line.timestamp;
                 color: TwitchTheme.text-secondary;
+                opacity: root.show-deleted-body ? 0.55 : 1.0;
                 font-family: TwitchTheme.font-family;
                 font-size: max(11px, TwitchChannel.chat-font-size - 2px);
                 min-height: 22px;
@@ -578,6 +580,7 @@ component ChatRow inherits Rectangle {
                     width: 18px;
                     height: 18px;
                     source: badge.image;
+                    opacity: root.show-deleted-body ? 0.45 : 1.0;
                     image-fit: contain;
                 }
 
@@ -643,7 +646,8 @@ component ChatRow inherits Rectangle {
                     width: parent.width;
                     height: parent.height;
                     text: root.line.is-action ? root.line.name : (root.line.name + ":");
-                    color: root.line.name-color;
+                    color: (root.line.deleted && TwitchChannel.chat-show-deleted) ? TwitchTheme.text-muted : root.line.name-color;
+                    opacity: (root.line.deleted && TwitchChannel.chat-show-deleted) ? 0.55 : 1.0;
                     font-family: TwitchTheme.font-family;
                     font-size: TwitchChannel.chat-font-size;
                     font-weight: 700;
@@ -665,7 +669,7 @@ component ChatRow inherits Rectangle {
                 }
             }
 
-            if root.line.deleted : Text {
+            if root.line.deleted && !TwitchChannel.chat-show-deleted : Text {
                 text: "<meddelande raderat av en moderator>";
                 color: TwitchTheme.text-secondary;
                 font-family: TwitchTheme.font-family;
@@ -677,15 +681,16 @@ component ChatRow inherits Rectangle {
                 overflow: elide;
             }
 
-            for tok[t-idx] in root.line.deleted ? [] : root.line.tokens : Rectangle {
+            for tok[t-idx] in (root.line.deleted && !TwitchChannel.chat-show-deleted) ? [] : root.line.tokens : Rectangle {
                 property <bool> is-img: tok.kind == ChatTokenKind.image;
                 property <bool> is-mention: tok.kind == ChatTokenKind.mention;
                 property <bool> is-link: tok.kind == ChatTokenKind.link;
+                property <bool> is-deleted-dim: root.line.deleted && TwitchChannel.chat-show-deleted;
                 property <string> emote-key: root.line.id + ":e:" + t-idx + ":" + tok.text + ":" + tok.url;
                 property <length> pad-x: is-mention ? 4px : 0px;
                 property <length> pad-y: is-mention ? 1px : 0px;
 
-                background: is-mention ? #9147ff29 : transparent;
+                background: (is-mention && !is-deleted-dim) ? #9147ff29 : transparent;
                 border-radius: is-mention ? 3px : 0px;
                 width: is-img
                     ? min(root.inner-width, tok.width > 0px ? tok.width : 28px)
@@ -698,6 +703,7 @@ component ChatRow inherits Rectangle {
                     width: parent.width;
                     height: parent.height;
                     source: tok.image;
+                    opacity: parent.is-deleted-dim ? 0.45 : 1.0;
                     image-fit: contain;
                 }
 
@@ -795,11 +801,14 @@ component ChatRow inherits Rectangle {
                     y: (parent.height - self.preferred-height) / 2;
                     width: max(0px, parent.width - parent.pad-x * 2);
                     text: !parent.is-img ? tok.text : "";
-                    color: parent.is-link
-                        ? (link-touch.has-hover ? TwitchTheme.link-hover : TwitchTheme.link)
-                        : (parent.is-mention
-                            ? TwitchTheme.link
-                            : (root.line.is-action ? root.line.name-color : TwitchTheme.text-primary));
+                    color: parent.is-deleted-dim
+                        ? TwitchTheme.text-muted
+                        : (parent.is-link
+                            ? (link-touch.has-hover ? TwitchTheme.link-hover : TwitchTheme.link)
+                            : (parent.is-mention
+                                ? TwitchTheme.link
+                                : (root.line.is-action ? root.line.name-color : TwitchTheme.text-primary)));
+                    opacity: parent.is-deleted-dim ? 0.65 : 1.0;
                     font-family: TwitchTheme.font-family;
                     font-size: TwitchChannel.chat-font-size;
                     font-weight: parent.is-mention ? 600 : 400;
@@ -2623,6 +2632,7 @@ export component TwitchChat inherits Rectangle {
                         TwitchChannel.chat-animated-emotes,
                         TwitchChannel.chat-readable-colors,
                         TwitchChannel.chat-pause-on-hover,
+                        TwitchChannel.chat-show-deleted,
                         TwitchChannel.chat-filter-words
                     );
                 }
@@ -2639,6 +2649,7 @@ export component TwitchChat inherits Rectangle {
                         v,
                         TwitchChannel.chat-readable-colors,
                         TwitchChannel.chat-pause-on-hover,
+                        TwitchChannel.chat-show-deleted,
                         TwitchChannel.chat-filter-words
                     );
                 }
@@ -2655,6 +2666,7 @@ export component TwitchChat inherits Rectangle {
                         TwitchChannel.chat-animated-emotes,
                         v,
                         TwitchChannel.chat-pause-on-hover,
+                        TwitchChannel.chat-show-deleted,
                         TwitchChannel.chat-filter-words
                     );
                 }
@@ -2670,6 +2682,24 @@ export component TwitchChat inherits Rectangle {
                         round(TwitchChannel.chat-font-size / 1px),
                         TwitchChannel.chat-animated-emotes,
                         TwitchChannel.chat-readable-colors,
+                        v,
+                        TwitchChannel.chat-show-deleted,
+                        TwitchChannel.chat-filter-words
+                    );
+                }
+            }
+
+            ChatSettingToggle {
+                label: "Visa borttagna meddelanden";
+                checked: TwitchChannel.chat-show-deleted;
+                toggled(v) => {
+                    TwitchChannel.chat-show-deleted = v;
+                    TwitchChannel.update-chat-settings(
+                        TwitchChannel.chat-timestamps,
+                        round(TwitchChannel.chat-font-size / 1px),
+                        TwitchChannel.chat-animated-emotes,
+                        TwitchChannel.chat-readable-colors,
+                        TwitchChannel.chat-pause-on-hover,
                         v,
                         TwitchChannel.chat-filter-words
                     );
@@ -2704,6 +2734,7 @@ export component TwitchChat inherits Rectangle {
                             TwitchChannel.chat-animated-emotes,
                             TwitchChannel.chat-readable-colors,
                             TwitchChannel.chat-pause-on-hover,
+                            TwitchChannel.chat-show-deleted,
                             TwitchChannel.chat-filter-words
                         );
                     }
@@ -2746,6 +2777,7 @@ export component TwitchChat inherits Rectangle {
                                 TwitchChannel.chat-animated-emotes,
                                 TwitchChannel.chat-readable-colors,
                                 TwitchChannel.chat-pause-on-hover,
+                                TwitchChannel.chat-show-deleted,
                                 self.text
                             );
                         }

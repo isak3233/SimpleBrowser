@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use sb_twitch::ad_watcher::{Observation, PlaylistWatcher, Poll, PollError};
 use sb_twitch::ads::{AdSwitch, Command, Event, Line, State, SwitchConfig};
+use sb_twitch::hls_proxy::HlsAdProxy;
 use sb_twitch::media_playlist::{Content, EdgeReport};
 use sb_twitch::{TwitchClient, TwitchError};
 
@@ -191,9 +192,18 @@ impl Fake {
     }
 }
 
+/// Process-wide shared loopback HLS proxy (at most one tiny acceptor thread across all windows).
+fn shared_proxy() -> Result<&'static HlsAdProxy, String> {
+    use std::sync::OnceLock;
+    static PROXY: OnceLock<Result<HlsAdProxy, String>> = OnceLock::new();
+    PROXY.get_or_init(HlsAdProxy::start).as_ref().map_err(Clone::clone)
+}
+
 pub(super) struct AdState {
     enabled: Cell<bool>,
     tabs: RefCell<HashMap<i32, AdTab>>,
+    routes: RefCell<HashMap<i32, String>>,
+    route_urls: RefCell<HashMap<i32, String>>,
     fake: Cell<Fake>,
 }
 
@@ -202,6 +212,8 @@ impl Default for AdState {
         Self {
             enabled: Cell::new(true),
             tabs: RefCell::default(),
+            routes: RefCell::default(),
+            route_urls: RefCell::default(),
             fake: Cell::default(),
         }
     }
@@ -549,14 +561,18 @@ impl Opener<'_> {
 /// The ad-switching state of one tab, on its way to another window.
 pub(super) struct MovedAds {
     tab: Option<AdTab>,
+    route: Option<(String, String)>,
     /// Script runs only: a simulated ad goes on in the new window.
     fake: Fake,
 }
 
 impl TwitchController {
     pub(super) fn ads_take(&self, tab_id: i32) -> MovedAds {
+        let token = self.ads.routes.borrow_mut().remove(&tab_id);
+        let url = self.ads.route_urls.borrow_mut().remove(&tab_id);
         MovedAds {
             tab: self.ads.tabs.borrow_mut().remove(&tab_id),
+            route: token.zip(url),
             fake: self.ads.fake.get(),
         }
     }
@@ -564,6 +580,10 @@ impl TwitchController {
     /// Moves the hidden players under `hwnd` and takes over the switch in progress.
     pub(super) fn ads_insert(&self, tab_id: i32, moved: MovedAds, hwnd: isize) {
         self.ads.fake.set(moved.fake);
+        if let Some((token, url)) = moved.route {
+            self.ads.routes.borrow_mut().insert(tab_id, token);
+            self.ads.route_urls.borrow_mut().insert(tab_id, url);
+        }
         let Some(tab) = moved.tab else {
             return;
         };
@@ -585,39 +605,144 @@ impl TwitchController {
         self.ads.tabs.borrow_mut().insert(tab_id, tab);
     }
 
-    /// "Blockera reklam på Twitch". Off: no watcher and no extra traffic.
-    pub fn set_block_ads(&self, on: bool) {
-        self.ads.enabled.set(on);
-        if on {
-            return;
+    /// Returns the URL `mpv` should load: the local ad-filtering HLS proxy route when
+    /// Twitch ad blocking is enabled, or `main_url` directly otherwise.
+    pub(super) fn ads_playback_url(
+        &self,
+        tab_id: i32,
+        login: &str,
+        quality_id: &str,
+        main_url: &str,
+    ) -> String {
+        if !self.ads.enabled.get() || main_url.is_empty() {
+            self.unregister_proxy_route(tab_id);
+            return main_url.to_string();
         }
-        let tabs: Vec<(i32, AdTab)> = self.ads.tabs.borrow_mut().drain().collect();
-        let had_tabs = !tabs.is_empty();
-        let mut log = Vec::new();
-        for (tab_id, mut tab) in tabs {
-            tab.abandon_break("the setting was turned off", &mut log);
-            if tab.shown != tab.switch.main_line() {
-                self.ads_load_main(tab_id, &tab.main_url);
+        let Some(client) = self.client.borrow().clone() else {
+            return main_url.to_string();
+        };
+        let proxy = match shared_proxy() {
+            Ok(proxy) => proxy,
+            Err(err) => {
+                crate::memory::log_ram_line(&format!("[twitch] {err}"));
+                return main_url.to_string();
+            }
+        };
+        let existing_token = self.ads.routes.borrow().get(&tab_id).cloned();
+        if let Some(token) = existing_token {
+            proxy.update_main(&token, quality_id.to_string(), main_url.to_string());
+            if let Some(url) = self.ads.route_urls.borrow().get(&tab_id).cloned() {
+                return url;
             }
         }
-        if had_tabs {
-            crate::player::release_memory_after_teardowns();
+        let read_only = self.read_only;
+        let log_sink = std::sync::Arc::new(move |entry: String| {
+            if !read_only {
+                write_ad_log_entry(&entry);
+            }
+        });
+        let (token, url) = proxy.register(
+            client,
+            login.to_string(),
+            quality_id.to_string(),
+            main_url.to_string(),
+            Some(log_sink),
+        );
+        self.ads.routes.borrow_mut().insert(tab_id, token);
+        self.ads.route_urls.borrow_mut().insert(tab_id, url.clone());
+        url
+    }
+
+    fn unregister_proxy_route(&self, tab_id: i32) {
+        let token = self.ads.routes.borrow_mut().remove(&tab_id);
+        self.ads.route_urls.borrow_mut().remove(&tab_id);
+        if let (Some(token), Ok(proxy)) = (token, shared_proxy()) {
+            proxy.unregister(&token);
         }
-        self.ads_log(&log);
+    }
+
+    /// "Blockera reklam på Twitch". Off: no proxy/watcher and no extra traffic.
+    pub fn set_block_ads(&self, on: bool) {
+        let was_on = self.ads.enabled.replace(on);
+        if was_on == on {
+            return;
+        }
+        if !on {
+            let route_ids: Vec<i32> = self.ads.routes.borrow().keys().copied().collect();
+            for tab_id in &route_ids {
+                self.unregister_proxy_route(*tab_id);
+            }
+            let tabs: Vec<(i32, AdTab)> = self.ads.tabs.borrow_mut().drain().collect();
+            let had_tabs = !tabs.is_empty();
+            let mut log = Vec::new();
+            for (tab_id, mut tab) in tabs {
+                tab.abandon_break("the setting was turned off", &mut log);
+                if tab.shown != tab.switch.main_line() {
+                    self.ads_load_main(tab_id, &tab.main_url);
+                }
+            }
+            for tab_id in route_ids {
+                let main_url = self
+                    .channels
+                    .borrow()
+                    .get(&tab_id)
+                    .filter(|c| c.status == TwitchStatus::Live)
+                    .and_then(|c| c.current_quality().map(|q| q.url.clone()));
+                if let Some(url) = main_url {
+                    self.ads_load_main(tab_id, &url);
+                }
+            }
+            if had_tabs {
+                crate::player::release_memory_after_teardowns();
+            }
+            self.ads_log(&log);
+            return;
+        }
+        // Turned back on: switch live tabs onto the local ad-filtering proxy.
+        let live: Vec<(i32, String, String, String)> = self
+            .channels
+            .borrow()
+            .iter()
+            .filter(|(id, ch)| {
+                ch.status == TwitchStatus::Live
+                    && !ch.awaiting_play
+                    && self.players.borrow().contains_key(*id)
+            })
+            .filter_map(|(&tab_id, ch)| {
+                let q = ch.current_quality().filter(|q| !q.url.is_empty())?;
+                Some((tab_id, ch.login.clone(), q.id.clone(), q.url.clone()))
+            })
+            .collect();
+        for (tab_id, login, qid, url) in live {
+            let play_url = self.ads_playback_url(tab_id, &login, &qid, &url);
+            self.ads_load_main(tab_id, &play_url);
+        }
     }
 
     /// Script: the main line reports an ad for `seconds` from now.
     pub fn fake_ad(&self, seconds: u64) {
         let mut fake = self.ads.fake.get();
-        fake.main_ad_until = Some(Instant::now() + Duration::from_secs(seconds));
+        let until = Instant::now() + Duration::from_secs(seconds);
+        fake.main_ad_until = Some(until);
         self.ads.fake.set(fake);
+        if let Ok(proxy) = shared_proxy() {
+            for token in self.ads.routes.borrow().values() {
+                proxy.set_fake_ad(token, Some(until));
+            }
+        }
     }
 
     /// Script: every backup line reports an ad after `clean` seconds; `None` for never.
     pub fn fake_ad_backup(&self, clean: Option<u64>) {
         let mut fake = self.ads.fake.get();
-        fake.backup_clean = clean.map(Duration::from_secs);
+        let dur = clean.map(Duration::from_secs);
+        fake.backup_clean = dur;
         self.ads.fake.set(fake);
+        if let Ok(proxy) = shared_proxy() {
+            for token in self.ads.routes.borrow().values() {
+                proxy.set_fake_backup_clean(token, dur);
+            }
+        }
     }
 
     /// Script: background tabs count as audible, which a muted test run otherwise never has.
@@ -637,6 +762,26 @@ impl TwitchController {
     /// Run by the 125 ms flush timer.
     pub(super) fn ads_step(&self) {
         if !self.ads.enabled.get() {
+            return;
+        }
+        // Tabs handled by the local HLS ad-filtering proxy do not run a second mpv player.
+        if !self.ads.routes.borrow().is_empty() {
+            let live_ids: std::collections::HashSet<i32> = self
+                .ads_playing()
+                .into_iter()
+                .map(|p| p.tab_id)
+                .collect();
+            let stale: Vec<i32> = self
+                .ads
+                .routes
+                .borrow()
+                .keys()
+                .copied()
+                .filter(|id| !live_ids.contains(id))
+                .collect();
+            for id in stale {
+                self.unregister_proxy_route(id);
+            }
             return;
         }
         let playing = self.ads_playing();
@@ -947,6 +1092,7 @@ impl TwitchController {
 
     /// The tab's player is going away: so does everything of its ad switching.
     pub(super) fn ads_drop(&self, tab_id: i32) {
+        self.unregister_proxy_route(tab_id);
         let tab = self.ads.tabs.borrow_mut().remove(&tab_id);
         if let Some(mut tab) = tab {
             let mut log = Vec::new();
@@ -956,6 +1102,10 @@ impl TwitchController {
     }
 
     pub(super) fn ads_clear(&self) {
+        let route_ids: Vec<i32> = self.ads.routes.borrow().keys().copied().collect();
+        for tab_id in route_ids {
+            self.unregister_proxy_route(tab_id);
+        }
         let tabs: Vec<AdTab> = self.ads.tabs.borrow_mut().drain().map(|(_, t)| t).collect();
         drop(tabs);
     }
@@ -998,6 +1148,24 @@ impl TwitchController {
     pub(super) fn ads_dump(&self, tab_id: i32, val: &mut serde_json::Value) {
         val["mpv_players"] = serde_json::json!(live_player_count());
         let enabled = self.ads.enabled.get();
+        if let Some(token) = self.ads.routes.borrow().get(&tab_id).cloned()
+            && let Ok(proxy) = shared_proxy()
+            && let Some(d) = proxy.diagnostics(&token)
+        {
+            val["ads"] = serde_json::json!({
+                "enabled": enabled,
+                "mode": "hls_proxy",
+                "proxy_active": true,
+                "in_break": d.in_break,
+                "active_profile": d.active_profile,
+                "ad_breaks": d.ad_breaks,
+                "switches": d.switches,
+                "backup_opens": d.backup_opens,
+                "ad_segments_stripped": d.ad_segments_stripped,
+                "fallback_active": d.fallback_active,
+            });
+            return;
+        }
         let tabs = self.ads.tabs.borrow();
         let Some(tab) = tabs.get(&tab_id) else {
             val["ads"] = serde_json::json!({ "enabled": enabled });
@@ -1037,20 +1205,24 @@ impl TwitchController {
         if self.read_only || entries.is_empty() {
             return;
         }
-        let now = crate::app::now_unix_secs() + crate::app::local_utc_offset_secs();
-        let (year, month, day) = crate::app::civil_from_days(now.div_euclid(86_400));
-        let secs = now.rem_euclid(86_400);
-        let path = app_data_dir().join(LOG_NAME);
         for entry in entries {
-            let line = format!(
-                "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} {entry}\n",
-                secs / 3600,
-                secs / 60 % 60,
-                secs % 60
-            );
-            append_capped(&path, &line, LOG_CAP);
+            write_ad_log_entry(entry);
         }
     }
+}
+
+fn write_ad_log_entry(entry: &str) {
+    let now = crate::app::now_unix_secs() + crate::app::local_utc_offset_secs();
+    let (year, month, day) = crate::app::civil_from_days(now.div_euclid(86_400));
+    let secs = now.rem_euclid(86_400);
+    let path = app_data_dir().join(LOG_NAME);
+    let line = format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} {entry}\n",
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60
+    );
+    append_capped(&path, &line, LOG_CAP);
 }
 
 #[cfg(test)]

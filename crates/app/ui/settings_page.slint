@@ -22,6 +22,7 @@ export struct SettingsData {
     ask-where-to-save: bool,
     twitch-auto-claim: bool,
     twitch-block-ads: bool,
+    twitch-hidden-video-minutes: int,
     suspend-after-minutes: int,
     suspend-env-locked: bool,
     default-zoom-percent: int,
@@ -307,6 +308,7 @@ export component SettingsPage inherits Rectangle {
         ask-where-to-save: false,
         twitch-auto-claim: true,
         twitch-block-ads: true,
+        twitch-hidden-video-minutes: 1,
         suspend-after-minutes: 5,
         suspend-env-locked: false,
         default-zoom-percent: 100,
@@ -320,13 +322,9 @@ export component SettingsPage inherits Rectangle {
 
     // --- Twitch slot (filled by GLUE, hidden by default) ---
     in property <bool> twitch-section-visible: false;
-    in-out property <string> twitch-client-id: "";
     in property <string> twitch-user: "";
     in property <string> twitch-status: "";
-    in property <bool> twitch-web: false;
-    callback twitch-connect-web();
     callback set-twitch-auto-claim(bool);
-    callback twitch-save-client-id(string);
     callback twitch-login();
     callback twitch-logout();
     callback twitch-logout-web();
@@ -340,6 +338,7 @@ export component SettingsPage inherits Rectangle {
     callback set-new-tab-url(string);
     callback set-adblock-enabled(bool);
     callback set-twitch-block-ads(bool);
+    callback set-twitch-hidden-video-minutes(int);
     callback remove-adblock-paused-site(string);
     callback set-bookmark-bar-visible(bool);
     callback set-light-theme(bool);
@@ -1131,24 +1130,7 @@ export component SettingsPage inherits Rectangle {
                 // --- Twitch slot (filled by GLUE, hidden by default) ---
                 if root.twitch-section-visible : SettingsCard {
                     heading: "Twitch";
-                    subtitle: "Inloggning för den inbyggda Twitch-vyn. Lämna klient-ID tomt för det inbyggda.";
-
-                    HorizontalLayout {
-                        spacing: 8px;
-
-                        SettingsTextField {
-                            horizontal-stretch: 1;
-                            text <=> root.twitch-client-id;
-                            placeholder: "Twitch Client ID";
-                            accepted(t) => { root.twitch-save-client-id(t); }
-                        }
-
-                        SettingsButton {
-                            label: "Spara";
-                            primary: true;
-                            clicked => { root.twitch-save-client-id(root.twitch-client-id); }
-                        }
-                    }
+                    subtitle: "Logga in med ditt vanliga Twitch-konto för chatt, följda kanaler, kanalpoäng och inloggad uppspelning.";
 
                     HorizontalLayout {
                         spacing: 10px;
@@ -1174,25 +1156,6 @@ export component SettingsPage inherits Rectangle {
                         if root.twitch-user != "" : SettingsButton {
                             label: "Logga ut";
                             clicked => { root.twitch-logout(); }
-                        }
-                    }
-
-                    if root.twitch-user != "" : HorizontalLayout {
-                        spacing: 10px;
-                        alignment: stretch;
-
-                        Text {
-                            text: root.twitch-web ? "Inloggad uppspelning: på" : "Inloggad uppspelning: av";
-                            color: Theme.text-secondary;
-                            font-family: Theme.font-family;
-                            font-size: 12.5px;
-                            vertical-alignment: center;
-                            horizontal-stretch: 1;
-                        }
-
-                        if !root.twitch-web : SettingsButton {
-                            label: "Koppla uppspelning";
-                            clicked => { root.twitch-connect-web(); }
                         }
                     }
 
@@ -1243,6 +1206,61 @@ export component SettingsPage inherits Rectangle {
                             checked: root.data.twitch-auto-claim;
                             accessible-name: "Hämta bonuspoäng automatiskt";
                             toggled(v) => { root.set-twitch-auto-claim(v); }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                    VerticalLayout {
+                        spacing: 8px;
+
+                        VerticalLayout {
+                            spacing: 2px;
+
+                            Text {
+                                text: "Stäng av video i bakgrundsflikar";
+                                color: Theme.text-primary;
+                                font-family: Theme.font-family;
+                                font-size: 13px;
+                            }
+                            Text {
+                                text: "Stänger av videoavkodning i tystade eller pausade Twitch-flikar i bakgrunden för att spara minne.";
+                                color: Theme.text-muted;
+                                font-family: Theme.font-family;
+                                font-size: 11.5px;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+
+                            ChoicePill {
+                                label: "1 min";
+                                active: root.data.twitch-hidden-video-minutes == 1;
+                                clicked => { root.set-twitch-hidden-video-minutes(1); }
+                            }
+                            ChoicePill {
+                                label: "5 min";
+                                active: root.data.twitch-hidden-video-minutes == 5;
+                                clicked => { root.set-twitch-hidden-video-minutes(5); }
+                            }
+                            ChoicePill {
+                                label: "15 min";
+                                active: root.data.twitch-hidden-video-minutes == 15;
+                                clicked => { root.set-twitch-hidden-video-minutes(15); }
+                            }
+                            ChoicePill {
+                                label: "60 min";
+                                active: root.data.twitch-hidden-video-minutes == 60;
+                                clicked => { root.set-twitch-hidden-video-minutes(60); }
+                            }
+                            ChoicePill {
+                                label: "Aldrig";
+                                active: root.data.twitch-hidden-video-minutes == 0;
+                                clicked => { root.set-twitch-hidden-video-minutes(0); }
+                            }
                         }
                     }
 

@@ -14,10 +14,12 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::client::{GqlResponse, TwitchClient, gql_failure, normalize_login};
+use crate::chat::twitch_emote_url;
+use crate::client::{GqlResponse, StreamCard, TwitchClient, gql_failure, normalize_login, sanitize_tags};
 use crate::error::TwitchError;
+use crate::helix::{Account, UserEmote};
 use crate::http;
-use crate::route::percent_encode;
+use crate::route::{is_valid_channel_login, percent_encode};
 
 const MAX_HEADER_TOKEN: usize = 512;
 /// Integrity tokens are far longer than login tokens.
@@ -28,6 +30,10 @@ const MAX_CLAIM_ID: usize = 64;
 const MAX_NAME_CHARS: usize = 64;
 const MAX_INTEGRITY_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 const ICON_PREFIX: &str = "https://static-cdn.jtvnw.net/";
+const MAX_WEB_FOLLOWED_PAGES: usize = 5;
+const MAX_WEB_FOLLOWED_LIVE: usize = 500;
+const MAX_WEB_USER_EMOTES: usize = 1000;
+const MAX_WEB_CHAT_CHARS: usize = 500;
 
 /// The logged-in session of twitch.tv: its `auth-token` cookie and what belongs to it.
 pub struct WebAuth {
@@ -149,6 +155,51 @@ pub struct WatchReport {
     pub broadcast_id: String,
 }
 
+/// Errors returned by [`TwitchClient::web_send_chat`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebChatError {
+    Empty,
+    TooLong,
+    Dropped { reason_sv: String },
+    Web(WebError),
+}
+
+impl WebChatError {
+    pub fn user_message_sv(&self) -> String {
+        match self {
+            WebChatError::Empty => "Meddelandet kan inte vara tomt.".to_string(),
+            WebChatError::TooLong => "Meddelandet är för långt (max 500 tecken).".to_string(),
+            WebChatError::Dropped { reason_sv } => reason_sv.clone(),
+            WebChatError::Web(WebError::NotLoggedIn | WebError::AuthRejected) => {
+                "Logga in på Twitch igen.".to_string()
+            }
+            WebChatError::Web(WebError::IntegrityRequired) => {
+                "Verifiering krävs av Twitch. Försök igen.".to_string()
+            }
+            WebChatError::Web(WebError::Twitch(err)) => err.user_message_sv(),
+        }
+    }
+}
+
+impl fmt::Display for WebChatError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            WebChatError::Empty => write!(f, "chat message is empty"),
+            WebChatError::TooLong => write!(f, "chat message exceeds 500 characters"),
+            WebChatError::Dropped { reason_sv } => write!(f, "chat message dropped: {reason_sv}"),
+            WebChatError::Web(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for WebChatError {}
+
+impl From<WebError> for WebChatError {
+    fn from(e: WebError) -> Self {
+        WebChatError::Web(e)
+    }
+}
+
 /// Errors of the calls that act as the logged-in user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WebError {
@@ -228,6 +279,276 @@ impl TwitchClient {
     /// Whether an integrity token is present and has not expired.
     pub fn has_integrity(&self) -> bool {
         self.integrity().is_some()
+    }
+
+    /// The logged-in user's profile via twitch.tv's web session (`currentUser`).
+    pub fn web_me(&self) -> Result<Account, WebError> {
+        const QUERY: &str = "query { \
+            currentUser { id login displayName profileImageURL(width: 300) } \
+        }";
+        let auth = self.web_auth().ok_or(WebError::NotLoggedIn)?;
+        let resp: GqlResponse<WebMeData> = self.authed_query(&auth, None, QUERY, json!({}))?;
+        let Some(user) = resp.data.and_then(|d| d.current_user) else {
+            return Err(WebError::AuthRejected);
+        };
+        if user.id.trim().is_empty() || user.login.trim().is_empty() {
+            return Err(TwitchError::Protocol("incomplete currentUser in GQL response".into()).into());
+        }
+        let display_name = if user.display_name.trim().is_empty() {
+            user.login.clone()
+        } else {
+            user.display_name
+        };
+        Ok(Account {
+            id: user.id,
+            login: user.login,
+            display_name,
+            avatar_url: user.profile_image_url.filter(|u| !u.is_empty()),
+        })
+    }
+
+    /// Followed live streams via twitch.tv's web session (`currentUser.followedLiveUsers`).
+    pub fn web_followed_live(&self) -> Result<Vec<StreamCard>, WebError> {
+        const QUERY: &str = "query($after: Cursor) { \
+            currentUser { \
+                followedLiveUsers(first: 100, after: $after) { \
+                    edges { \
+                        cursor \
+                        node { \
+                            id login displayName profileImageURL(width: 300) \
+                            roles { isPartner } \
+                            stream { \
+                                id title viewersCount createdAt \
+                                previewImageURL(width: 640, height: 360) \
+                                freeformTags { name } \
+                                game { name displayName slug } \
+                            } \
+                        } \
+                    } \
+                    pageInfo { hasNextPage } \
+                } \
+            } \
+        }";
+        let auth = self.web_auth().ok_or(WebError::NotLoggedIn)?;
+        let mut out: Vec<StreamCard> = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = std::collections::HashSet::new();
+
+        for _ in 0..MAX_WEB_FOLLOWED_PAGES {
+            let vars = json!({ "after": cursor });
+            let resp: GqlResponse<Value> = self.authed_query(&auth, None, QUERY, vars)?;
+            let Some(conn) = resp
+                .data
+                .as_ref()
+                .and_then(|d| d.get("currentUser"))
+                .and_then(|u| u.get("followedLiveUsers"))
+            else {
+                if resp.data.as_ref().and_then(|d| d.get("currentUser")).is_some_and(Value::is_null) {
+                    return Err(WebError::AuthRejected);
+                }
+                break;
+            };
+            let Some(edges) = conn.get("edges").and_then(Value::as_array) else {
+                break;
+            };
+            let mut last_cursor = None;
+            for edge in edges {
+                if let Some(c) = edge.get("cursor").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    last_cursor = Some(c.to_string());
+                }
+                if out.len() >= MAX_WEB_FOLLOWED_LIVE {
+                    break;
+                }
+                if let Some(node) = edge.get("node")
+                    && let Some(card) = parse_web_followed_node(node)
+                {
+                    out.push(card);
+                }
+            }
+            let has_next = conn
+                .get("pageInfo")
+                .and_then(|p| p.get("hasNextPage"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if out.len() >= MAX_WEB_FOLLOWED_LIVE || !has_next {
+                break;
+            }
+            match last_cursor {
+                Some(c) if seen_cursors.insert(c.clone()) => cursor = Some(c),
+                _ => break,
+            }
+        }
+        out.sort_by(|a, b| b.viewers.cmp(&a.viewers).then_with(|| a.login.cmp(&b.login)));
+        Ok(out)
+    }
+
+    /// Checks whether the logged-in web session follows `broadcaster_id`.
+    /// Returns `Ok(Some(followed_at))` if following, or `Ok(None)` if not.
+    pub fn web_is_following(&self, broadcaster_id: &str) -> Result<Option<String>, WebError> {
+        if !is_numeric_id(broadcaster_id) {
+            return Err(invalid_id());
+        }
+        const QUERY: &str = "query($id: ID!) { \
+            user(id: $id) { id self { follower { followedAt } } } \
+        }";
+        let auth = self.web_auth().ok_or(WebError::NotLoggedIn)?;
+        let resp: GqlResponse<Value> =
+            self.authed_query(&auth, None, QUERY, json!({ "id": broadcaster_id }))?;
+        let follower = resp
+            .data
+            .as_ref()
+            .and_then(|d| d.get("user"))
+            .and_then(|u| u.get("self"))
+            .and_then(|s| s.get("follower"))
+            .filter(|f| !f.is_null());
+        Ok(follower.map(|f| {
+            f.get("followedAt")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        }))
+    }
+
+    /// Fetches emotes available to the logged-in web session (`currentUser.emoteSets`).
+    pub fn web_user_emotes(&self, _broadcaster_id: Option<&str>) -> Result<Vec<UserEmote>, WebError> {
+        const QUERY: &str = "query { \
+            currentUser { \
+                emoteSets { \
+                    id \
+                    owner { id login displayName } \
+                    emotes { id token type } \
+                } \
+            } \
+        }";
+        let auth = self.web_auth().ok_or(WebError::NotLoggedIn)?;
+        let resp: GqlResponse<Value> = self.authed_query(&auth, None, QUERY, json!({}))?;
+        let Some(sets) = resp
+            .data
+            .as_ref()
+            .and_then(|d| d.get("currentUser"))
+            .and_then(|u| u.get("emoteSets"))
+            .and_then(Value::as_array)
+        else {
+            if resp.data.as_ref().and_then(|d| d.get("currentUser")).is_some_and(Value::is_null) {
+                return Err(WebError::AuthRejected);
+            }
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for set in sets {
+            let owner_id = set
+                .get("owner")
+                .and_then(|o| o.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("0");
+            let Some(emotes) = set.get("emotes").and_then(Value::as_array) else {
+                continue;
+            };
+            for em in emotes {
+                if out.len() >= MAX_WEB_USER_EMOTES {
+                    return Ok(out);
+                }
+                let Some(id) = em.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let Some(token) = em
+                    .get("token")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if !seen.insert(token.to_string()) {
+                    continue;
+                }
+                let emote_type = em
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                out.push(UserEmote {
+                    id: id.to_string(),
+                    name: token.to_string(),
+                    url: twitch_emote_url(id),
+                    emote_type,
+                    owner_id: owner_id.to_string(),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Sends a chat message via twitch.tv's web session (`sendChatMessage` GQL mutation).
+    /// Passes the cached `Client-Integrity` token when available; returns
+    /// [`WebError::IntegrityRequired`] if Twitch demands a fresh one.
+    pub fn web_send_chat(
+        &self,
+        broadcaster_id: &str,
+        text: &str,
+        reply_to: Option<&str>,
+    ) -> Result<(), WebChatError> {
+        let cleaned: String = text
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .trim()
+            .to_string();
+        if cleaned.is_empty() {
+            return Err(WebChatError::Empty);
+        }
+        if cleaned.chars().count() > MAX_WEB_CHAT_CHARS {
+            return Err(WebChatError::TooLong);
+        }
+        if !is_numeric_id(broadcaster_id) {
+            return Err(invalid_id().into());
+        }
+        let auth = self.web_auth().ok_or(WebError::NotLoggedIn)?;
+        let integrity = self.integrity();
+        let nonce = new_device_id();
+        let mut input = json!({
+            "channelID": broadcaster_id,
+            "message": cleaned,
+            "nonce": nonce,
+        });
+        if let Some(reply) = reply_to
+            .map(|s| {
+                s.trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(128)
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty())
+        {
+            input["replyParentMessageID"] = Value::String(reply);
+        }
+        const MUTATION: &str = "mutation($input: SendChatMessageInput!) { \
+            sendChatMessage(input: $input) { message { id } dropReason } \
+        }";
+        let resp: GqlResponse<Value> = self.authed_query(
+            &auth,
+            integrity.as_deref(),
+            MUTATION,
+            json!({ "input": input }),
+        )?;
+        let payload = resp.data.as_ref().and_then(|d| d.get("sendChatMessage"));
+        let Some(payload) = payload.filter(|p| !p.is_null()) else {
+            return Err(gql_failure(&resp.errors)
+                .map(WebError::from)
+                .unwrap_or_else(|| TwitchError::Protocol("no sendChatMessage in response".into()).into())
+                .into());
+        };
+        if let Some(reason) = payload
+            .get("dropReason")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Err(WebChatError::Dropped {
+                reason_sv: map_web_chat_drop_reason_sv(reason),
+            });
+        }
+        Ok(())
     }
 
     /// The user's points on a channel; `None` when the channel has them turned off.
@@ -544,6 +865,138 @@ pub(crate) fn base64(input: &[u8]) -> String {
     out
 }
 
+fn parse_web_followed_node(node: &Value) -> Option<StreamCard> {
+    let login = node
+        .get("login")
+        .and_then(Value::as_str)
+        .filter(|l| is_valid_channel_login(l))?
+        .to_ascii_lowercase();
+    let display_name = node
+        .get("displayName")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&login)
+        .to_string();
+    let avatar_url = node
+        .get("profileImageURL")
+        .and_then(Value::as_str)
+        .filter(|u| !u.is_empty())
+        .map(str::to_string);
+    let partner = node
+        .get("roles")
+        .and_then(|r| r.get("isPartner"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let stream = node.get("stream").filter(|s| !s.is_null())?;
+    let title = stream
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let viewers = stream
+        .get("viewersCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let started_at = stream
+        .get("createdAt")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let thumbnail_url = stream
+        .get("previewImageURL")
+        .and_then(Value::as_str)
+        .filter(|u| !u.is_empty())
+        .map(str::to_string);
+    let tags = sanitize_tags(
+        stream
+            .get("freeformTags")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string)),
+    );
+    let game_obj = stream.get("game").filter(|g| !g.is_null());
+    let game = game_obj
+        .and_then(|g| g.get("displayName").or_else(|| g.get("name")))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let game_slug = game_obj
+        .and_then(|g| g.get("slug"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    Some(StreamCard {
+        login,
+        display_name,
+        title,
+        game,
+        game_slug,
+        viewers,
+        live: true,
+        started_at,
+        tags,
+        thumbnail_url,
+        avatar_url,
+        partner,
+    })
+}
+
+fn map_web_chat_drop_reason_sv(reason: &str) -> String {
+    let lower = reason.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "followers_only" | "followers_only_mode" | "msg_followersonly" => {
+            "Chatten är endast för följare.".to_string()
+        }
+        "subs_only" | "subs_only_mode" | "msg_subsonly" => {
+            "Chatten är endast för prenumeranter.".to_string()
+        }
+        "emote_only" | "emote_only_mode" | "msg_emoteonly" => {
+            "Chatten är i endast emote-läge.".to_string()
+        }
+        "slow_mode" | "msg_slowmode" => {
+            "Långsamt läge är aktivt. Vänta en stund innan du skickar igen.".to_string()
+        }
+        "unique_mode" | "r9k" | "msg_r9k" => "Chatten kräver unika meddelanden.".to_string(),
+        "banned" | "user_banned" | "msg_banned" => {
+            "Du är avstängd från den här chatten.".to_string()
+        }
+        "timed_out" | "user_timed_out" | "msg_timedout" => {
+            "Du har fått en timeout i den här chatten.".to_string()
+        }
+        "duplicate" | "msg_duplicate" => {
+            "Samma meddelande kan inte skickas två gånger i rad.".to_string()
+        }
+        "rate_limited" | "msg_ratelimit" => {
+            "Du skickar meddelanden för snabbt. Vänta en stund.".to_string()
+        }
+        "verified_account" | "msg_verified_email" | "msg_requires_verified_phone_number" => {
+            "Chatten kräver verifierad e-post eller telefonnummer på Twitch.".to_string()
+        }
+        "automod_held" | "msg_rejected" | "msg_rejected_mandatory" => {
+            "Meddelandet blockerades av kanalens moderering.".to_string()
+        }
+        _ => "Meddelandet kunde inte skickas.".to_string(),
+    }
+}
+
+#[derive(Deserialize)]
+struct WebMeData {
+    #[serde(rename = "currentUser")]
+    current_user: Option<WebMeUser>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WebMeUser {
+    id: String,
+    login: String,
+    #[serde(default)]
+    display_name: String,
+    #[serde(rename = "profileImageURL")]
+    profile_image_url: Option<String>,
+}
+
 #[derive(Deserialize)]
 struct PointsData {
     channel: Option<PointsChannel>,
@@ -666,5 +1119,112 @@ mod tests {
         );
         assert!(turbo.logged_in && turbo.subscriber && turbo.turbo && !turbo.shows_ads);
         assert_eq!(playback_identity("garbage"), PlaybackIdentity::default());
+    }
+
+    #[test]
+    fn web_session_gql_me_followed_follow_emotes_and_chat() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let requests: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let req_log = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(10) {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let mut content_len = 0usize;
+                let mut auth = String::new();
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        } else if k.eq_ignore_ascii_case("authorization") {
+                            auth = v.trim().to_string();
+                        }
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                let _ = reader.read_exact(&mut body);
+                let body_str = String::from_utf8_lossy(&body).into_owned();
+                req_log.lock().unwrap().push((auth, body_str.clone()));
+
+                let (status, resp) = if body_str.contains("profileImageURL") && !body_str.contains("followedLiveUsers") {
+                    (200, r#"{"data":{"currentUser":{"id":"42","login":"me","displayName":"Me","profileImageURL":"https://static-cdn.jtvnw.net/me.png"}}}"#)
+                } else if body_str.contains("followedLiveUsers") {
+                    (200, r#"{"data":{"currentUser":{"followedLiveUsers":{"edges":[{"cursor":"c1","node":{"id":"7","login":"alice","displayName":"Alice","profileImageURL":"https://static-cdn.jtvnw.net/a.png","roles":{"isPartner":true},"stream":{"id":"99","title":"Hej!","viewersCount":123,"createdAt":"2026-01-01T00:00:00Z","previewImageURL":"https://static-cdn.jtvnw.net/p.jpg","freeformTags":[{"name":"Svenska"}],"game":{"name":"Just Chatting","displayName":"Just Chatting","slug":"just-chatting"}}}}],"pageInfo":{"hasNextPage":false}}}}}"#)
+                } else if body_str.contains("followedAt") {
+                    (200, r#"{"data":{"user":{"id":"7","self":{"follower":{"followedAt":"2025-05-01T12:00:00Z"}}}}}"#)
+                } else if body_str.contains("emoteSets") {
+                    (200, r#"{"data":{"currentUser":{"emoteSets":[{"id":"0","owner":{"id":"0","login":"","displayName":""},"emotes":[{"id":"25","token":"Kappa","type":"GLOBALS"},{"id":"25","token":"Kappa","type":"GLOBALS"}]}]}}}"#)
+                } else if body_str.contains("sendChatMessage") && body_str.contains("NEED_INT") {
+                    (200, r#"{"errors":[{"message":"failed integrity check","extensions":{"code":"IntegrityCheckFailed"}}],"data":{"sendChatMessage":null}}"#)
+                } else if body_str.contains("sendChatMessage") && body_str.contains("SUBONLY") {
+                    (200, r#"{"data":{"sendChatMessage":{"message":null,"dropReason":"SUBS_ONLY_MODE"}}}"#)
+                } else if body_str.contains("sendChatMessage") && body_str.contains("EXPIRED") {
+                    (401, r#"{"status":401,"message":"invalid"}"#)
+                } else if body_str.contains("sendChatMessage") {
+                    (200, r#"{"data":{"sendChatMessage":{"message":{"id":"msg1"},"dropReason":null}}}"#)
+                } else {
+                    (200, r#"{"data":{}}"#)
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                    resp.len()
+                );
+            }
+        });
+
+        let client = TwitchClient::with_test_origin(&origin);
+        client.set_web_auth(Some(WebAuth::new("webtoken".into(), "42".into(), None)));
+
+        let me = client.web_me().unwrap();
+        assert_eq!(me.login, "me");
+        assert_eq!(me.display_name, "Me");
+
+        let followed = client.web_followed_live().unwrap();
+        assert_eq!(followed.len(), 1);
+        assert_eq!(followed[0].login, "alice");
+        assert_eq!(followed[0].viewers, 123);
+        assert!(followed[0].partner);
+
+        assert_eq!(
+            client.web_is_following("7").unwrap().as_deref(),
+            Some("2025-05-01T12:00:00Z")
+        );
+
+        let emotes = client.web_user_emotes(Some("7")).unwrap();
+        assert_eq!(emotes.len(), 1);
+        assert_eq!(emotes[0].name, "Kappa");
+
+        assert!(client.web_send_chat("7", "hello", None).is_ok());
+        assert_eq!(client.web_send_chat("7", "  ", None), Err(WebChatError::Empty));
+        assert_eq!(
+            client.web_send_chat("7", &"a".repeat(501), None),
+            Err(WebChatError::TooLong)
+        );
+        assert_eq!(
+            client.web_send_chat("7", "NEED_INT", None),
+            Err(WebChatError::Web(WebError::IntegrityRequired))
+        );
+        assert!(matches!(
+            client.web_send_chat("7", "SUBONLY", None),
+            Err(WebChatError::Dropped { .. })
+        ));
+        assert_eq!(
+            client.web_send_chat("7", "EXPIRED", None),
+            Err(WebChatError::Web(WebError::AuthRejected))
+        );
     }
 }

@@ -54,7 +54,8 @@ use crate::script::{
 };
 use crate::settings::{
     NewTabMode, SearchEngineId, Settings, SettingsWriter, StartupMode, load_settings,
-    normalize_suspend_minutes, validate_custom_search_url, validate_http_url,
+    normalize_suspend_minutes, normalize_twitch_hidden_video_minutes, validate_custom_search_url,
+    validate_http_url,
 };
 use crate::shortcuts::ShortcutAction;
 use crate::single_instance::ForwardedLaunch;
@@ -386,6 +387,7 @@ pub enum UiCommand {
     SettingsSetAskWhereToSave(bool),
     SettingsSetTwitchAutoClaim(bool),
     SettingsSetTwitchBlockAds(bool),
+    SettingsSetTwitchHiddenVideoMinutes(i32),
     SettingsSetSuspendMinutes(i32),
     SettingsSetDefaultZoom(i32),
     SettingsClearBrowsingData {
@@ -1066,12 +1068,13 @@ impl SharedApp {
     pub fn create_window(self: &Rc<Self>, window: MainWindow) -> Rc<AppController> {
         let ui = window.as_weak();
         let window_id = self.windows.borrow_mut().alloc_id();
-        let (bookmark_bar_visible, auto_claim, block_ads, auto_update) = {
+        let (bookmark_bar_visible, auto_claim, block_ads, hidden_video_grace, auto_update) = {
             let s = self.settings.borrow();
             (
                 s.bookmark_bar.unwrap_or(false),
                 s.twitch_auto_claim,
                 s.twitch_block_ads,
+                s.twitch_hidden_video_grace(),
                 s.auto_update,
             )
         };
@@ -1103,6 +1106,7 @@ impl SharedApp {
         );
         twitch.set_auto_claim(auto_claim);
         twitch.set_block_ads(block_ads);
+        twitch.set_hidden_video_grace(hidden_video_grace);
         if let Some(integrity) = self.cached_integrity.borrow().clone() {
             twitch.set_integrity(integrity);
         }
@@ -3147,6 +3151,9 @@ impl AppController {
             UiCommand::SettingsSetAskWhereToSave(v) => self.cmd_settings_set_ask_where_to_save(v),
             UiCommand::SettingsSetTwitchAutoClaim(v) => self.cmd_settings_set_twitch_auto_claim(v),
             UiCommand::SettingsSetTwitchBlockAds(v) => self.cmd_settings_set_twitch_block_ads(v),
+            UiCommand::SettingsSetTwitchHiddenVideoMinutes(m) => {
+                self.cmd_settings_set_twitch_hidden_video_minutes(m)
+            }
             UiCommand::SettingsSetSuspendMinutes(m) => self.cmd_settings_set_suspend_minutes(m),
             UiCommand::SettingsSetDefaultZoom(z) => self.cmd_settings_set_default_zoom(z),
             UiCommand::SettingsClearBrowsingData {
@@ -10632,6 +10639,7 @@ impl AppController {
             ask_where_to_save: s.ask_where_to_save,
             twitch_auto_claim: s.twitch_auto_claim,
             twitch_block_ads: s.twitch_block_ads,
+            twitch_hidden_video_minutes: s.twitch_hidden_video_minutes as i32,
             suspend_after_minutes: s.suspend_after_minutes as i32,
             suspend_env_locked: self.shared.cfg.suspend_env_override.is_some(),
             default_zoom_percent: s.default_zoom_percent,
@@ -10837,6 +10845,23 @@ impl AppController {
         self.shared.broadcast_settings_changed();
     }
 
+    fn cmd_settings_set_twitch_hidden_video_minutes(&self, minutes: i32) {
+        if let Ok(m) = u32::try_from(minutes)
+            && let Some(valid) = normalize_twitch_hidden_video_minutes(m)
+        {
+            let grace = {
+                let mut s = self.shared.settings.borrow_mut();
+                s.twitch_hidden_video_minutes = valid;
+                s.twitch_hidden_video_grace()
+            };
+            for win in self.shared.windows_snapshot() {
+                win.twitch.set_hidden_video_grace(grace);
+            }
+            self.save_settings_now();
+            self.shared.broadcast_settings_changed();
+        }
+    }
+
     fn cmd_settings_set_twitch_auto_claim(self: &Rc<Self>, on: bool) {
         self.shared.settings.borrow_mut().twitch_auto_claim = on;
         for win in self.shared.windows_snapshot() {
@@ -11019,6 +11044,11 @@ impl AppController {
                 let on = matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes");
                 self.cmd_settings_set_twitch_block_ads(on);
             }
+            "twitch_hidden_video_minutes" | "twitch-hidden-video-minutes" => {
+                if let Ok(m) = value.parse::<i32>() {
+                    self.cmd_settings_set_twitch_hidden_video_minutes(m);
+                }
+            }
             "suspend_after_minutes" | "suspend-after-minutes" => {
                 if let Ok(m) = value.parse::<i32>() {
                     self.cmd_settings_set_suspend_minutes(m);
@@ -11057,6 +11087,7 @@ impl AppController {
             "auto_update": s.auto_update,
             "twitch_auto_claim": s.twitch_auto_claim,
             "twitch_block_ads": s.twitch_block_ads,
+            "twitch_hidden_video_minutes": s.twitch_hidden_video_minutes,
             "suspend_after_minutes": s.suspend_after_minutes,
             "default_zoom_percent": s.default_zoom_percent,
             "clear_data_status": fb.clear_data_status,

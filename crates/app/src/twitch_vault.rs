@@ -1,6 +1,5 @@
-//! The saved Twitch login, `twitch_account.bin`, and the twitch.tv web session of the same user,
-//! `twitch_web.bin`: JSON encrypted with DPAPI for the current Windows user. Written atomically; a
-//! file that cannot be read is the same as no file.
+//! The saved twitch.tv web session, `twitch_web.bin`: JSON encrypted with DPAPI for the current
+//! Windows user. Written atomically; a file that cannot be read is the same as no file.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -23,31 +22,13 @@ struct Format {
     entropy: &'static [u8],
 }
 
-const ACCOUNT: Format = Format {
-    magic: b"SBTW1\n",
-    entropy: b"SimpleBrowser:twitch-account:v1",
-};
 const WEB: Format = Format {
     magic: b"SBTWW1\n",
     entropy: b"SimpleBrowser:twitch-web:v1",
 };
 const MAX_FILE_BYTES: u64 = 64 * 1024;
 
-/// What is remembered about a login.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Saved {
-    /// The application the token was issued to.
-    pub client_id: String,
-    pub token: Secret,
-    pub user_id: String,
-    pub login: String,
-    pub display_name: String,
-    pub avatar_url: Option<String>,
-    /// 0 when unknown.
-    pub expires_at_unix: i64,
-}
-
-/// The web session of twitch.tv: what the site's own cookies hold.
+/// The web session of twitch.tv: what the site's own cookies hold plus cached profile info.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebSaved {
     pub token: Secret,
@@ -55,6 +36,9 @@ pub struct WebSaved {
     pub user_id: String,
     /// A `Secret` only so that it is never printed.
     pub device_id: Option<Secret>,
+    pub login: String,
+    pub display_name: String,
+    pub avatar_url: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -62,6 +46,9 @@ struct WebOut<'a> {
     token: &'a str,
     user_id: &'a str,
     device_id: Option<&'a str>,
+    login: &'a str,
+    display_name: &'a str,
+    avatar_url: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -69,28 +56,12 @@ struct WebIn {
     token: String,
     user_id: String,
     device_id: Option<String>,
-}
-
-#[derive(Serialize)]
-struct Out<'a> {
-    client_id: &'a str,
-    token: &'a str,
-    user_id: &'a str,
-    login: &'a str,
-    display_name: &'a str,
-    avatar_url: Option<&'a str>,
-    expires_at_unix: i64,
-}
-
-#[derive(Deserialize)]
-struct In {
-    client_id: String,
-    token: String,
-    user_id: String,
+    #[serde(default)]
     login: String,
+    #[serde(default)]
     display_name: String,
+    #[serde(default)]
     avatar_url: Option<String>,
-    expires_at_unix: i64,
 }
 
 fn blob(bytes: &[u8]) -> CRYPT_INTEGER_BLOB {
@@ -198,39 +169,6 @@ fn read_sealed<T: DeserializeOwned>(path: &Path, format: &Format) -> Option<T> {
     parsed
 }
 
-pub fn save(path: &Path, saved: &Saved) -> Result<(), String> {
-    write_sealed(
-        path,
-        &ACCOUNT,
-        &Out {
-            client_id: &saved.client_id,
-            token: saved.token.expose(),
-            user_id: &saved.user_id,
-            login: &saved.login,
-            display_name: &saved.display_name,
-            avatar_url: saved.avatar_url.as_deref(),
-            expires_at_unix: saved.expires_at_unix,
-        },
-    )
-}
-
-pub fn load(path: &Path) -> Option<Saved> {
-    let p: In = read_sealed(path, &ACCOUNT)?;
-    let token = Secret::new(p.token);
-    if token.expose().is_empty() || p.client_id.is_empty() || p.user_id.is_empty() {
-        return None;
-    }
-    Some(Saved {
-        client_id: p.client_id,
-        token,
-        user_id: p.user_id,
-        login: p.login,
-        display_name: p.display_name,
-        avatar_url: p.avatar_url,
-        expires_at_unix: p.expires_at_unix,
-    })
-}
-
 pub fn save_web(path: &Path, web: &WebSaved) -> Result<(), String> {
     write_sealed(
         path,
@@ -239,6 +177,9 @@ pub fn save_web(path: &Path, web: &WebSaved) -> Result<(), String> {
             token: web.token.expose(),
             user_id: &web.user_id,
             device_id: web.device_id.as_ref().map(Secret::expose),
+            login: &web.login,
+            display_name: &web.display_name,
+            avatar_url: web.avatar_url.as_deref(),
         },
     )
 }
@@ -253,20 +194,10 @@ pub fn load_web(path: &Path) -> Option<WebSaved> {
         token,
         user_id: p.user_id,
         device_id: p.device_id.map(Secret::new),
+        login: p.login,
+        display_name: p.display_name,
+        avatar_url: p.avatar_url,
     })
-}
-
-/// The web session if it belongs to `user_id`. One that belongs to someone else, or to no login at
-/// all, is a token nobody should keep: it is deleted unless `read_only`.
-pub fn load_web_for(path: &Path, user_id: Option<&str>, read_only: bool) -> Option<WebSaved> {
-    let web = load_web(path)?;
-    if user_id == Some(web.user_id.as_str()) {
-        return Some(web);
-    }
-    if !read_only {
-        let _ = fs::remove_file(path);
-    }
-    None
 }
 
 #[cfg(test)]
@@ -276,101 +207,74 @@ mod tests {
     fn temp_file(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("sb-vault-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        dir.join("twitch_account.bin")
+        dir.join("twitch_web.bin")
     }
 
-    fn sample() -> Saved {
-        Saved {
-            client_id: "abcdefghij1234567890".into(),
-            token: Secret::new("s3cr3ttoken0123456789".into()),
+    fn sample_web() -> WebSaved {
+        WebSaved {
+            token: Secret::new("webs3cr3t0123456789012".into()),
             user_id: "42".into(),
+            device_id: Some(Secret::new("device123".into())),
             login: "tester".into(),
             display_name: "Tester".into(),
-            avatar_url: None,
-            expires_at_unix: 1_900_000_000,
+            avatar_url: Some("https://static-cdn.jtvnw.net/t.png".into()),
         }
     }
 
     #[test]
     fn round_trip_is_encrypted_and_leaves_no_temporary_file() {
-        let path = temp_file("round");
-        save(&path, &sample()).unwrap();
+        let path = temp_file("web-round");
+        let web = sample_web();
+        save_web(&path, &web).unwrap();
         let raw = fs::read(&path).unwrap();
-        let contains = |needle: &[u8]| raw.windows(needle.len()).any(|w| w == needle);
-        assert!(!contains(b"s3cr3ttoken"));
-        assert!(!contains(b"tester"));
-        assert_eq!(load(&path), Some(sample()));
+        for needle in [&b"webs3cr3t"[..], b"device123", b"tester"] {
+            assert!(!raw.windows(needle.len()).any(|w| w == needle));
+        }
+        assert_eq!(load_web(&path), Some(web.clone()));
         // Replacing works, and nothing but the file itself is left.
-        save(&path, &sample()).unwrap();
+        save_web(&path, &web).unwrap();
         assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
-    fn web_session_round_trip_and_other_users() {
-        let path = temp_file("web");
-        let web = WebSaved {
-            token: Secret::new("webs3cr3t0123456789012".into()),
-            user_id: "42".into(),
-            device_id: Some(Secret::new("device123".into())),
-        };
-        save_web(&path, &web).unwrap();
-        let raw = fs::read(&path).unwrap();
-        for needle in [&b"webs3cr3t"[..], b"device123"] {
-            assert!(!raw.windows(needle.len()).any(|w| w == needle));
-        }
-        assert_eq!(load_web(&path), Some(web.clone()));
-        // Neither kind of file is read as the other.
-        assert_eq!(load(&path), None);
-        assert_eq!(load_web_for(&path, Some("42"), false), Some(web.clone()));
-        // Read-only mode ignores another user's session but leaves the file.
-        assert_eq!(load_web_for(&path, Some("43"), true), None);
-        assert!(path.exists());
-        assert_eq!(load_web_for(&path, Some("43"), false), None);
-        assert!(!path.exists());
-        save_web(&path, &web).unwrap();
-        assert_eq!(load_web_for(&path, None, false), None);
-        assert!(!path.exists());
-        fs::remove_dir_all(path.parent().unwrap()).unwrap();
-    }
-
-    #[test]
     fn damaged_files_are_no_login() {
-        let path = temp_file("damaged");
-        assert_eq!(load(&path), None);
-        save(&path, &sample()).unwrap();
+        let path = temp_file("web-damaged");
+        assert_eq!(load_web(&path), None);
+        save_web(&path, &sample_web()).unwrap();
         let good = fs::read(&path).unwrap();
         let mut flipped = good.clone();
         let middle = flipped.len() / 2;
         flipped[middle] ^= 0xff;
         for bad in [
             Vec::new(),
+            b"SBTWW1\n".to_vec(),
             b"SBTW1\n".to_vec(),
             b"{\"token\":\"plain\"}".to_vec(),
             good[..good.len() - 7].to_vec(),
-            good[ACCOUNT.magic.len()..].to_vec(),
+            good[WEB.magic.len()..].to_vec(),
             flipped,
             vec![0x41; 200_000],
         ] {
             fs::write(&path, &bad).unwrap();
-            assert_eq!(load(&path), None, "{} bytes", bad.len());
+            assert_eq!(load_web(&path), None, "{} bytes", bad.len());
         }
-        // Well encrypted, but not an account.
-        let mut file = ACCOUNT.magic.to_vec();
-        file.extend(protect(b"[1,2,3]", ACCOUNT.entropy).unwrap());
+        // Well encrypted, but not a web session.
+        let mut file = WEB.magic.to_vec();
+        file.extend(protect(b"[1,2,3]", WEB.entropy).unwrap());
         fs::write(&path, &file).unwrap();
-        assert_eq!(load(&path), None);
+        assert_eq!(load_web(&path), None);
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn other_entropy_cannot_open_it() {
-        let cipher = protect(b"hello", ACCOUNT.entropy).unwrap();
+        let cipher = protect(b"hello", WEB.entropy).unwrap();
         assert_eq!(
-            unprotect(&cipher, ACCOUNT.entropy).as_deref(),
+            unprotect(&cipher, WEB.entropy).as_deref(),
             Some(&b"hello"[..])
         );
-        assert_eq!(unprotect(&cipher, WEB.entropy), None);
+        assert_eq!(unprotect(&cipher, b"SimpleBrowser:other:v1"), None);
         let mut out = CRYPT_INTEGER_BLOB::default();
         // SAFETY: as in `protect`.
         let without = unsafe {

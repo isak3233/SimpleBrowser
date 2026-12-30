@@ -1,8 +1,10 @@
 //! Where the account API lives: Twitch, or for tests a server on this computer.
 
 use crate::auth::{self, AuthError, Tokens, Validated};
+use crate::client::TwitchClient;
 use crate::error::TwitchError;
 use crate::helix::{self, HelixClient};
+use crate::web_session::WebAuth;
 
 /// The base addresses of OAuth and Helix. There are only two ways to get one, so a token can
 /// never be sent anywhere but to Twitch or to `127.0.0.1`.
@@ -10,6 +12,7 @@ use crate::helix::{self, HelixClient};
 pub struct Endpoints {
     oauth: String,
     helix: String,
+    gql: String,
 }
 
 impl Endpoints {
@@ -17,6 +20,7 @@ impl Endpoints {
         Self {
             oauth: auth::OAUTH_BASE.to_string(),
             helix: helix::HELIX_BASE.to_string(),
+            gql: "https://gql.twitch.tv/gql".to_string(),
         }
     }
 
@@ -29,7 +33,15 @@ impl Endpoints {
         valid.then(|| Self {
             oauth: format!("{origin}/oauth2"),
             helix: format!("{origin}/helix"),
+            gql: format!("{origin}/gql"),
         })
+    }
+
+    /// A `TwitchClient` configured for these endpoints and authenticated with a web session.
+    pub fn web_client(&self, auth: WebAuth) -> TwitchClient {
+        let client = TwitchClient::with_gql_url(self.gql.clone());
+        client.set_web_auth(Some(auth));
+        client
     }
 
     /// The page a user is sent to for logging in.

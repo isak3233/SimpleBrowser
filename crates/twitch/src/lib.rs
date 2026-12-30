@@ -14,6 +14,7 @@ mod endpoints;
 mod error;
 mod helix;
 mod hls;
+pub mod hls_proxy;
 mod http;
 mod images;
 pub mod media_playlist;
@@ -34,11 +35,12 @@ pub use chat::{
     twitch_emote_url,
 };
 pub use client::{
-    BadgeMap, Category, ChannelAbout, ChannelChatCards, ChannelClip, ChannelContent, ChannelInfo,
-    ChannelPanel, ChannelVideo, ContentLabel, EmoteMap, GroupedSearchResults, HostedChannel,
-    HypeTrainCard, LiveInfo, PinnedChatCard, Playback, PollCard, PollChoice, PredictionCard,
-    PredictionOutcome, RaidCard, ScheduleSegment, SearchSuggestion, SearchSuggestionKind,
-    SearchVideo, SocialLink, StreamCard, TwitchClient, UserProfile, slugify_category_name,
+    BackupPlayerType, BadgeMap, Category, ChannelAbout, ChannelChatCards, ChannelClip,
+    ChannelContent, ChannelInfo, ChannelPanel, ChannelVideo, ContentLabel, EmoteMap,
+    GroupedSearchResults, HostedChannel, HypeTrainCard, LiveInfo, PinnedChatCard, Playback,
+    PollCard, PollChoice, PredictionCard, PredictionOutcome, RaidCard, ScheduleSegment,
+    SearchSuggestion, SearchSuggestionKind, SearchVideo, SocialLink, StreamCard, TwitchClient,
+    UserProfile, slugify_category_name,
 };
 pub use endpoints::Endpoints;
 pub use error::TwitchError;
@@ -50,5 +52,6 @@ pub use images::{
 };
 pub use route::{TwitchRoute, canonical_url, parse_route};
 pub use web_session::{
-    ChannelPoints, Integrity, PlaybackIdentity, WatchReport, WebAuth, WebError, is_valid_device_id, new_device_id,
+    ChannelPoints, Integrity, PlaybackIdentity, WatchReport, WebAuth, WebChatError, WebError,
+    is_valid_device_id, new_device_id,
 };

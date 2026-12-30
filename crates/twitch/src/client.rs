@@ -65,6 +65,50 @@ pub struct LiveInfo {
     pub broadcast_id: String,
 }
 
+/// Alternate anonymous player identities used to obtain ad-free backup playlists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BackupPlayerType {
+    Embed,
+    Popout,
+    Frontpage,
+    Thunderdome,
+    Autoplay,
+    SiteAnon,
+}
+
+impl BackupPlayerType {
+    pub const ALL: [BackupPlayerType; 6] = [
+        Self::Embed,
+        Self::Popout,
+        Self::Frontpage,
+        Self::Thunderdome,
+        Self::Autoplay,
+        Self::SiteAnon,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Embed => "embed",
+            Self::Popout => "popout",
+            Self::Frontpage => "frontpage",
+            Self::Thunderdome => "thunderdome",
+            Self::Autoplay => "autoplay",
+            Self::SiteAnon => "site",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Embed => "embed",
+            Self::Popout => "popout",
+            Self::Frontpage => "frontpage",
+            Self::Thunderdome => "thunderdome",
+            Self::Autoplay => "autoplay",
+            Self::SiteAnon => "site-anon",
+        }
+    }
+}
+
 /// What is needed to play a live channel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Playback {
@@ -512,6 +556,10 @@ impl TwitchClient {
     /// Creates a new client. All clients share one HTTP connection pool.
     pub fn new() -> Self {
         Self::with_urls(GQL_URL.into(), USHER_URL.into(), SPADE_URL.into())
+    }
+
+    pub(crate) fn with_gql_url(gql_url: String) -> Self {
+        Self::with_urls(gql_url, USHER_URL.into(), SPADE_URL.into())
     }
 
     #[cfg(test)]
@@ -1139,6 +1187,55 @@ impl TwitchClient {
 
         let mut identity = playback_identity(&token.value);
         identity.auth_rejected = auth_rejected;
+        Ok(Playback {
+            qualities: playlist_qualities(&body)?,
+            identity,
+        })
+    }
+
+    /// Fetches playable HLS stream qualities using an anonymous backup `playerType`.
+    /// Never sends the user's OAuth token or device ID so Twitch cannot tie ad state
+    /// back to the main viewer session.
+    pub fn playback_backup(
+        &self,
+        login: &str,
+        profile: BackupPlayerType,
+    ) -> Result<Playback, TwitchError> {
+        let login = normalize_login(login)?;
+        const QUERY: &str = "query($login: String!, $pt: String!) { \
+            streamPlaybackAccessToken( \
+                channelName: $login, \
+                params: { platform: \"web\", playerBackend: \"mediaplayer\", playerType: $pt } \
+            ) { value signature } \
+        }";
+        let resp: GqlResponse<PlaybackTokenData> = self.gql_query_with_device_id(
+            QUERY,
+            json!({ "login": login, "pt": profile.as_str() }),
+            None,
+        )?;
+        let Some(token) = resp.data.and_then(|d| d.stream_playback_access_token) else {
+            return Err(gql_failure(&resp.errors).unwrap_or(TwitchError::NotFound));
+        };
+        check_token_restrictions(&token.value)?;
+
+        let p = next_random_u32() % 9_000_000 + 1_000_000;
+        let url = format!(
+            "{usher}/api/channel/hls/{login}.m3u8\
+             ?sig={sig}&token={tok}&allow_source=true&allow_audio_only=true\
+             &fast_bread=true&playlist_include_framerate=true\
+             &supported_codecs={codecs}&p={p}&player_backend=mediaplayer",
+            usher = self.inner.usher_url,
+            sig = percent_encode(&token.signature),
+            tok = percent_encode(&token.value),
+            codecs = percent_encode("av1,h265,h264"),
+        );
+
+        let (status, bytes) = http::get(&url, MAX_PLAYLIST_BYTES)?;
+        let body = String::from_utf8_lossy(&bytes);
+        check_usher_status(status, &body)?;
+
+        let mut identity = playback_identity(&token.value);
+        identity.auth_rejected = false;
         Ok(Playback {
             qualities: playlist_qualities(&body)?,
             identity,

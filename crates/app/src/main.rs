@@ -76,7 +76,9 @@ pub mod window_ops {
     use std::path::Path;
 
     use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute,
+    };
     use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
@@ -92,7 +94,7 @@ pub mod window_ops {
         BringWindowToTop, EnumChildWindows, GWL_STYLE, GetClassNameW, GetClientRect,
         GetForegroundWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, ICON_BIG, ICON_SMALL, IMAGE_ICON,
         IsIconic, IsWindowVisible, LR_DEFAULTSIZE, LR_SHARED, LoadImageW, PostMessageW, SW_HIDE,
-        SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SW_RESTORE, SW_SHOWMAXIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE,
         SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
         SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, WINDOWPLACEMENT, WM_CLOSE, WM_MOUSEWHEEL,
         WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PARENTNOTIFY, WM_RBUTTONDOWN,
@@ -733,6 +735,18 @@ pub mod window_ops {
         Ok(())
     }
 
+    fn set_dwm_transitions_disabled(h: HWND, disabled: bool) {
+        let val = i32::from(disabled);
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                h,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                (&raw const val).cast(),
+                size_of::<i32>() as u32,
+            );
+        }
+    }
+
     pub fn set_fullscreen(
         hwnd: isize,
         fullscreen: bool,
@@ -776,6 +790,7 @@ pub mod window_ops {
                     ..Default::default()
                 };
                 if GetMonitorInfoW(monitor, &mut mi).as_bool() {
+                    set_dwm_transitions_disabled(h, true);
                     let new_style = (style & !((WS_OVERLAPPEDWINDOW | WS_MAXIMIZE).0 as isize))
                         | (WS_CLIPCHILDREN.0 as isize);
                     let _ = SetWindowLongPtrW(h, GWL_STYLE, new_style);
@@ -789,56 +804,31 @@ pub mod window_ops {
                         r.bottom - r.top,
                         base_flags,
                     );
+                    set_dwm_transitions_disabled(h, false);
                 }
             } else if let Some(prev) = saved.take() {
-                let style_unmax = prev.style & !(WS_MAXIMIZE.0 as isize);
-
-                if no_activate {
-                    // Restore saved normal rect without stealing focus, then re-apply maximized or normal rect.
-                    let _ = SetWindowLongPtrW(h, GWL_STYLE, style_unmax);
-                    let mut wp = prev.placement;
-                    wp.showCmd = SW_SHOWNOACTIVATE.0 as u32;
-                    let _ = SetWindowPlacement(h, &wp);
-
-                    let _ = SetWindowLongPtrW(h, GWL_STYLE, prev.style);
-                    let r = prev.rect;
-                    let _ = SetWindowPos(
-                        h,
-                        None,
-                        r.left,
-                        r.top,
-                        r.right - r.left,
-                        r.bottom - r.top,
-                        base_flags,
-                    );
-                } else if prev.was_maximized {
-                    let _ = SetWindowLongPtrW(h, GWL_STYLE, style_unmax);
+                // Suppress DWM zoom/resize animations and restore WS_MAXIMIZE + maximized rect
+                // directly so Windows never flashes the smaller normal rect in between.
+                set_dwm_transitions_disabled(h, true);
+                let _ = SetWindowLongPtrW(h, GWL_STYLE, prev.style);
+                let r = prev.rect;
+                let _ = SetWindowPos(
+                    h,
+                    None,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    base_flags,
+                );
+                if prev.was_maximized {
+                    // Window already has WS_MAXIMIZE and sits at prev.rect, so updating placement
+                    // preserves rcNormalPosition for a later Restore without shrinking first.
                     let mut wp = prev.placement;
                     wp.showCmd = SW_SHOWMAXIMIZED.0 as u32;
                     let _ = SetWindowPlacement(h, &wp);
-                    let _ = SetWindowPos(
-                        h,
-                        None,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER,
-                    );
-                } else {
-                    let _ = SetWindowLongPtrW(h, GWL_STYLE, prev.style);
-                    let _ = SetWindowPlacement(h, &prev.placement);
-                    let r = prev.rect;
-                    let _ = SetWindowPos(
-                        h,
-                        None,
-                        r.left,
-                        r.top,
-                        r.right - r.left,
-                        r.bottom - r.top,
-                        base_flags,
-                    );
                 }
+                set_dwm_transitions_disabled(h, false);
             }
         }
     }
@@ -1369,6 +1359,7 @@ pub fn open_browser_window(
     on_ui!(on_settings_set_ask_where_to_save(v) => UiCommand::SettingsSetAskWhereToSave(v));
     on_ui!(on_settings_set_twitch_auto_claim(v) => UiCommand::SettingsSetTwitchAutoClaim(v));
     on_ui!(on_settings_set_twitch_block_ads(v) => UiCommand::SettingsSetTwitchBlockAds(v));
+    on_ui!(on_settings_set_twitch_hidden_video_minutes(m) => UiCommand::SettingsSetTwitchHiddenVideoMinutes(m));
     on_ui!(on_settings_set_suspend_minutes(m) => UiCommand::SettingsSetSuspendMinutes(m));
     on_ui!(on_settings_set_default_zoom(z) => UiCommand::SettingsSetDefaultZoom(z));
     on_ui!(on_settings_clear_browsing_data(hist, cookies, cache, range) => UiCommand::SettingsClearBrowsingData {
@@ -1713,5 +1704,171 @@ mod tests {
         assert_eq!(pos, (-1920, 0));
         assert!(size.0 as i32 <= 1920);
         assert!(size.1 as i32 <= 1040);
+    }
+
+    #[test]
+    fn fullscreen_restore_never_flashes_small_intermediate_size() {
+        use std::ffi::c_void;
+        use std::mem::size_of;
+        use std::sync::{Mutex, OnceLock};
+        use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowPlacement, GetWindowRect,
+            RegisterClassW, SW_MAXIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, ShowWindow,
+            WINDOWPLACEMENT, WINDOWPOS, WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSW,
+            WS_OVERLAPPEDWINDOW,
+        };
+        use windows_core::{PCWSTR, w};
+
+        static SIZES: OnceLock<Mutex<Vec<(u32, i32, i32)>>> = OnceLock::new();
+        let log = SIZES.get_or_init(|| Mutex::new(Vec::new()));
+
+        unsafe extern "system" fn recorder(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+            _id: usize,
+            _data: usize,
+        ) -> LRESULT {
+            if msg == WM_SIZE {
+                let w = (lparam.0 & 0xFFFF) as i16 as i32;
+                let h = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                if let Some(m) = SIZES.get() {
+                    m.lock().unwrap().push((WM_SIZE, w, h));
+                }
+            } else if msg == WM_WINDOWPOSCHANGED && lparam.0 != 0 {
+                let wp = unsafe { &*(lparam.0 as *const WINDOWPOS) };
+                if let Some(m) = SIZES.get() {
+                    m.lock().unwrap().push((WM_WINDOWPOSCHANGED, wp.cx, wp.cy));
+                }
+            }
+            unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+        }
+
+        unsafe extern "system" fn wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        unsafe {
+            let hinst = GetModuleHandleW(None).unwrap();
+            let class_name: PCWSTR = w!("SBFullscreenTestClass");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(wnd_proc),
+                hInstance: hinst.into(),
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+
+            for no_activate in [false, true] {
+                let hwnd = CreateWindowExW(
+                    Default::default(),
+                    class_name,
+                    w!("test"),
+                    WS_OVERLAPPEDWINDOW,
+                    120,
+                    100,
+                    700,
+                    500,
+                    None,
+                    None,
+                    Some(hinst.into()),
+                    None,
+                )
+                .unwrap();
+                let raw = hwnd.0 as isize;
+                crate::window_ops::set_cloaked(raw, true);
+                crate::chrome::install(raw).unwrap();
+                let _ = SetWindowSubclass(hwnd, Some(recorder), 0x5445_5354, 0);
+
+                // Maximized window path:
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                let mut max_rect = RECT::default();
+                GetWindowRect(hwnd, &mut max_rect).unwrap();
+                let mut pre_wp = WINDOWPLACEMENT {
+                    length: size_of::<WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                };
+                GetWindowPlacement(hwnd, &mut pre_wp).unwrap();
+                let max_w = max_rect.right - max_rect.left;
+                let max_h = max_rect.bottom - max_rect.top;
+                assert!(crate::chrome::is_maximized(raw));
+                assert!(max_w > 800 && max_h > 600);
+
+                let mut saved = None;
+                crate::window_ops::set_fullscreen(raw, true, &mut saved, no_activate);
+                assert!(saved.is_some());
+
+                log.lock().unwrap().clear();
+                crate::window_ops::set_fullscreen(raw, false, &mut saved, no_activate);
+                let recorded = log.lock().unwrap().clone();
+                assert!(saved.is_none());
+
+                for (msg, w, h) in recorded {
+                    if w > 0 && h > 0 {
+                        assert!(
+                            w >= max_w - 32 && h >= max_h - 32,
+                            "no_activate={no_activate}: unexpected intermediate size {w}x{h} (msg={msg:#x}) vs maximized {max_w}x{max_h}"
+                        );
+                    }
+                }
+
+                assert!(
+                    crate::chrome::is_maximized(raw),
+                    "no_activate={no_activate}: window must remain maximized"
+                );
+                let mut after_rect = RECT::default();
+                GetWindowRect(hwnd, &mut after_rect).unwrap();
+                assert_eq!(after_rect, max_rect, "no_activate={no_activate}: rect mismatch");
+
+                let mut after_wp = WINDOWPLACEMENT {
+                    length: size_of::<WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                };
+                GetWindowPlacement(hwnd, &mut after_wp).unwrap();
+                assert_eq!(
+                    after_wp.rcNormalPosition, pre_wp.rcNormalPosition,
+                    "no_activate={no_activate}: normal position must be preserved"
+                );
+
+                // Clicking Restore afterwards must bring back the original normal size.
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                assert!(!crate::chrome::is_maximized(raw));
+                let mut restored_rect = RECT::default();
+                GetWindowRect(hwnd, &mut restored_rect).unwrap();
+                let rw = restored_rect.right - restored_rect.left;
+                let rh = restored_rect.bottom - restored_rect.top;
+                assert!(
+                    (rw - 700).abs() <= 40 && (rh - 500).abs() <= 40,
+                    "no_activate={no_activate}: restored rect {rw}x{rh} should match ~700x500"
+                );
+
+                // Normal (non-maximized) window path:
+                let mut normal_rect = RECT::default();
+                GetWindowRect(hwnd, &mut normal_rect).unwrap();
+                let mut saved_normal = None;
+                crate::window_ops::set_fullscreen(raw, true, &mut saved_normal, no_activate);
+                crate::window_ops::set_fullscreen(raw, false, &mut saved_normal, no_activate);
+                assert!(!crate::chrome::is_maximized(raw));
+                let mut normal_after = RECT::default();
+                GetWindowRect(hwnd, &mut normal_after).unwrap();
+                assert_eq!(
+                    normal_after, normal_rect,
+                    "no_activate={no_activate}: normal rect must return exactly"
+                );
+
+                let _ = RemoveWindowSubclass(hwnd, Some(recorder), 0x5445_5354);
+                let _ = DestroyWindow(HWND(raw as *mut c_void));
+            }
+        }
     }
 }

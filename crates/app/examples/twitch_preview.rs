@@ -125,7 +125,6 @@ fn parse_view(s: &str) -> Option<TwitchView> {
 fn parse_login_state(s: &str) -> Option<TwitchLoginState> {
     match s.trim().to_ascii_lowercase().as_str() {
         "logged-out" | "none" => Some(TwitchLoginState::LoggedOut),
-        "needs-client-id" | "client-id" => Some(TwitchLoginState::NeedsClientId),
         "requesting" => Some(TwitchLoginState::Requesting),
         "waiting" => Some(TwitchLoginState::Waiting),
         "error" => Some(TwitchLoginState::Error),
@@ -1569,19 +1568,13 @@ fn apply_login_panel(ui: &MainWindow, state: TwitchLoginState) {
     login.set_state(state);
     match state {
         TwitchLoginState::LoggedOut => {
-            login.set_user_code("".into());
-            login.set_message("".into());
-        }
-        TwitchLoginState::NeedsClientId => {
-            login.set_client_id_text("exempel9a8b7c6d5e4f3g2h1j0k".into());
             login.set_message("".into());
         }
         TwitchLoginState::Requesting => {
-            login.set_message("Begär enhetskod från Twitch…".into());
+            login.set_message("Öppnar Twitch-inloggningen…".into());
         }
         TwitchLoginState::Waiting => {
-            login.set_user_code("K7P4-M9QX".into());
-            login.set_message("Koden gäller i 29 minuter. Väntar på godkännande…".into());
+            login.set_message("Slutför inloggningen i Twitch-fliken. Väntar på session…".into());
         }
         TwitchLoginState::Error => {
             login.set_message(
@@ -2054,7 +2047,7 @@ fn main() {
         let ui_weak = ui.as_weak();
         ui.global::<TwitchShell>().on_login(move || {
             if let Some(ui) = ui_weak.upgrade() {
-                apply_login_panel(&ui, TwitchLoginState::NeedsClientId);
+                apply_login_panel(&ui, TwitchLoginState::Waiting);
             }
         });
     }
@@ -2074,14 +2067,6 @@ fn main() {
     // Wire TwitchLogin callbacks
     {
         let ui_weak = ui.as_weak();
-        ui.global::<TwitchLogin>().on_submit_client_id(move |_cid| {
-            if let Some(ui) = ui_weak.upgrade() {
-                apply_login_panel(&ui, TwitchLoginState::Waiting);
-            }
-        });
-    }
-    {
-        let ui_weak = ui.as_weak();
         ui.global::<TwitchLogin>().on_cancel(move || {
             if let Some(ui) = ui_weak.upgrade() {
                 apply_login_panel(&ui, TwitchLoginState::LoggedOut);
@@ -2090,12 +2075,6 @@ fn main() {
     }
     ui.global::<TwitchLogin>().on_open_verification(|| {
         println!("[cb] login open_verification");
-    });
-    ui.global::<TwitchLogin>().on_copy_code(|| {
-        println!("[cb] login copy_code");
-    });
-    ui.global::<TwitchLogin>().on_open_help(|| {
-        println!("[cb] login open_help");
     });
 
     // Wire TwitchChannel callbacks
@@ -2560,13 +2539,13 @@ fn main() {
                     Some("11-channel-logged-out-wide.png")
                 }
                 11 => {
-                    // Login panel: needs-client-id
+                    // Login panel: waiting
                     ui.set_active_tab_id(2);
                     ui.set_page_kind(PageKind::TwitchHome);
                     ui.set_address_text("https://www.twitch.tv/".into());
                     populate_home(&ui, TwitchView::Home, HomeState::Loaded, "", &assets, false, false);
-                    apply_login_panel(&ui, TwitchLoginState::NeedsClientId);
-                    Some("14-login-needs-client-id.png")
+                    apply_login_panel(&ui, TwitchLoginState::Waiting);
+                    Some("14-login-waiting.png")
                 }
                 12 => {
                     apply_login_panel(&ui, TwitchLoginState::Requesting);

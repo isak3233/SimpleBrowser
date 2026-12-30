@@ -29,7 +29,7 @@ pub struct Segment<'a> {
     pub program_date_time: Option<i64>,
     pub prefetch: bool,
     pub content: Content,
-    discontinuity: bool,
+    pub discontinuity: bool,
 }
 
 impl fmt::Debug for Segment<'_> {
@@ -66,8 +66,13 @@ impl fmt::Debug for DateRange {
 }
 
 impl DateRange {
-    fn stitched_ad(&self) -> bool {
+    pub fn stitched_ad(&self) -> bool {
         self.class.as_deref() == Some("twitch-stitched-ad")
+            || !self.ad_attributes.is_empty()
+            || self
+                .id
+                .as_deref()
+                .is_some_and(|id| id.to_ascii_lowercase().contains("stitched-ad"))
     }
 }
 
@@ -108,6 +113,11 @@ impl MediaPlaylist<'_> {
             clean_before_ad,
             trailing_clean_segments,
         }
+    }
+
+    pub fn has_any_ad(&self) -> bool {
+        self.segments.iter().any(|s| s.content == Content::Ad)
+            || self.date_ranges.iter().any(DateRange::stitched_ad)
     }
 }
 

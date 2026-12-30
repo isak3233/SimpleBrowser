@@ -233,10 +233,8 @@ export component MainWindow inherits Window {
     in property <bool> settings-read-only: false;
     // Twitch settings slot (filled by GLUE, hidden by default)
     in property <bool> twitch-section-visible: false;
-    in-out property <string> twitch-client-id: "";
     in property <string> twitch-user: "";
     in property <string> twitch-status: "";
-    in property <bool> twitch-web: false;
 
     // --- Phase 1 contract callbacks & functions (exact names & signatures) ---
     callback new-tab();
@@ -309,13 +307,12 @@ export component MainWindow inherits Window {
     callback settings-set-default-zoom(int);
     callback settings-clear-browsing-data(bool, bool, bool, HistoryClearRange);
     callback settings-open-data-dir();
-    callback twitch-save-client-id(string);
     callback twitch-login();
     callback twitch-logout();
     callback twitch-logout-web();
-    callback twitch-connect-web();
     callback settings-set-twitch-auto-claim(bool);
     callback settings-set-twitch-block-ads(bool);
+    callback settings-set-twitch-hidden-video-minutes(int);
     callback window-minimize();
     callback window-toggle-maximize();
     callback window-close();
@@ -573,14 +570,10 @@ export component MainWindow inherits Window {
                 adblock-paused-sites: root.adblock-paused-sites;
                 read-only: root.settings-read-only;
                 twitch-section-visible: root.twitch-section-visible;
-                twitch-client-id <=> root.twitch-client-id;
                 twitch-user: root.twitch-user;
                 twitch-status: root.twitch-status;
-                twitch-web: root.twitch-web;
-                twitch-connect-web => { root.twitch-connect-web(); }
                 set-twitch-auto-claim(v) => { root.settings-set-twitch-auto-claim(v); }
                 twitch-logout-web => { root.twitch-logout-web(); }
-                twitch-save-client-id(id) => { root.twitch-save-client-id(id); }
                 twitch-login => { root.twitch-login(); }
                 twitch-logout => { root.twitch-logout(); }
                 set-search-engine(e) => { root.settings-set-search-engine(e); }
@@ -591,6 +584,7 @@ export component MainWindow inherits Window {
                 set-new-tab-url(u) => { root.settings-set-new-tab-url(u); }
                 set-adblock-enabled(v) => { root.settings-set-adblock-enabled(v); }
                 set-twitch-block-ads(v) => { root.settings-set-twitch-block-ads(v); }
+                set-twitch-hidden-video-minutes(m) => { root.settings-set-twitch-hidden-video-minutes(m); }
                 remove-adblock-paused-site(s) => { root.settings-remove-adblock-site(s); }
                 set-bookmark-bar-visible(v) => { root.settings-set-bookmark-bar-visible(v); }
                 set-light-theme(v) => { root.settings-set-light-theme(v); }

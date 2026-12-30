@@ -72,7 +72,7 @@ impl Default for SwitchConfig {
         Self {
             initial_clean_window: Duration::from_secs(5),
             prepare_ahead: Duration::from_secs(2),
-            max_opens_per_break: 12,
+            max_opens_per_break: 60,
         }
     }
 }

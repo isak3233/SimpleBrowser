@@ -356,7 +356,7 @@ impl OverlayLayout {
         }
 
         // Bottom gradient scrim and bar geometry.
-        let btn_logical = if logical_h < 90.0 { 24.0 } else { 30.0 };
+        let btn_logical = if logical_h < 90.0 { 24.0 } else { 32.0 };
         let btn_size = px(btn_logical).min(vw.max(1.0)).min(vh.max(1.0));
         let gap = px(4.0);
         let pad_x = px(if logical_w < 320.0 { 6.0 } else { 10.0 });
@@ -408,27 +408,9 @@ impl OverlayLayout {
             right_cursor = x - gap;
         }
 
-        // Stream markers strip directly above the bottom control row.
-        if state.live && !state.markers.is_empty() && logical_w >= 260.0 && logical_h >= 120.0 {
-            let track_h = px(3.0).max(2.0);
-            let track_y = (bar_y - px(9.0) - track_h).max(0.0);
-            let track_w = (vw - pad_x * 2.0).max(1.0);
-            layout.marker_track = Some(Rect::new(pad_x, track_y, track_w, track_h));
-            let dot_sz = px(10.0).max(6.0);
-            for (idx, m) in state.markers.iter().take(16).enumerate() {
-                let pos = if m.position.is_finite() {
-                    m.position.clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let cx = pad_x + track_w * pos;
-                let cy = track_y + track_h * 0.5;
-                let max_x = (vw - pad_x - dot_sz).max(pad_x);
-                let dx = (cx - dot_sz * 0.5).clamp(pad_x, max_x);
-                let dy = (cy - dot_sz * 0.5).max(0.0);
-                layout.marker_dots.push((Rect::new(dx, dy, dot_sz, dot_sz), idx));
-            }
-        }
+        // Stream markers strip is intentionally hidden on live streams so it never implies
+        // that a live broadcast can be rewound.
+        let _ = &state.markers;
 
         // Left-aligned controls (placed left-to-right, guaranteed never to overlap right group).
         let mut left_cursor = pad_x;
@@ -485,7 +467,7 @@ impl OverlayLayout {
         if show_top {
             let top_pad_x = px(14.0).min(vw * 0.08);
             let top_pad_y = px(12.0).min(vh * 0.08);
-            let top_scrim_h = px(if has_fs_meta { 92.0 } else { 64.0 })
+            let top_scrim_h = px(if has_fs_meta { 108.0 } else { 76.0 })
                 .min((vh * 0.36).round())
                 .min(bar_y);
             if top_scrim_h > 0.0 {
@@ -493,9 +475,9 @@ impl OverlayLayout {
             }
 
             let mut right_limit = vw - top_pad_x;
-            let row_h = px(20.0);
+            let row_h = px(28.0);
             if has_live {
-                let badge_w = px(42.0).min((vw - top_pad_x * 2.0).max(24.0));
+                let badge_w = px(56.0).min((vw - top_pad_x * 2.0).max(28.0));
                 let badge_x = (vw - top_pad_x - badge_w).max(top_pad_x);
                 let badge = Rect::new(badge_x, top_pad_y, badge_w, row_h);
                 layout.live_badge = Some(badge);
@@ -511,11 +493,11 @@ impl OverlayLayout {
 
             if has_fs_meta {
                 let (title_y, title_w) = if has_viewers {
-                    (top_pad_y + row_h + px(6.0), (vw - top_pad_x * 2.0).max(0.0))
+                    (top_pad_y + row_h + px(8.0), (vw - top_pad_x * 2.0).max(0.0))
                 } else {
                     (top_pad_y, (right_limit - top_pad_x).max(0.0))
                 };
-                let title_h = px(22.0);
+                let title_h = px(28.0);
                 if title_w >= px(80.0) && title_y + title_h < bar_y {
                     layout.top_title_area = Some(Rect::new(top_pad_x, title_y, title_w, title_h));
                 }
@@ -525,9 +507,9 @@ impl OverlayLayout {
         // Settings / quality menu popup anchored above the settings cog.
         if quality_menu_open && let Some(cog) = layout.settings {
             let margin = px(8.0);
-            let header_h = px(28.0);
-            let row_h = px(28.0);
-            let pad_v = px(4.0);
+            let header_h = px(36.0);
+            let row_h = px(34.0);
+            let pad_v = px(6.0);
             let avail_h = (bar_y - margin * 2.0).max(0.0);
             let max_rows = (((avail_h - header_h - pad_v * 2.0) / row_h).floor() as usize)
                 .min(MAX_QUALITY_ITEMS);
@@ -547,7 +529,7 @@ impl OverlayLayout {
             let (panel_logical_w, header_back, raw_rows): (f32, bool, Vec<RawMenuRow>) =
                 match settings_view {
                 SettingsView::Root => (
-                    224.0,
+                    268.0,
                     false,
                     vec![
                         (
@@ -605,10 +587,10 @@ impl OverlayLayout {
                         let checked = !state.auto_quality && id == state.quality_id;
                         rows.push((label, String::new(), checked, SettingsRowAction::SelectQuality(id)));
                     }
-                    (208.0, true, rows)
+                    (244.0, true, rows)
                 }
                 SettingsView::Advanced => (
-                    224.0,
+                    268.0,
                     true,
                     vec![
                         (
@@ -626,7 +608,7 @@ impl OverlayLayout {
                     ],
                 ),
                 SettingsView::Shortcuts => (
-                    246.0,
+                    296.0,
                     true,
                     vec![
                         ("Spela / Pausa".into(), "Mellanslag".into(), false, SettingsRowAction::InfoOnly),
@@ -2477,8 +2459,8 @@ pub fn tooltip_rect_for(layout: &OverlayLayout, target: HitTarget, text: &str) -
         HitTarget::Fullscreen => layout.fullscreen?,
         _ => return None,
     };
-    let h = (24.0 * scale).round();
-    let est_w = (text.chars().count() as f32 * 6.4 + 18.0) * scale;
+    let h = (30.0 * scale).round();
+    let est_w = (text.chars().count() as f32 * 8.2 + 22.0) * scale;
     let margin = (6.0 * scale).round();
     let w = est_w.round().min((vw - margin * 2.0).max(24.0));
     let y = btn.y - (6.0 * scale).round() - h;
@@ -2534,16 +2516,16 @@ pub fn render_ass_overlay(
         if vw >= 260.0 * scale && vh >= 150.0 * scale {
             let hud_x = (12.0 * scale).round();
             let hud_y = if layout.controls_visible {
-                (44.0 * scale).round()
+                (52.0 * scale).round()
             } else {
                 (12.0 * scale).round()
             };
-            let hud_w = (224.0 * scale).round().min((vw - hud_x * 2.0).max(160.0));
-            let hud_h = (116.0 * scale).round();
+            let hud_w = (280.0 * scale).round().min((vw - hud_x * 2.0).max(160.0));
+            let hud_h = (152.0 * scale).round();
             let hud = Rect::new(hud_x, hud_y, hud_w, hud_h);
             emit_rounded_rect(&mut out, hud, 6.0 * scale, COL_SURFACE, 0x24);
-            let pad_x = (10.0 * scale).round();
-            let line_h = (16.5 * scale).round();
+            let pad_x = (12.0 * scale).round();
+            let line_h = (22.0 * scale).round();
             let stats = state.video_stats.as_ref();
             let res = stats.map(|s| s.resolution.as_str()).unwrap_or("-");
             let codec = stats.map(|s| s.codec.as_str()).unwrap_or("-");
@@ -2567,7 +2549,7 @@ pub fn render_ass_overlay(
                     4,
                     hud.x + pad_x,
                     ly,
-                    11.5 * scale,
+                    14.5 * scale,
                     *bold,
                     *col,
                     0x00,
@@ -2591,7 +2573,7 @@ pub fn render_ass_overlay(
             5,
             badge.center_x(),
             badge.center_y(),
-            12.0 * scale,
+            15.0 * scale,
             true,
             COL_WHITE,
             0x00,
@@ -2605,24 +2587,24 @@ pub fn render_ass_overlay(
         let viewers_text = escape_ass_text(&state.viewers, MAX_VIEWERS_CHARS);
         if !viewers_text.is_empty() {
             // Subtle red status dot next to viewer count.
-            let dot_r = (3.5 * scale).max(2.0);
+            let dot_r = (4.5 * scale).max(2.5);
             let mut dot = String::with_capacity(128);
             push_circle_cw(&mut dot, vx + dot_r, vy, dot_r);
             emit_shape(&mut out, COL_LIVE_RED, 0x00, &dot);
 
-            let text_x = vx + dot_r * 2.0 + 5.0 * scale;
+            let text_x = vx + dot_r * 2.0 + 7.0 * scale;
             let clip = Rect::new(
                 text_x,
-                vy - 12.0 * scale,
+                vy - 15.0 * scale,
                 (max_w - (text_x - vx)).max(0.0),
-                24.0 * scale,
+                30.0 * scale,
             );
             emit_text(
                 &mut out,
                 4,
                 text_x,
                 vy,
-                13.0 * scale,
+                17.0 * scale,
                 true,
                 COL_WHITE,
                 0x00,
@@ -2648,7 +2630,7 @@ pub fn render_ass_overlay(
                 4,
                 area.x,
                 area.center_y(),
-                14.0 * scale,
+                18.0 * scale,
                 false,
                 COL_WHITE,
                 0x00,
@@ -2660,7 +2642,7 @@ pub fn render_ass_overlay(
     }
 
     // 4. Bottom control bar icons & expandable volume slider.
-    let icon_px = (19.0 * scale).round();
+    let icon_px = (20.0 * scale).round();
 
     if let Some(btn) = layout.play_pause {
         emit_button_bg(
@@ -2731,7 +2713,9 @@ pub fn render_ass_overlay(
         emit_clip_icon(&mut out, btn, icon_px, COL_WHITE);
     }
 
-    if let Some(track) = layout.marker_track {
+    if !state.live
+        && let Some(track) = layout.marker_track
+    {
         emit_rounded_rect(&mut out, track, track.h * 0.5, COL_WHITE, 0xC8);
         for &(dot, idx) in &layout.marker_dots {
             let is_hovered = hover == Some(HitTarget::Marker(idx));
@@ -2809,14 +2793,15 @@ pub fn render_ass_overlay(
     // 4b. Hover tooltip above bottom control buttons or hovered stream marker.
     if !quality_menu_open && let Some(h) = hover {
         if let HitTarget::Marker(idx) = h {
-            if let Some(marker) = state.markers.get(idx)
+            if !state.live
+                && let Some(marker) = state.markers.get(idx)
                 && let Some(&(dot, _)) = layout.marker_dots.iter().find(|&&(_, i)| i == idx)
             {
                 let escaped = escape_ass_text(&marker.label, 48);
                 if !escaped.is_empty() {
                     let vw = layout.viewport.width.max(0) as f32;
-                    let tip_h = (24.0 * scale).round();
-                    let est_w = (marker.label.chars().count() as f32 * 6.4 + 18.0) * scale;
+                    let tip_h = (30.0 * scale).round();
+                    let est_w = (marker.label.chars().count() as f32 * 8.2 + 22.0) * scale;
                     let margin = (6.0 * scale).round();
                     let tip_w = est_w.round().min((vw - margin * 2.0).max(24.0));
                     let tip_y = dot.y - (8.0 * scale).round() - tip_h;
@@ -2830,7 +2815,7 @@ pub fn render_ass_overlay(
                             5,
                             rect.center_x(),
                             rect.center_y(),
-                            11.5 * scale,
+                            14.5 * scale,
                             false,
                             COL_WHITE,
                             0x00,
@@ -2851,7 +2836,7 @@ pub fn render_ass_overlay(
                 5,
                 rect.center_x(),
                 rect.center_y(),
-                11.5 * scale,
+                14.5 * scale,
                 false,
                 COL_WHITE,
                 0x00,
@@ -2904,7 +2889,7 @@ pub fn render_ass_overlay(
             4,
             qm.header.x + pad_x,
             qm.header.center_y(),
-            12.0 * scale,
+            15.5 * scale,
             true,
             if header_hovered { COL_WHITE } else { COL_SECONDARY },
             0x00,
@@ -2924,7 +2909,7 @@ pub fn render_ass_overlay(
             0x60,
         );
 
-        let check_w = (20.0 * scale).round();
+        let check_w = (24.0 * scale).round();
         let has_checks = matches!(qm.view, SettingsView::Quality | SettingsView::Advanced);
         for (idx, row) in qm.rows.iter().enumerate() {
             let rect = row.rect;
@@ -2954,7 +2939,7 @@ pub fn render_ass_overlay(
                 emit_checkmark_icon(
                     &mut out,
                     check_box,
-                    (14.0 * scale).round(),
+                    (16.0 * scale).round(),
                     COL_ACCENT_BRIGHT,
                 );
             }
@@ -2963,7 +2948,7 @@ pub fn render_ass_overlay(
             let right_reserve = if row.value.is_empty() {
                 pad_x
             } else {
-                pad_x + (row.value.chars().count() as f32 * 6.5 + 10.0) * scale
+                pad_x + (row.value.chars().count() as f32 * 8.2 + 12.0) * scale
             };
             let label_clip = Rect::new(
                 text_x,
@@ -2977,7 +2962,7 @@ pub fn render_ass_overlay(
                 4,
                 text_x,
                 rect.center_y(),
-                12.5 * scale,
+                15.5 * scale,
                 row.checked && matches!(qm.view, SettingsView::Quality),
                 if row.checked && matches!(qm.view, SettingsView::Quality) {
                     COL_ACCENT_BRIGHT
@@ -2997,7 +2982,7 @@ pub fn render_ass_overlay(
                     6,
                     rect.right() - pad_x,
                     rect.center_y(),
-                    12.0 * scale,
+                    14.5 * scale,
                     false,
                     COL_SECONDARY,
                     0x00,
@@ -3198,7 +3183,7 @@ mod tests {
         let small_hidpi = OverlayLayout::compute(vp(640, 400, 2.0), &st, true, true, false);
         assert!(small_hidpi.theater.is_none());
         assert!(small_hidpi.play_pause.is_some());
-        assert_eq!(small_hidpi.play_pause.unwrap().w, 60.0); // 30 logical * 2.0
+        assert_eq!(small_hidpi.play_pause.unwrap().w, 64.0); // 32 logical * 2.0
 
         // Fullscreen hides theatre button.
         let mut fs = st.clone();
@@ -3778,8 +3763,18 @@ mod tests {
     }
 
     #[test]
-    fn stream_markers_render_and_escape_tooltip() {
+    fn live_streams_never_render_marker_track_and_text_is_scaled_up() {
         let mut st = sample_state();
+        st.live = true;
+        st.fullscreen = true;
+        st.show_stats = true;
+        st.video_stats = Some(VideoStats {
+            resolution: "1920×1080".into(),
+            codec: "h264".into(),
+            hwdec: "d3d11va".into(),
+            buffer_secs: "1.5 s".into(),
+            dropped_frames: 0,
+        });
         st.markers = vec![
             StreamMarker {
                 label: "{\\fs99}Hostile\nMarker".into(),
@@ -3790,20 +3785,33 @@ mod tests {
                 position: 0.85,
             },
         ];
-        let layout = OverlayLayout::compute(vp(1280, 720, 1.0), &st, true, false, false);
-        assert!(layout.marker_track.is_some());
-        assert_eq!(layout.marker_dots.len(), 2);
-        let (dot0, idx0) = layout.marker_dots[0];
-        assert_eq!(idx0, 0);
-        assert_eq!(
-            layout.hit_test(dot0.center_x(), dot0.center_y()),
-            Some(HitTarget::Marker(0))
+        let layout = OverlayLayout::compute_view(
+            vp(1280, 720, 1.0),
+            &st,
+            true,
+            false,
+            true,
+            SettingsView::Root,
         );
-        assert!(!HitTarget::Marker(0).is_clickable());
+        assert!(
+            layout.marker_track.is_none(),
+            "live streams must not show a rewind/marker track"
+        );
+        assert!(
+            layout.marker_dots.is_empty(),
+            "live streams must not show marker dots"
+        );
 
-        let ass = render_ass_overlay(&layout, &st, Some(HitTarget::Marker(0)), None, false);
-        assert!(ass.contains("\\{"));
-        assert!(!ass.contains("{\\fs99}"));
-        assert!(ass.contains("Hostile Marker"));
+        let ass = render_ass_overlay(&layout, &st, None, None, true);
+        assert!(ass.contains("\\fs15") && ass.contains("LIVE"));
+        assert!(ass.contains("\\fs17") && ass.contains("12 340 tittare"));
+        assert!(ass.contains("\\fs18") && ass.contains("TestKanal"));
+        assert!(ass.contains("\\fs16") && ass.contains("Inställningar"));
+        assert!(ass.contains("\\fs16") && ass.contains("Kvalitet"));
+        assert!(ass.contains("\\fs15") && ass.contains("Videostatistik"));
+        assert!(!ass.contains("Hostile Marker"));
+
+        let tip_ass = render_ass_overlay(&layout, &st, Some(HitTarget::PlayPause), None, false);
+        assert!(tip_ass.contains("\\fs15") && tip_ass.contains("Pausa (Mellanslag)"));
     }
 }
