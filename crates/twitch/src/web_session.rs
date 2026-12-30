@@ -5,6 +5,7 @@
 //! header to the client's GQL address, without following redirects, and is never part of a
 //! URL, a body, an error or `Debug` output.
 
+use std::collections::HashSet;
 use std::collections::hash_map::RandomState;
 use std::fmt;
 use std::hash::BuildHasher;
@@ -30,8 +31,9 @@ const MAX_CLAIM_ID: usize = 64;
 const MAX_NAME_CHARS: usize = 64;
 const MAX_INTEGRITY_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 const ICON_PREFIX: &str = "https://static-cdn.jtvnw.net/";
-const MAX_WEB_FOLLOWED_PAGES: usize = 5;
+const MAX_WEB_FOLLOWED_PAGES: usize = 20;
 const MAX_WEB_FOLLOWED_LIVE: usize = 500;
+const MAX_WEB_FOLLOWS_PAGES: usize = 100;
 const MAX_WEB_USER_EMOTES: usize = 1000;
 const MAX_WEB_CHAT_CHARS: usize = 500;
 
@@ -145,6 +147,15 @@ pub struct ChannelPoints {
     pub claim_id: Option<String>,
     pub name: Option<String>,
     pub icon_url: Option<String>,
+}
+
+/// A channel the user follows, live or not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebFollow {
+    pub id: String,
+    pub login: String,
+    pub display_name: String,
+    pub avatar_url: Option<String>,
 }
 
 /// The stream that is being watched.
@@ -308,10 +319,13 @@ impl TwitchClient {
     }
 
     /// Followed live streams via twitch.tv's web session (`currentUser.followedLiveUsers`).
+    ///
+    /// Sends the cached `Client-Integrity` token when there is one; returns
+    /// [`WebError::IntegrityRequired`] if Twitch demands a fresh one.
     pub fn web_followed_live(&self) -> Result<Vec<StreamCard>, WebError> {
         const QUERY: &str = "query($after: Cursor) { \
             currentUser { \
-                followedLiveUsers(first: 100, after: $after) { \
+                followedLiveUsers(first: 30, after: $after) { \
                     edges { \
                         cursor \
                         node { \
@@ -329,48 +343,98 @@ impl TwitchClient {
                 } \
             } \
         }";
-        let auth = self.web_auth().ok_or(WebError::NotLoggedIn)?;
         let mut out: Vec<StreamCard> = Vec::new();
-        let mut cursor: Option<String> = None;
-        let mut seen_cursors = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
+        self.web_pages(
+            QUERY,
+            "followedLiveUsers",
+            MAX_WEB_FOLLOWED_PAGES,
+            |node| {
+                if let Some(card) = parse_web_followed_node(node)
+                    && seen.insert(card.login.clone())
+                {
+                    out.push(card);
+                }
+                out.len() < MAX_WEB_FOLLOWED_LIVE
+            },
+        )?;
+        out.sort_by(|a, b| b.viewers.cmp(&a.viewers).then_with(|| a.login.cmp(&b.login)));
+        Ok(out)
+    }
 
-        for _ in 0..MAX_WEB_FOLLOWED_PAGES {
+    /// All channels the user follows (`currentUser.follows`), in Twitch's order. Errors and
+    /// integrity work as for [`Self::web_followed_live`].
+    pub fn web_follows(&self) -> Result<Vec<WebFollow>, WebError> {
+        const QUERY: &str = "query($after: Cursor) { \
+            currentUser { \
+                follows(first: 30, after: $after) { \
+                    edges { cursor node { id login displayName profileImageURL(width: 70) } } \
+                    pageInfo { hasNextPage } \
+                } \
+            } \
+        }";
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        self.web_pages(QUERY, "follows", MAX_WEB_FOLLOWS_PAGES, |node| {
+            if let Some(follow) = parse_web_follow(node)
+                && seen.insert(follow.login.clone())
+            {
+                out.push(follow);
+            }
+            true
+        })?;
+        Ok(out)
+    }
+
+    /// Walks the connection `currentUser.<field>`, handing every node to `take` until it
+    /// returns false. A failed or incomplete answer is an error, never a shorter list.
+    fn web_pages(
+        &self,
+        query: &str,
+        field: &str,
+        max_pages: usize,
+        mut take: impl FnMut(&Value) -> bool,
+    ) -> Result<(), WebError> {
+        let auth = self.web_auth().ok_or(WebError::NotLoggedIn)?;
+        let integrity = self.integrity();
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = HashSet::new();
+        for _ in 0..max_pages {
             let vars = json!({ "after": cursor });
-            let resp: GqlResponse<Value> = self.authed_query(&auth, None, QUERY, vars)?;
-            let Some(conn) = resp
-                .data
-                .as_ref()
-                .and_then(|d| d.get("currentUser"))
-                .and_then(|u| u.get("followedLiveUsers"))
-            else {
-                if resp.data.as_ref().and_then(|d| d.get("currentUser")).is_some_and(Value::is_null) {
+            let resp: GqlResponse<Value> =
+                self.authed_query(&auth, integrity.as_deref(), query, vars)?;
+            let user = resp.data.as_ref().and_then(|d| d.get("currentUser"));
+            let conn = user.and_then(|u| u.get(field));
+            // An error about a single channel comes with a usable list, which is kept.
+            let edges = conn.and_then(|c| c.get("edges")).and_then(Value::as_array);
+            if edges.is_none_or(Vec::is_empty)
+                && let Some(error) = gql_failure(&resp.errors)
+            {
+                return Err(error.into());
+            }
+            let Some(edges) = edges else {
+                if user.is_some_and(Value::is_null) {
                     return Err(WebError::AuthRejected);
                 }
-                break;
-            };
-            let Some(edges) = conn.get("edges").and_then(Value::as_array) else {
-                break;
+                return Err(TwitchError::Protocol(format!("no {field} in response")).into());
             };
             let mut last_cursor = None;
             for edge in edges {
                 if let Some(c) = edge.get("cursor").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                     last_cursor = Some(c.to_string());
                 }
-                if out.len() >= MAX_WEB_FOLLOWED_LIVE {
-                    break;
-                }
-                if let Some(node) = edge.get("node")
-                    && let Some(card) = parse_web_followed_node(node)
+                if let Some(node) = edge.get("node").filter(|n| !n.is_null())
+                    && !take(node)
                 {
-                    out.push(card);
+                    return Ok(());
                 }
             }
             let has_next = conn
-                .get("pageInfo")
+                .and_then(|c| c.get("pageInfo"))
                 .and_then(|p| p.get("hasNextPage"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            if out.len() >= MAX_WEB_FOLLOWED_LIVE || !has_next {
+            if !has_next {
                 break;
             }
             match last_cursor {
@@ -378,8 +442,7 @@ impl TwitchClient {
                 _ => break,
             }
         }
-        out.sort_by(|a, b| b.viewers.cmp(&a.viewers).then_with(|| a.login.cmp(&b.login)));
-        Ok(out)
+        Ok(())
     }
 
     /// Checks whether the logged-in web session follows `broadcaster_id`.
@@ -435,7 +498,7 @@ impl TwitchClient {
             return Ok(Vec::new());
         };
         let mut out = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         for set in sets {
             let owner_id = set
                 .get("owner")
@@ -863,6 +926,19 @@ pub(crate) fn base64(input: &[u8]) -> String {
         }
     }
     out
+}
+
+fn parse_web_follow(node: &Value) -> Option<WebFollow> {
+    let text = |name: &str| node.get(name).and_then(Value::as_str).filter(|s| !s.is_empty());
+    let login = text("login")
+        .filter(|l| is_valid_channel_login(l))?
+        .to_ascii_lowercase();
+    Some(WebFollow {
+        id: text("id").unwrap_or_default().to_string(),
+        display_name: text("displayName").unwrap_or(&login).to_string(),
+        avatar_url: text("profileImageURL").map(str::to_string),
+        login,
+    })
 }
 
 fn parse_web_followed_node(node: &Value) -> Option<StreamCard> {

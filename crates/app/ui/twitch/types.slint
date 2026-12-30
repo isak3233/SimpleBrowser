@@ -249,6 +249,11 @@ export global TwitchShell {
     // True while a text field of a Twitch page has focus: single-key shortcuts must leave it alone.
     in-out property <bool> text-focused: false;
 
+    // Rows there are to show in all; `followed` holds the shown ones.
+    in property <int> followed-total: 0;
+    callback followed-more();
+    callback followed-less();
+
     callback open-home();
     callback open-following();
     callback open-browse();
@@ -505,6 +510,11 @@ export global TwitchHome {
     out property <length> mini-video-y: 0px;
     out property <length> mini-video-w: 0px;
     out property <length> mini-video-h: 0px;
+
+    // The Following page's followed channels that are not live, as many as are shown.
+    in property <[SidebarChannel]> offline: [];
+    in property <bool> offline-more: false;
+    callback show-more-offline();
 
     callback refresh();
     callback load-more();

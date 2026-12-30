@@ -9,6 +9,8 @@ import {
     TwitchLoginState,
     TwitchView,
     StreamCardInfo,
+    SidebarChannel,
+    TwitchAvatar,
     CategoryInfo,
     TwitchSpinner,
     TwitchActionButton,
@@ -80,6 +82,57 @@ component ImageWanted inherits Rectangle {
 
     init => { self.report(); }
     changed key => { self.report(); }
+}
+
+// A followed channel that is not live.
+component OfflineTile inherits Rectangle {
+    in property <SidebarChannel> channel;
+
+    border-radius: TwitchTheme.radius-sm;
+    background: tile-touch.has-hover ? TwitchTheme.bg-hover : transparent;
+
+    HorizontalLayout {
+        padding: 8px;
+        spacing: 10px;
+        alignment: start;
+
+        TwitchAvatar {
+            size: 30px;
+            avatar: root.channel.avatar;
+            has-avatar: root.channel.has-avatar;
+            fallback-name: root.channel.name;
+            dimmed: true;
+        }
+
+        VerticalLayout {
+            width: max(0px, root.width - 56px);
+            alignment: center;
+
+            Text {
+                text: root.channel.name;
+                color: TwitchTheme.text-primary;
+                font-family: TwitchTheme.font-family;
+                font-size: 14px;
+                font-weight: 600;
+                overflow: elide;
+            }
+
+            Text {
+                text: "Offline";
+                color: TwitchTheme.text-secondary;
+                font-family: TwitchTheme.font-family;
+                font-size: 13px;
+            }
+        }
+    }
+
+    tile-touch := NativeLinkArea {
+        destination: "https://www.twitch.tv/" + root.channel.login;
+        mouse-cursor: pointer;
+        accessible-role: button;
+        accessible-label: root.channel.name;
+        activate => { TwitchShell.open-channel(root.channel.login); }
+    }
 }
 
 component LoadMoreRow inherits HorizontalLayout {
@@ -390,7 +443,13 @@ export component TwitchHomePage inherits Rectangle {
             ? (TwitchHome.has-featured || TwitchHome.carousel.length > 0 || root.stream-count > 0 || root.cat-count > 0)
             : (root.is-search
                 ? (root.stream-count > 0 || root.cat-count > 0 || TwitchHome.search-videos.length > 0)
-                : (root.stream-count > 0)));
+                : (root.stream-count > 0 || root.off-count > 0)));
+
+    // The Following page's offline channels, in rows under the live cards.
+    property <int> off-count: root.is-following ? TwitchHome.offline.length : 0;
+    property <int> off-rows: ceil(root.off-count / root.stream-cols);
+    // Rows before the offline heading: the stream rows and their "Visa mer".
+    property <int> off-start: root.stream-rows + (TwitchHome.can-load-more ? 1 : 0);
 
     property <length> stream-thumb-w: max(120px, root.stream-card-w - 6px);
     property <length> stream-thumb-h: round(root.stream-thumb-w / 1px * 9 / 16) * 1px;
@@ -1546,7 +1605,7 @@ export component TwitchHomePage inherits Rectangle {
                 }
 
                 // === STREAM GRID VIEWS (Following / Channels / Category) ===
-                if !root.is-home && !root.is-categories && !root.is-search && root.stream-count > 0 : stream-grid-box := Rectangle {
+                if !root.is-home && !root.is-categories && !root.is-search && (root.stream-count > 0 || root.off-count > 0) : stream-grid-box := Rectangle {
                     width: parent.width;
                     height: parent.height;
                     background: transparent;
@@ -1562,55 +1621,105 @@ export component TwitchHomePage inherits Rectangle {
                         vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                         horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
 
-                        // The last row is "Visa mer" while there is more to fetch.
-                        for row-i in root.stream-rows + (TwitchHome.can-load-more ? 1 : 0) : Rectangle {
-                            property <bool> is-more: row-i >= root.stream-rows;
+                        // The stream rows, "Visa mer" while there is more to fetch, then the
+                        // offline channels of the Following page: heading, rows, "Visa mer".
+                        for row-i in root.off-start
+                            + (root.off-count > 0 ? 1 + root.off-rows + (TwitchHome.offline-more ? 1 : 0) : 0) : Rectangle {
+                            property <bool> is-stream: row-i < root.stream-rows;
+                            property <bool> is-more: !self.is-stream && row-i < root.off-start;
+                            property <int> off-row: row-i - root.off-start - 1;
+                            property <bool> is-off-row: self.off-row >= 0 && self.off-row < root.off-rows;
                             width: s-list.visible-width;
-                            height: self.is-more ? 46px : s-row.preferred-height;
+                            height: s-body.preferred-height;
                             background: transparent;
 
-                            if self.is-more : VerticalLayout {
-                                padding-left: root.page-pad;
-                                padding-right: root.page-pad + 10px;
-                                padding-bottom: 16px;
+                            s-body := VerticalLayout {
+                                if is-more : VerticalLayout {
+                                    height: 46px;
+                                    padding-left: root.page-pad;
+                                    padding-right: root.page-pad + 10px;
+                                    padding-bottom: 16px;
 
-                                LoadMoreRow {
-                                    clicked => { TwitchHome.load-more(); }
-                                }
-                            }
-
-                            s-row := HorizontalLayout {
-                                visible: !parent.is-more;
-                                padding-left: root.page-pad;
-                                padding-right: root.page-pad + 10px;
-                                padding-top: row-i == 0 ? 6px : 0px;
-                                padding-bottom: 16px;
-                                spacing: root.card-gap;
-                                alignment: start;
-
-                                for col-i in root.stream-cols : Rectangle {
-                                    property <int> s-idx: row-i * root.stream-cols + col-i;
-                                    width: root.stream-card-w;
-                                    height: self.s-idx < root.stream-count ? s-card.height : 0px;
-                                    background: transparent;
-
-                                    ImageWanted {
-                                        kind: 0;
-                                        index: parent.s-idx < root.stream-count ? parent.s-idx : -1;
-                                        columns: root.stream-cols;
+                                    LoadMoreRow {
+                                        clicked => { TwitchHome.load-more(); }
                                     }
+                                }
 
-                                    s-card := TwitchStreamCard {
-                                        visible: parent.s-idx < root.stream-count;
-                                        card-width: root.stream-card-w;
-                                        info: parent.s-idx < root.stream-count
-                                            ? TwitchHome.streams[parent.s-idx]
-                                            : { login: "", name: "" };
-                                        clicked => {
-                                            if (parent.s-idx < root.stream-count) {
-                                                TwitchShell.open-channel(TwitchHome.streams[parent.s-idx].login);
+                                if is-stream : HorizontalLayout {
+                                    padding-left: root.page-pad;
+                                    padding-right: root.page-pad + 10px;
+                                    padding-top: row-i == 0 ? 6px : 0px;
+                                    padding-bottom: 16px;
+                                    spacing: root.card-gap;
+                                    alignment: start;
+
+                                    for col-i in root.stream-cols : Rectangle {
+                                        property <int> s-idx: row-i * root.stream-cols + col-i;
+                                        width: root.stream-card-w;
+                                        height: self.s-idx < root.stream-count ? s-card.height : 0px;
+                                        background: transparent;
+
+                                        ImageWanted {
+                                            kind: 0;
+                                            index: parent.s-idx < root.stream-count ? parent.s-idx : -1;
+                                            columns: root.stream-cols;
+                                        }
+
+                                        s-card := TwitchStreamCard {
+                                            visible: parent.s-idx < root.stream-count;
+                                            card-width: root.stream-card-w;
+                                            info: parent.s-idx < root.stream-count
+                                                ? TwitchHome.streams[parent.s-idx]
+                                                : { login: "", name: "" };
+                                            clicked => {
+                                                if (parent.s-idx < root.stream-count) {
+                                                    TwitchShell.open-channel(TwitchHome.streams[parent.s-idx].login);
+                                                }
                                             }
                                         }
+                                    }
+                                }
+
+                                if off-row == -1 && root.off-count > 0 : HorizontalLayout {
+                                    height: 36px;
+                                    padding-left: root.page-pad;
+
+                                    Text {
+                                        text: "Offline";
+                                        color: TwitchTheme.text-primary;
+                                        font-family: TwitchTheme.font-family;
+                                        font-size: 18px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                if is-off-row : HorizontalLayout {
+                                    padding-left: root.page-pad;
+                                    padding-right: root.page-pad + 10px;
+                                    padding-bottom: 6px;
+                                    spacing: root.card-gap;
+                                    alignment: start;
+
+                                    for col-i in root.stream-cols : Rectangle {
+                                        property <int> o-idx: off-row * root.stream-cols + col-i;
+                                        width: root.stream-card-w;
+                                        height: 46px;
+
+                                        if self.o-idx < root.off-count : OfflineTile {
+                                            channel: TwitchHome.offline[parent.o-idx];
+                                        }
+                                    }
+                                }
+
+                                if off-row == root.off-rows && TwitchHome.offline-more && root.off-count > 0 : VerticalLayout {
+                                    height: 46px;
+                                    padding-left: root.page-pad;
+                                    padding-right: root.page-pad + 10px;
+                                    padding-bottom: 16px;
+
+                                    LoadMoreRow {
+                                        clicked => { TwitchHome.show-more-offline(); }
                                     }
                                 }
                             }

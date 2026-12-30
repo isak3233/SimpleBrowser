@@ -53,5 +53,6 @@ pub use images::{
 pub use route::{TwitchRoute, canonical_url, parse_route};
 pub use web_session::{
     ChannelPoints, Integrity, PlaybackIdentity, WatchReport, WebAuth, WebChatError, WebError,
+    WebFollow,
     is_valid_device_id, new_device_id,
 };

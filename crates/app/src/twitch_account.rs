@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use sb_twitch::{
     AuthError, EmoteMap, Endpoints, FollowAge, StreamCard, TwitchClient, UserEmote, Validated,
-    WebAuth, WebChatError, WebError,
+    WebAuth, WebChatError, WebError, WebFollow,
 };
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel, Weak};
 use webview2_com::GetCookiesCompletedHandler;
@@ -32,7 +32,7 @@ use crate::twitch_util::{format_short_sv, parse_rfc3339_utc_secs};
 use crate::twitch_vault::{self, WebSaved};
 use crate::{
     EmoteItem, MainWindow, SidebarChannel, TwitchChannel, TwitchLogin, TwitchLoginState,
-    TwitchShell,
+    TwitchHome, TwitchShell,
 };
 
 const VALIDATE_EVERY: Duration = Duration::from_secs(60 * 60);
@@ -43,6 +43,18 @@ const LOGIN_POLL_EVERY: Duration = Duration::from_millis(1500);
 const SIDEBAR_MAX: usize = 50;
 /// As many as the front page shows: every card has a thumbnail in memory.
 const FOLLOWING_VIEW_MAX: usize = 30;
+/// All followed channels, for the offline ones: rarely, as live polls say who is live.
+const FOLLOWS_EVERY: Duration = Duration::from_secs(30 * 60);
+const FOLLOWS_RETRY: Duration = Duration::from_secs(5 * 60);
+/// Rows of the sidebar's followed section before "Visa mer".
+const SIDEBAR_FIRST: usize = 8;
+/// Offline channels of the Following view before "Visa mer", and per click after that.
+const OFFLINE_FIRST: usize = 30;
+const OFFLINE_MORE: usize = 60;
+/// A renewed integrity token that Twitch also refuses is not replaced again for this long.
+const INTEGRITY_AGAIN: Duration = Duration::from_secs(15 * 60);
+const MSG_INTEGRITY: &str = "Verifiering krävs av Twitch. Försök igen.";
+const MSG_FOLLOWS_FAILED: &str = "Kunde inte hämta offline-kanaler.";
 const EMOTE_LIST_MAX: usize = 2000;
 /// Images are kept for at most this many picker tiles.
 const EMOTE_IMAGES_MAX: i32 = 200;
@@ -82,6 +94,10 @@ pub enum AccountEvent {
     Script(String),
     /// "Följ"/"Följer" with the web session.
     ToggleFollowing,
+    /// "Visa mer" (true) or "Visa färre" under the sidebar's followed channels.
+    SidebarMore(bool),
+    /// "Visa mer" under the offline channels of the Following view.
+    OfflineMore,
 
     // From the browser.
     /// The login tab was closed or turned into something else.
@@ -121,6 +137,10 @@ pub enum AccountEvent {
     Followed {
         epoch: u64,
         result: Result<Vec<StreamCard>, WebError>,
+    },
+    Follows {
+        epoch: u64,
+        result: Result<Vec<WebFollow>, WebError>,
     },
     FollowingKnown {
         epoch: u64,
@@ -162,7 +182,8 @@ pub enum AccountAction {
     /// Read the web session of twitch.tv; answer with [`AccountEvent::WebCookies`].
     ReadWebSession { epoch: u64 },
     /// A click waits for a `Client-Integrity` token; answer with [`AccountEvent::IntegrityDone`].
-    NeedIntegrity { login: String },
+    /// The same for a background request has `clicked` false.
+    NeedIntegrity { login: String, clicked: bool },
 }
 
 /// The cookies of a logged-in twitch.tv. Both are `Secret` so that neither is ever printed.
@@ -261,6 +282,7 @@ struct WindowUiState {
     models_live: bool,
     sidebar_version: u64,
     shown: Option<(i32, String)>,
+    following_view: bool,
 }
 
 struct WindowTarget {
@@ -302,6 +324,21 @@ struct Inner {
     followed_busy: bool,
     followed_error: String,
     next_followed: Option<Instant>,
+    /// The live list has been fetched: only then is it known who is offline.
+    followed_ok: bool,
+    follows: Vec<WebFollow>,
+    follows_busy: bool,
+    follows_error: String,
+    next_follows: Option<Instant>,
+    /// Which fetches wait for a renewed integrity token, and when one was last asked for.
+    live_waits: bool,
+    follows_wait: bool,
+    integrity_asked: Option<Instant>,
+    sidebar_limit: usize,
+    offline_limit: usize,
+    /// Avatar addresses of the rows in the sidebar and offline models.
+    sidebar_urls: Vec<Option<String>>,
+    offline_urls: Vec<Option<String>>,
     /// Bumped when what the sidebar and the Following view show changes.
     version: u64,
 
@@ -337,6 +374,18 @@ impl Inner {
             followed_busy: false,
             followed_error: String::new(),
             next_followed: None,
+            followed_ok: false,
+            follows: Vec::new(),
+            follows_busy: false,
+            follows_error: String::new(),
+            next_follows: None,
+            live_waits: false,
+            follows_wait: false,
+            integrity_asked: None,
+            sidebar_limit: SIDEBAR_FIRST,
+            offline_limit: OFFLINE_FIRST,
+            sidebar_urls: Vec::new(),
+            offline_urls: Vec::new(),
             version: 1,
             following: HashMap::new(),
             following_busy: HashSet::new(),
@@ -356,6 +405,18 @@ impl Inner {
         self.followed_busy = false;
         self.followed_error.clear();
         self.next_followed = None;
+        self.followed_ok = false;
+        self.follows = Vec::new();
+        self.follows_busy = false;
+        self.follows_error.clear();
+        self.next_follows = None;
+        self.live_waits = false;
+        self.follows_wait = false;
+        self.integrity_asked = None;
+        self.sidebar_limit = SIDEBAR_FIRST;
+        self.offline_limit = OFFLINE_FIRST;
+        self.sidebar_urls = Vec::new();
+        self.offline_urls = Vec::new();
         self.following.clear();
         self.following_busy.clear();
         self.follow_jobs.clear();
@@ -375,6 +436,7 @@ pub struct TwitchAccount {
     read_only: bool,
     inner: RefCell<Inner>,
     sidebar: Rc<VecModel<SidebarChannel>>,
+    offline: Rc<VecModel<SidebarChannel>>,
     emotes: Rc<VecModel<EmoteItem>>,
 }
 
@@ -439,6 +501,78 @@ pub fn complete_web_login(
     };
     let stored = file.is_none_or(|path| twitch_vault::save_web(path, &saved).is_ok());
     Ok(Completed { saved, stored })
+}
+
+/// The followed channels that are not live, by name.
+fn offline_follows<'a>(follows: &'a [WebFollow], live: &[StreamCard]) -> Vec<&'a WebFollow> {
+    let mut seen: HashSet<String> = live.iter().map(|c| c.login.to_ascii_lowercase()).collect();
+    let mut offline: Vec<&WebFollow> = follows
+        .iter()
+        .filter(|f| seen.insert(f.login.to_ascii_lowercase()))
+        .collect();
+    offline.sort_by_cached_key(|f| (f.display_name.to_lowercase(), f.login.clone()));
+    offline
+}
+
+/// What a background fetch that Twitch wants an integrity token for does next.
+#[derive(Debug, PartialEq, Eq)]
+enum Renewal {
+    Ask,
+    /// Another fetch has asked already.
+    Wait,
+    /// A renewed token did not help.
+    GiveUp,
+}
+
+fn renewal(waiting: bool, asked: Option<Instant>, now: Instant) -> Renewal {
+    if waiting {
+        Renewal::Wait
+    } else if asked.is_none_or(|at| now.saturating_duration_since(at) >= INTEGRITY_AGAIN) {
+        Renewal::Ask
+    } else {
+        Renewal::GiveUp
+    }
+}
+
+/// How many sidebar rows "Visa mer" leads to.
+fn more_sidebar_rows(limit: usize, live: usize) -> usize {
+    if limit <= SIDEBAR_FIRST {
+        live.clamp(SIDEBAR_FIRST, SIDEBAR_MAX) + 20
+    } else {
+        limit + 50
+    }
+}
+
+fn channel_row(login: &str, name: &str) -> SidebarChannel {
+    SidebarChannel {
+        login: login.into(),
+        name: name.into(),
+        ..Default::default()
+    }
+}
+
+/// Replaces the rows of `model`, keeping the avatars that a channel already has.
+fn set_rows(model: &VecModel<SidebarChannel>, rows: Vec<SidebarChannel>) {
+    let had: HashMap<SharedString, Image> = model
+        .iter()
+        .filter(|r| r.has_avatar)
+        .map(|r| (r.login, r.avatar))
+        .collect();
+    let len = rows.len();
+    for (idx, mut row) in rows.into_iter().enumerate() {
+        if let Some(avatar) = had.get(&row.login) {
+            row.avatar = avatar.clone();
+            row.has_avatar = true;
+        }
+        if idx < model.row_count() {
+            model.set_row_data(idx, row);
+        } else {
+            model.push(row);
+        }
+    }
+    while model.row_count() > len {
+        model.remove(model.row_count() - 1);
+    }
 }
 
 fn emote_source_info(url: &str) -> (&'static str, i32) {
@@ -553,6 +687,11 @@ pub fn wire_ui(ui: &MainWindow, window_id: u64) {
     chat.on_emote_search(move |query| post(E::EmoteSearch(query.to_string())));
     chat.on_emotes_visible(move |first, last| post(E::EmotesVisible(first, last)));
 
+    shell.on_followed_more(move || post(E::SidebarMore(true)));
+    shell.on_followed_less(move || post(E::SidebarMore(false)));
+    ui.global::<TwitchHome>()
+        .on_show_more_offline(move || post(E::OfflineMore));
+
     ui.on_twitch_login(move || post(E::Login));
     ui.on_twitch_logout(move || post(E::Logout));
     ui.on_twitch_logout_web(move || post(E::LogoutWeb));
@@ -582,6 +721,7 @@ impl TwitchAccount {
             read_only,
             inner: RefCell::new(Inner::new()),
             sidebar: Rc::new(VecModel::default()),
+            offline: Rc::new(VecModel::default()),
             emotes: Rc::new(VecModel::default()),
         })
     }
@@ -735,7 +875,23 @@ impl TwitchAccount {
             E::Completed { epoch, result } => self.completed(epoch, result, &mut actions),
             E::ProfileRefreshed { epoch, result } => self.profile_refreshed(epoch, result),
             E::Checked { epoch, result } => self.checked(epoch, result),
-            E::Followed { epoch, result } => self.followed(epoch, result),
+            E::Followed { epoch, result } => self.followed(epoch, result, &mut actions),
+            E::Follows { epoch, result } => self.follows(epoch, result, &mut actions),
+            E::SidebarMore(more) => {
+                let mut i = self.inner.borrow_mut();
+                let live = i.followed.len();
+                i.sidebar_limit = if more {
+                    more_sidebar_rows(i.sidebar_limit, live)
+                } else {
+                    SIDEBAR_FIRST
+                };
+                i.version += 1;
+            }
+            E::OfflineMore => {
+                let mut i = self.inner.borrow_mut();
+                i.offline_limit += OFFLINE_MORE;
+                i.version += 1;
+            }
             E::FollowingKnown {
                 epoch,
                 channel_id,
@@ -823,24 +979,48 @@ impl TwitchAccount {
         if !any_visible {
             return;
         }
-        let fetch = {
+        let (live, follows) = {
             let mut i = self.inner.borrow_mut();
-            let due = !i.followed_busy && i.next_followed.is_none_or(|t| now >= t);
-            match &i.session {
-                Some(s) if due => {
-                    let client = s.client.clone();
-                    let epoch = i.epoch;
-                    i.followed_busy = true;
-                    i.next_followed = Some(now + FOLLOWED_EVERY);
-                    Some((client, epoch))
-                }
-                _ => None,
+            let Some(client) = i.session.as_ref().map(|s| s.client.clone()) else {
+                return;
+            };
+            let epoch = i.epoch;
+            let live = !i.followed_busy && i.next_followed.is_none_or(|t| now >= t);
+            if live {
+                i.followed_busy = true;
+                i.next_followed = Some(now + FOLLOWED_EVERY);
             }
+            let follows = !i.follows_busy && i.next_follows.is_none_or(|t| now >= t);
+            if follows {
+                i.follows_busy = true;
+                i.next_follows = Some(now + FOLLOWS_EVERY);
+            }
+            (
+                live.then(|| (client.clone(), epoch)),
+                follows.then_some((client, epoch)),
+            )
         };
-        if let Some((client, epoch)) = fetch {
+        if live.is_none() && follows.is_none() {
+            return;
+        }
+        // The token a window has: the account's own client makes these requests.
+        let integrity = || {
+            self.live_windows()
+                .into_iter()
+                .find_map(|(_, _, t)| t.core_integrity())
+        };
+        if let Some((client, epoch)) = live {
+            client.set_integrity(integrity());
             spawn_worker(move || AccountEvent::Followed {
                 epoch,
                 result: client.web_followed_live(),
+            });
+        }
+        if let Some((client, epoch)) = follows {
+            client.set_integrity(integrity());
+            spawn_worker(move || AccountEvent::Follows {
+                epoch,
+                result: client.web_follows(),
             });
         }
     }
@@ -1061,8 +1241,15 @@ impl TwitchAccount {
             let mut i = self.inner.borrow_mut();
             i.followed = Vec::new();
             i.followed_loaded = false;
+            i.followed_ok = false;
             i.next_followed = None;
             i.followed_error.clear();
+            i.live_waits = false;
+            i.follows_wait = false;
+            i.sidebar_limit = SIDEBAR_FIRST;
+            i.offline_limit = OFFLINE_FIRST;
+            i.sidebar_urls = Vec::new();
+            i.offline_urls = Vec::new();
             i.following.clear();
             i.follow_jobs.clear();
             i.follow_failed = None;
@@ -1072,6 +1259,7 @@ impl TwitchAccount {
             i.version += 1;
         }
         self.sidebar.set_vec(Vec::new());
+        self.offline.set_vec(Vec::new());
         self.emotes.set_vec(Vec::new());
         for (_, ui, twitch) in self.live_windows() {
             twitch.set_account_images(HashSet::new());
@@ -1395,10 +1583,14 @@ impl TwitchAccount {
         }
 
         let visible = *view != AccountView::None;
-        let was_live = {
+        let following = matches!(view, AccountView::Following { .. });
+        let (was_live, was_following) = {
             let mut i = self.inner.borrow_mut();
             let ws = i.window_ui.entry(window_id).or_default();
-            std::mem::replace(&mut ws.models_live, visible)
+            (
+                std::mem::replace(&mut ws.models_live, visible),
+                std::mem::replace(&mut ws.following_view, following),
+            )
         };
         if !visible {
             if was_live {
@@ -1408,6 +1600,7 @@ impl TwitchAccount {
                 }
                 if !self.any_live_models() {
                     self.sidebar.set_vec(Vec::new());
+                    self.offline.set_vec(Vec::new());
                 }
                 shell.set_has_user_avatar(false);
                 shell.set_user_avatar(Image::default());
@@ -1424,8 +1617,8 @@ impl TwitchAccount {
             ws.sidebar_version = version;
             changed
         };
-        if rebuild || !was_live {
-            self.rebuild_sidebar(&shell);
+        if rebuild || !was_live || following != was_following {
+            self.rebuild_sidebar(ui);
         }
 
         if let AccountView::Following { fed } = view {
@@ -1475,10 +1668,11 @@ impl TwitchAccount {
                         .cloned()
                         .collect::<Vec<_>>(),
                     !i.followed_loaded,
-                    if i.followed.is_empty() {
-                        i.followed_error.clone()
+                    // Shown above the last good list, which stays.
+                    if i.followed_error.is_empty() {
+                        i.follows_error.clone()
                     } else {
-                        String::new()
+                        i.followed_error.clone()
                     },
                 ),
                 None => (Vec::new(), i.stored != Stored::Read, String::new()),
@@ -1487,42 +1681,63 @@ impl TwitchAccount {
         twitch.feed_following(&cards, loading, &message, version);
     }
 
-    fn rebuild_sidebar(&self, shell: &TwitchShell<'_>) {
+    /// Fills the sidebar and, while a Following view shows, its offline channels. Both
+    /// models only hold the rows that are shown, so that only those get avatars.
+    fn rebuild_sidebar(&self, ui: &MainWindow) {
+        let shell = ui.global::<TwitchShell>();
+        let home = ui.global::<TwitchHome>();
         shell.set_followed(ModelRc::from(Rc::clone(&self.sidebar)));
-        let rows: Vec<SidebarChannel> = self
-            .inner
-            .borrow()
-            .followed
-            .iter()
-            .take(SIDEBAR_MAX)
-            .map(|c| SidebarChannel {
-                login: c.login.as_str().into(),
-                name: c.display_name.as_str().into(),
-                title: c.title.as_str().into(),
-                game: crate::twitch_util::localize_category_sv(c.game.as_str()).into(),
-                viewers: format_short_sv(c.viewers).into(),
-                live: c.live,
-                avatar: Image::default(),
-                has_avatar: false,
-                has_hype_train: false,
-                shared_count: 0,
-            })
-            .collect();
-        for (idx, mut row) in rows.iter().cloned().enumerate() {
-            match self.sidebar.row_data(idx) {
-                Some(old) => {
-                    if old.login == row.login && old.has_avatar {
-                        row.avatar = old.avatar;
-                        row.has_avatar = true;
+        home.set_offline(ModelRc::from(Rc::clone(&self.offline)));
+        let (rows, total, offline_rows, offline_total) = {
+            let mut i = self.inner.borrow_mut();
+            let following = i.window_ui.values().any(|w| w.models_live && w.following_view);
+            let offline = if i.followed_ok {
+                offline_follows(&i.follows, &i.followed)
+            } else {
+                Vec::new()
+            };
+            let live = i.followed.len().min(SIDEBAR_MAX);
+            let total = live + offline.len();
+            let mut urls = Vec::new();
+            let mut rows: Vec<SidebarChannel> = i
+                .followed
+                .iter()
+                .take(SIDEBAR_MAX.min(i.sidebar_limit))
+                .map(|c| {
+                    urls.push(c.avatar_url.clone());
+                    SidebarChannel {
+                        title: c.title.as_str().into(),
+                        game: crate::twitch_util::localize_category_sv(c.game.as_str()).into(),
+                        viewers: format_short_sv(c.viewers).into(),
+                        live: c.live,
+                        ..channel_row(&c.login, &c.display_name)
                     }
-                    self.sidebar.set_row_data(idx, row);
-                }
-                None => self.sidebar.push(row),
+                })
+                .collect();
+            for f in offline.iter().take(i.sidebar_limit.saturating_sub(rows.len())) {
+                urls.push(f.avatar_url.clone());
+                rows.push(channel_row(&f.login, &f.display_name));
             }
-        }
-        while self.sidebar.row_count() > rows.len() {
-            self.sidebar.remove(self.sidebar.row_count() - 1);
-        }
+            let mut offline_urls = Vec::new();
+            let shown = if following { i.offline_limit } else { 0 };
+            let offline_rows: Vec<SidebarChannel> = offline
+                .iter()
+                .take(shown)
+                .map(|f| {
+                    offline_urls.push(f.avatar_url.clone());
+                    channel_row(&f.login, &f.display_name)
+                })
+                .collect();
+            let offline_total = offline.len();
+            drop(offline);
+            i.sidebar_urls = urls;
+            i.offline_urls = offline_urls;
+            (rows, total, offline_rows, offline_total)
+        };
+        shell.set_followed_total(total as i32);
+        home.set_offline_more(offline_rows.len() < offline_total);
+        set_rows(&self.sidebar, rows);
+        set_rows(&self.offline, offline_rows);
         self.load_images();
     }
 
@@ -1544,29 +1759,28 @@ impl TwitchAccount {
         let Some((_, _, first_twitch)) = windows.first() else {
             return;
         };
-        let (avatars, user_avatar) = {
+        let (avatars, offline_avatars, user_avatar) = {
             let i = self.inner.borrow();
             (
-                i.followed
-                    .iter()
-                    .take(SIDEBAR_MAX)
-                    .map(|c| c.avatar_url.clone())
-                    .collect::<Vec<_>>(),
+                i.sidebar_urls.clone(),
+                i.offline_urls.clone(),
                 i.session.as_ref().and_then(|s| s.saved.avatar_url.clone()),
             )
         };
         self.keep_images();
-        for (idx, url) in avatars.iter().enumerate() {
-            let Some(url) = url else { continue };
-            let Some(mut row) = self.sidebar.row_data(idx) else {
-                continue;
-            };
-            if !row.has_avatar
-                && let Some(image) = first_twitch.sidebar_avatar_image(url)
-            {
-                row.avatar = image;
-                row.has_avatar = true;
-                self.sidebar.set_row_data(idx, row);
+        for (model, urls) in [(&self.sidebar, avatars), (&self.offline, offline_avatars)] {
+            for (idx, url) in urls.iter().enumerate() {
+                let Some(url) = url else { continue };
+                let Some(mut row) = model.row_data(idx) else {
+                    continue;
+                };
+                if !row.has_avatar
+                    && let Some(image) = first_twitch.sidebar_avatar_image(url)
+                {
+                    row.avatar = image;
+                    row.has_avatar = true;
+                    model.set_row_data(idx, row);
+                }
             }
         }
         for (_, ui, twitch) in &windows {
@@ -1585,10 +1799,10 @@ impl TwitchAccount {
     fn keep_images(&self) {
         let i = self.inner.borrow();
         let mut keep: HashSet<String> = i
-            .followed
+            .sidebar_urls
             .iter()
-            .take(SIDEBAR_MAX)
-            .filter_map(|c| c.avatar_url.clone())
+            .chain(&i.offline_urls)
+            .filter_map(Clone::clone)
             .collect();
         keep.extend(i.session.as_ref().and_then(|s| s.saved.avatar_url.clone()));
         if let Some(p) = &i.picker {
@@ -1611,41 +1825,116 @@ impl TwitchAccount {
         }
     }
 
-    fn followed(&self, epoch: u64, result: Result<Vec<StreamCard>, WebError>) {
-        let expired = {
+    fn followed(
+        &self,
+        epoch: u64,
+        result: Result<Vec<StreamCard>, WebError>,
+        actions: &mut Vec<AccountAction>,
+    ) {
+        {
             let mut i = self.inner.borrow_mut();
             if epoch != i.epoch {
                 return;
             }
             i.followed_busy = false;
-            match result {
-                Ok(cards) => {
-                    let changed = !i.followed_loaded
-                        || !i.followed_error.is_empty()
-                        || i.followed != cards;
-                    i.followed_loaded = true;
-                    i.followed_error.clear();
-                    if changed {
-                        i.followed = cards;
-                        i.version += 1;
-                    }
-                    false
-                }
-                Err(WebError::AuthRejected | WebError::NotLoggedIn) => true,
-                Err(err) => {
-                    i.followed_loaded = true;
-                    i.followed_error = match err {
-                        WebError::Twitch(t) => t.user_message_sv(),
-                        _ => "Kunde inte hämta följda kanaler.".to_string(),
-                    };
+            if let Ok(cards) = result {
+                let changed = !i.followed_loaded
+                    || !i.followed_ok
+                    || !i.followed_error.is_empty()
+                    || i.followed != cards;
+                i.followed_loaded = true;
+                i.followed_ok = true;
+                i.followed_error.clear();
+                if changed {
+                    i.followed = cards;
                     i.version += 1;
-                    false
+                }
+                return;
+            }
+        }
+        if let Err(err) = result {
+            self.fetch_failed(false, err, actions);
+        }
+    }
+
+    fn follows(
+        &self,
+        epoch: u64,
+        result: Result<Vec<WebFollow>, WebError>,
+        actions: &mut Vec<AccountAction>,
+    ) {
+        {
+            let mut i = self.inner.borrow_mut();
+            if epoch != i.epoch {
+                return;
+            }
+            i.follows_busy = false;
+            if let Ok(follows) = result {
+                if i.follows != follows || !i.follows_error.is_empty() {
+                    i.follows = follows;
+                    i.follows_error.clear();
+                    i.version += 1;
+                }
+                return;
+            }
+        }
+        if let Err(err) = result {
+            self.fetch_failed(true, err, actions);
+        }
+    }
+
+    /// The live list (or, with `offline`, all follows) could not be fetched. The last good
+    /// list stays.
+    fn fetch_failed(&self, offline: bool, err: WebError, actions: &mut Vec<AccountAction>) {
+        let message = match err {
+            WebError::AuthRejected | WebError::NotLoggedIn => return self.expire(),
+            WebError::IntegrityRequired => {
+                let (next, login) = {
+                    let mut i = self.inner.borrow_mut();
+                    let waiting = i.live_waits || i.follows_wait;
+                    let next = renewal(waiting, i.integrity_asked, Instant::now());
+                    if next != Renewal::GiveUp {
+                        if offline {
+                            i.follows_wait = true;
+                        } else {
+                            i.live_waits = true;
+                        }
+                    }
+                    if next == Renewal::Ask {
+                        i.integrity_asked = Some(Instant::now());
+                    }
+                    let login = i.session.as_ref().map(|s| s.saved.login.clone());
+                    (next, login.unwrap_or_default())
+                };
+                match next {
+                    Renewal::Ask => {
+                        for (_, _, t) in self.live_windows() {
+                            t.forget_integrity();
+                        }
+                        actions.push(AccountAction::NeedIntegrity {
+                            login,
+                            clicked: false,
+                        });
+                        return;
+                    }
+                    Renewal::Wait => return,
+                    Renewal::GiveUp => MSG_INTEGRITY.to_string(),
                 }
             }
+            WebError::Twitch(t) if !offline => t.user_message_sv(),
+            WebError::Twitch(_) => MSG_FOLLOWS_FAILED.to_string(),
         };
-        if expired {
-            self.expire();
+        let mut i = self.inner.borrow_mut();
+        if !offline {
+            i.followed_loaded = true;
+            i.followed_error = message;
+        } else if message == MSG_INTEGRITY {
+            i.follows_error = MSG_FOLLOWS_FAILED.to_string();
+        } else {
+            i.next_follows = Some(Instant::now() + FOLLOWS_RETRY);
+            i.follows_error = message;
         }
+        i.version += 1;
     }
 
     fn resolve_follow_age(inner: &Inner, channel_id: &str) -> FollowAge {
@@ -1777,6 +2066,7 @@ impl TwitchAccount {
         if let Some(job) = self.inner.borrow().follow_jobs.get(channel_id) {
             actions.push(AccountAction::NeedIntegrity {
                 login: job.login.clone(),
+                clicked: true,
             });
         }
     }
@@ -1826,6 +2116,35 @@ impl TwitchAccount {
             }
         }
 
+        // Fetch again what Twitch wanted a fresh token for.
+        let (live, follows) = {
+            let mut i = self.inner.borrow_mut();
+            (
+                std::mem::take(&mut i.live_waits),
+                std::mem::take(&mut i.follows_wait),
+            )
+        };
+        if ok && self.has_any_integrity() {
+            let mut i = self.inner.borrow_mut();
+            if live {
+                i.next_followed = None;
+            }
+            if follows {
+                i.next_follows = None;
+            }
+        } else {
+            let mut i = self.inner.borrow_mut();
+            if live {
+                i.followed_loaded = true;
+                i.followed_error = MSG_INTEGRITY.to_string();
+                i.version += 1;
+            }
+            if follows {
+                i.follows_error = MSG_FOLLOWS_FAILED.to_string();
+                i.version += 1;
+            }
+        }
+
         // Resume any pending chat message that waited for a fresh integrity token.
         let pending_chat = {
             let mut i = self.inner.borrow_mut();
@@ -1868,6 +2187,11 @@ impl TwitchAccount {
                 i.following
                     .insert(channel_id.to_string(), (rec, Instant::now()));
                 i.next_followed = None;
+                i.next_follows = None;
+                if !job.follow {
+                    i.follows.retain(|f| !f.login.eq_ignore_ascii_case(&job.login));
+                    i.version += 1;
+                }
                 Some(Self::resolve_follow_age(&i, channel_id))
             } else {
                 i.follow_failed = Some((channel_id.to_string(), Instant::now()));
@@ -2123,7 +2447,10 @@ impl TwitchAccount {
             if let Some(login) = login
                 && !login.is_empty()
             {
-                actions.push(AccountAction::NeedIntegrity { login });
+                actions.push(AccountAction::NeedIntegrity {
+                    login,
+                    clicked: true,
+                });
                 return;
             }
         }
@@ -2518,6 +2845,8 @@ impl TwitchAccount {
             "panel_message": panel.as_ref().map(|p| p.get_message().to_string()),
             "followed": i.followed.len(),
             "sidebar_rows": self.sidebar.row_count(),
+            "follows": i.follows.len(),
+            "offline_rows": self.offline.row_count(),
             "sidebar_avatars": (0..self.sidebar.row_count())
                 .filter(|&r| self.sidebar.row_data(r).is_some_and(|row| row.has_avatar))
                 .count(),
@@ -2785,6 +3114,59 @@ mod tests {
             && l.contains("OAuth goodweb0123456789012345")
             && l.contains("sendChatMessage")));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn offline_follows_leave_out_the_live_ones_and_are_sorted_by_name() {
+        let follow = |login: &str, name: &str| WebFollow {
+            id: String::new(),
+            login: login.into(),
+            display_name: name.into(),
+            avatar_url: None,
+        };
+        let follows = [
+            follow("zed", "Zed"),
+            follow("friend", "Friend"),
+            follow("beta", "beta"),
+            follow("alpha", "Alpha"),
+            follow("BETA", "Beta"),
+        ];
+        let live = [StreamCard {
+            login: "Friend".into(),
+            display_name: "Friend".into(),
+            title: String::new(),
+            game: String::new(),
+            game_slug: String::new(),
+            viewers: 1,
+            live: true,
+            started_at: String::new(),
+            tags: Vec::new(),
+            thumbnail_url: None,
+            avatar_url: None,
+            partner: false,
+        }];
+        let names: Vec<&str> = offline_follows(&follows, &live)
+            .iter()
+            .map(|f| f.login.as_str())
+            .collect();
+        assert_eq!(names, ["alpha", "beta", "zed"]);
+    }
+
+    #[test]
+    fn integrity_is_renewed_once() {
+        let now = Instant::now();
+        assert_eq!(renewal(false, None, now), Renewal::Ask);
+        assert_eq!(renewal(true, Some(now), now), Renewal::Wait);
+        assert_eq!(renewal(false, Some(now), now), Renewal::GiveUp);
+        assert_eq!(renewal(false, Some(now), now + INTEGRITY_AGAIN), Renewal::Ask);
+    }
+
+    #[test]
+    fn show_more_grows_the_sidebar() {
+        assert_eq!(more_sidebar_rows(SIDEBAR_FIRST, 2), 28);
+        assert_eq!(more_sidebar_rows(SIDEBAR_FIRST, 40), 60);
+        assert_eq!(more_sidebar_rows(SIDEBAR_FIRST, 200), SIDEBAR_MAX + 20);
+        assert_eq!(more_sidebar_rows(28, 2), 78);
     }
 
     #[test]
