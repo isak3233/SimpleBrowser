@@ -1756,6 +1756,24 @@ fn a_failed_follow_list_is_an_error_not_an_empty_list() {
 }
 
 #[test]
+fn an_error_about_one_channel_keeps_the_rest_of_the_list() {
+    let (_server, client, _) = web_setup(|_| {
+        MockResponse::json(
+            200,
+            json!({
+                "data": {"currentUser": {"follows": {
+                    "edges": [{"cursor": "c1", "node": null},
+                              {"cursor": "c2", "node": follow_node("beta")}],
+                    "pageInfo": {"hasNextPage": false}
+                }}},
+                "errors": [{"message": "service timeout"}]
+            }),
+        )
+    });
+    assert_eq!(client.web_follows().unwrap().len(), 1);
+}
+
+#[test]
 fn follow_lists_send_integrity_and_report_when_it_fails() {
     let (_server, client, seen) = web_setup(|req| {
         if req.header("client-integrity").is_some() {

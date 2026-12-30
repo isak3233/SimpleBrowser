@@ -403,15 +403,19 @@ impl TwitchClient {
             let vars = json!({ "after": cursor });
             let resp: GqlResponse<Value> =
                 self.authed_query(&auth, integrity.as_deref(), query, vars)?;
-            if let Some(error) = gql_failure(&resp.errors) {
+            let user = resp.data.as_ref().and_then(|d| d.get("currentUser"));
+            let conn = user.and_then(|u| u.get(field));
+            // An error about a single channel comes with a usable list, which is kept.
+            let edges = conn.and_then(|c| c.get("edges")).and_then(Value::as_array);
+            if edges.is_none_or(Vec::is_empty)
+                && let Some(error) = gql_failure(&resp.errors)
+            {
                 return Err(error.into());
             }
-            let user = resp.data.as_ref().and_then(|d| d.get("currentUser"));
-            if user.is_some_and(Value::is_null) {
-                return Err(WebError::AuthRejected);
-            }
-            let conn = user.and_then(|u| u.get(field));
-            let Some(edges) = conn.and_then(|c| c.get("edges")).and_then(Value::as_array) else {
+            let Some(edges) = edges else {
+                if user.is_some_and(Value::is_null) {
+                    return Err(WebError::AuthRejected);
+                }
                 return Err(TwitchError::Protocol(format!("no {field} in response")).into());
             };
             let mut last_cursor = None;
