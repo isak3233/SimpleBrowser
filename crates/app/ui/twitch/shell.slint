@@ -811,6 +811,32 @@ export component TwitchTopNav inherits Rectangle {
     }
 }
 
+component SidebarLink inherits Rectangle {
+    in property <string> label;
+    callback clicked();
+
+    width: caption.preferred-width;
+
+    caption := Text {
+        x: 0px;
+        y: 0px;
+        height: parent.height;
+        text: root.label;
+        color: touch.has-hover ? TwitchTheme.link-hover : TwitchTheme.link;
+        font-family: TwitchTheme.font-family;
+        font-size: 12px;
+        font-weight: 500;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        accessible-role: button;
+        accessible-label: root.label;
+        clicked => { root.clicked(); }
+    }
+}
+
 component SidebarChannelRow inherits Rectangle {
     in property <SidebarChannel> channel;
     in property <bool> collapsed: false;
@@ -999,10 +1025,8 @@ export component TwitchSidebar inherits Rectangle {
         ? 0px
         : (root.is-collapsed ? TwitchTheme.sidebar-collapsed-width : TwitchTheme.sidebar-width);
 
-    property <bool> expanded-followed: false;
     property <bool> expanded-recommended: false;
     property <bool> expanded-also: false;
-    property <int> followed-limit: root.expanded-followed ? TwitchShell.followed.length : min(8, TwitchShell.followed.length);
     property <int> recommended-limit: root.expanded-recommended ? TwitchShell.recommended.length : min(10, TwitchShell.recommended.length);
     property <int> also-limit: root.expanded-also ? TwitchShell.also-watched.length : min(5, TwitchShell.also-watched.length);
 
@@ -1113,7 +1137,7 @@ export component TwitchSidebar inherits Rectangle {
                     }
                 }
 
-                for idx in root.followed-limit : SidebarChannelRow {
+                for idx in TwitchShell.followed.length : SidebarChannelRow {
                     channel: TwitchShell.followed[idx];
                     collapsed: root.is-collapsed;
                     section: 0;
@@ -1125,29 +1149,26 @@ export component TwitchSidebar inherits Rectangle {
                     }
                 }
 
-                if !root.is-collapsed && TwitchShell.followed.length > 8 : Rectangle {
+                if !root.is-collapsed && (TwitchShell.followed-total > TwitchShell.followed.length || TwitchShell.followed.length > 8) : HorizontalLayout {
                     height: 28px;
-                    background: transparent;
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 14px;
+                    alignment: start;
 
-                    Text {
-                        x: 10px;
-                        y: 0px;
-                        height: parent.height;
-                        text: root.expanded-followed ? "Visa färre" : "Visa mer";
-                        color: more1-touch.has-hover ? TwitchTheme.link-hover : TwitchTheme.link;
-                        font-family: TwitchTheme.font-family;
-                        font-size: 12px;
-                        font-weight: 500;
-                        vertical-alignment: center;
-                    }
-
-                    more1-touch := TouchArea {
-                        mouse-cursor: pointer;
-                        accessible-role: button;
-                        accessible-label: root.expanded-followed ? "Visa färre" : "Visa mer";
+                    if TwitchShell.followed-total > TwitchShell.followed.length : SidebarLink {
+                        label: "Visa mer";
                         clicked => {
                             TwitchShell.sidebar-hover-clear();
-                            root.expanded-followed = !root.expanded-followed;
+                            TwitchShell.followed-more();
+                        }
+                    }
+
+                    if TwitchShell.followed.length > 8 : SidebarLink {
+                        label: "Visa färre";
+                        clicked => {
+                            TwitchShell.sidebar-hover-clear();
+                            TwitchShell.followed-less();
                         }
                     }
                 }

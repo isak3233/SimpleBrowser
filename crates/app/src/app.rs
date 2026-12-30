@@ -2644,7 +2644,9 @@ impl AppController {
                 }
                 AccountAction::ClearTwitchCookies => self.clear_twitch_cookies(),
                 AccountAction::ReadWebSession { epoch } => self.read_twitch_web_session(epoch),
-                AccountAction::NeedIntegrity { login } => self.need_integrity(login, true),
+                AccountAction::NeedIntegrity { login, clicked } => {
+                    self.need_integrity(login, clicked);
+                }
             }
         }
     }
