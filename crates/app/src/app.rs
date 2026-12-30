@@ -893,6 +893,8 @@ pub struct SharedApp {
     updater: crate::update::Updater,
     last_update_status: RefCell<Option<crate::update::Status>>,
     restart_for_update: Cell<bool>,
+    /// The window that asked for another version, to be restarted when it is downloaded.
+    switch_window: Cell<Option<WindowId>>,
     cfg: AppConfig,
     store: Rc<Store>,
     settings: RefCell<Settings>,
@@ -995,6 +997,7 @@ impl SharedApp {
             updater,
             last_update_status: RefCell::new(None),
             restart_for_update: Cell::new(false),
+            switch_window: Cell::new(None),
             cfg,
             store,
             settings: RefCell::new(settings),
@@ -1208,11 +1211,16 @@ impl SharedApp {
                         "download" => app.shared.updater.download(),
                         "restart" => app.handle_menu_action(MenuAction::Restart),
                         "dismiss" => app.shared.broadcast_update_notice(""),
+                        "versions" => app.toggle_versions(),
                         "toggle" => {
                             let on = !app.shared.settings.borrow().auto_update;
                             app.set_auto_update(on);
                         }
-                        _ => {}
+                        other => {
+                            if let Some(version) = other.strip_prefix("switch:") {
+                                app.switch_version(version);
+                            }
+                        }
                     }
                 }
             });
@@ -1545,6 +1553,56 @@ impl SharedApp {
         }
     }
 
+    fn on_version_event(self: &Rc<Self>, event: crate::update::VersionEvent) {
+        use crate::update::VersionEvent;
+        match event {
+            VersionEvent::List(list) => self.for_version_lists(|view| {
+                crate::update::show_versions(view, &list);
+            }),
+            VersionEvent::Busy(text) => self.show_version_message(&text, true),
+            VersionEvent::Failed(text) => self.show_version_message(&text, false),
+            VersionEvent::Ready => {
+                let window = self
+                    .switch_window
+                    .take()
+                    .and_then(|id| self.window_by_id(id))
+                    .or_else(|| self.last_active_window());
+                if let Some(why) = self.updater.blocker() {
+                    self.updater.cancel_switch();
+                    self.show_version_message(why, false);
+                } else if let Some(window) = window {
+                    self.show_version_message("Startar om…", false);
+                    window.handle_menu_action(MenuAction::Restart);
+                }
+            }
+            VersionEvent::RestoreAuto => {
+                if let Some(window) = self.windows_snapshot().first() {
+                    window.set_auto_update(true);
+                }
+            }
+        }
+    }
+
+    /// The windows that have the version list open.
+    fn for_version_lists(&self, apply: impl Fn(&crate::UpdateView<'_>)) {
+        use slint::ComponentHandle;
+        for win in self.windows_snapshot() {
+            if let Some(ui) = win.ui.upgrade() {
+                let view = ui.global::<crate::UpdateView>();
+                if view.get_versions_open() {
+                    apply(&view);
+                }
+            }
+        }
+    }
+
+    fn show_version_message(&self, text: &str, busy: bool) {
+        self.for_version_lists(|view| {
+            view.set_versions_message(text.into());
+            view.set_versions_busy(busy);
+        });
+    }
+
     pub fn apply_ram_snapshot(&self, snapshot: &RamSnapshot) {
         for win in self.windows_snapshot() {
             win.apply_ram_snapshot(snapshot);
@@ -1842,6 +1900,9 @@ impl SharedApp {
                 }
             }
         }
+        for event in self.updater.versions.try_iter() {
+            self.on_version_event(event);
+        }
         if self.exiting.get() {
             return;
         }
@@ -2031,7 +2092,15 @@ impl SharedApp {
 
     pub fn install_ready_update(&self) {
         let auto = self.settings.borrow().auto_update;
-        if let Err(e) = self.updater.install(self.restart_for_update.get(), auto) {
+        // The writer is shut down by now.
+        let set_auto = |on| {
+            self.settings.borrow_mut().auto_update = on;
+            self.settings_writer.write_now(&self.settings.borrow())
+        };
+        if let Err(e) = self
+            .updater
+            .install(self.restart_for_update.get(), auto, set_auto)
+        {
             memory::log_ram_line(&format!("[update] {e}"));
         }
     }
@@ -5952,6 +6021,36 @@ impl AppController {
         });
     }
 
+    /// Opens or closes the list of released versions. It is only fetched when opened.
+    fn toggle_versions(&self) {
+        let Some(ui) = self.ui.upgrade() else {
+            return;
+        };
+        let view = ui.global::<crate::UpdateView>();
+        if view.get_versions_open() {
+            crate::update::close_versions(&view);
+        } else {
+            view.set_versions_open(true);
+            view.set_versions_busy(true);
+            view.set_versions_message("Hämtar versioner…".into());
+            self.shared.updater.list_versions();
+        }
+    }
+
+    fn switch_version(self: &Rc<Self>, version: &str) {
+        if self.shared.cfg.read_only {
+            return;
+        }
+        if let Some(why) = self.shared.updater.blocker() {
+            self.shared.show_version_message(why, false);
+            return;
+        }
+        self.shared.switch_window.set(Some(self.window_id));
+        self.shared
+            .show_version_message(&format!("Förbereder version {version}…"), true);
+        self.shared.updater.switch_to(version);
+    }
+
     fn set_auto_update(&self, on: bool) {
         self.shared.settings.borrow_mut().auto_update = on;
         self.shared.updater.auto(on);
@@ -7235,6 +7334,12 @@ impl AppController {
         let on_downloads_page = active_kind == Some(TabKind::Downloads);
         let on_extensions_page = active_kind == Some(TabKind::Extensions);
         let on_settings_page = active_kind == Some(TabKind::Settings);
+        if !on_settings_page && let Some(ui) = self.ui.upgrade() {
+            let view = ui.global::<crate::UpdateView>();
+            if view.get_versions_open() {
+                crate::update::close_versions(&view);
+            }
+        }
         if !on_history_page {
             self.clear_history_model();
         }
@@ -8894,6 +8999,8 @@ impl AppController {
         // Hidden without "Stäng ändå": a "Starta om och uppdatera" that led here is off.
         if !visible && !self.force_close_confirmed.get() {
             self.shared.restart_for_update.set(false);
+            self.shared.updater.cancel_switch();
+            self.shared.show_version_message("", false);
         }
         let count = self.shared.active_downloads.borrow().len() + self.shared.pending_save_dialogs.borrow().len();
         let changed = self.close_confirm_visible.replace(visible) != visible;

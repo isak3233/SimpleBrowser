@@ -363,6 +363,11 @@ export component SettingsPage inherits Rectangle {
     property <bool> clear-confirm-armed: false;
     property <bool> licenses-open: false;
 
+    // The version waiting for a confirmation.
+    property <string> confirm-version;
+    property <bool> versions-open: UpdateView.versions-open;
+    changed versions-open => { root.confirm-version = ""; }
+
     // A draft is replaced only when its saved value changes, so that choosing something else
     // on the page does not throw away a half-typed address.
     property <string> saved-custom-search: root.data.custom-search-url;
@@ -1304,7 +1309,7 @@ export component SettingsPage inherits Rectangle {
                         ToggleSwitch {
                             y: (parent.height - self.height) / 2;
                             checked: UpdateView.automatic;
-                            enabled: UpdateView.installed;
+                            enabled: UpdateView.installed && !UpdateView.versions-busy;
                             accessible-name: "Uppdatera automatiskt";
                             toggled(v) => { UpdateView.action("toggle"); }
                         }
@@ -1335,20 +1340,165 @@ export component SettingsPage inherits Rectangle {
 
                         SettingsButton {
                             label: "Sök efter uppdateringar";
-                            enabled: UpdateView.installed && !UpdateView.busy;
+                            enabled: UpdateView.installed && !UpdateView.busy && !UpdateView.versions-busy;
                             clicked => { UpdateView.action("check"); }
                         }
 
                         if UpdateView.available : SettingsButton {
                             label: "Ladda ner";
                             primary: true;
+                            enabled: !UpdateView.versions-busy;
                             clicked => { UpdateView.action("download"); }
                         }
 
                         if UpdateView.ready : SettingsButton {
                             label: "Starta om och uppdatera";
                             primary: true;
+                            enabled: !UpdateView.versions-busy;
                             clicked => { UpdateView.action("restart"); }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        alignment: stretch;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 3px;
+
+                            Text {
+                                text: "Annan version";
+                                color: Theme.text-primary;
+                                font-family: Theme.font-family;
+                                font-size: 13px;
+                                font-weight: 500;
+                            }
+
+                            Text {
+                                text: "Gå tillbaka till en äldre version, eller byt till en annan.";
+                                color: Theme.text-muted;
+                                font-family: Theme.font-family;
+                                font-size: 11.5px;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        SettingsButton {
+                            y: (parent.height - self.height) / 2;
+                            label: UpdateView.versions-open ? "Dölj versioner" : "Byt version";
+                            enabled: UpdateView.installed && !root.read-only
+                                && (UpdateView.versions-open || !UpdateView.busy);
+                            clicked => { UpdateView.action("versions"); }
+                        }
+                    }
+
+                    if UpdateView.versions-open && UpdateView.versions-message != "" : Text {
+                        text: UpdateView.versions-message;
+                        color: Theme.text-secondary;
+                        font-family: Theme.font-family;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+
+                    if UpdateView.versions-open : VerticalLayout {
+                        spacing: 6px;
+
+                        for row in UpdateView.versions : Rectangle {
+                            border-radius: 6px;
+                            background: Theme.bg-input;
+                            border-width: 1px;
+                            border-color: root.confirm-version == row.version ? Theme.accent : Theme.border-subtle;
+
+                            VerticalLayout {
+                                padding: 6px;
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                spacing: 8px;
+
+                                HorizontalLayout {
+                                    spacing: 12px;
+
+                                    Text {
+                                        width: 64px;
+                                        text: row.version;
+                                        color: Theme.text-primary;
+                                        font-family: Theme.font-family;
+                                        font-size: 12.5px;
+                                        vertical-alignment: center;
+                                    }
+
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: row.date;
+                                        color: Theme.text-muted;
+                                        font-family: Theme.font-family;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                    }
+
+                                    if row.installed : Text {
+                                        height: 26px;
+                                        text: "Installerad";
+                                        color: Theme.text-secondary;
+                                        font-family: Theme.font-family;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                    }
+
+                                    if !row.installed : SettingsButton {
+                                        height: 26px;
+                                        label: "Välj";
+                                        enabled: !UpdateView.versions-busy && !UpdateView.busy;
+                                        clicked => { root.confirm-version = row.version; }
+                                    }
+                                }
+
+                                if root.confirm-version == row.version : VerticalLayout {
+                                    spacing: 8px;
+                                    padding-right: 4px;
+                                    padding-bottom: 4px;
+
+                                    Text {
+                                        text: "Byt till version " + row.version + "? Webbläsaren startas om.";
+                                        color: Theme.text-primary;
+                                        font-family: Theme.font-family;
+                                        font-size: 12.5px;
+                                        wrap: word-wrap;
+                                    }
+
+                                    if row.older : Text {
+                                        text: "Inställningar och data som sparats av en nyare version kanske inte kan läsas av den äldre. Automatiska uppdateringar stängs av.";
+                                        color: Theme.text-secondary;
+                                        font-family: Theme.font-family;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: end;
+
+                                        SettingsButton {
+                                            label: "Avbryt";
+                                            clicked => { root.confirm-version = ""; }
+                                        }
+
+                                        SettingsButton {
+                                            label: "Byt och starta om";
+                                            primary: true;
+                                            enabled: !UpdateView.versions-busy && !UpdateView.busy;
+                                            clicked => {
+                                                root.confirm-version = "";
+                                                UpdateView.action("switch:" + row.version);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

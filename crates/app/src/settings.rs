@@ -656,6 +656,15 @@ impl SettingsWriter {
         }
     }
 
+    /// Writes at once, also after [`Self::shutdown`]: for the last change before exit.
+    pub fn write_now(&self, settings: &Settings) -> std::io::Result<()> {
+        if self.read_only {
+            return Err(std::io::Error::other("read only"));
+        }
+        self.flush();
+        write_atomic(&self.shared.path, &serde_json::to_vec_pretty(&settings.to_json_value())?)
+    }
+
     pub fn flush(&self) {
         if self.read_only {
             return;

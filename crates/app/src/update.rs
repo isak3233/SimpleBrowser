@@ -18,6 +18,9 @@ use url::Url;
 
 const REPO: &str = "https://github.com/isak3233/SimpleBrowser";
 const LATEST: &str = "https://api.github.com/repos/isak3233/SimpleBrowser/releases/latest";
+const RELEASES: &str =
+    "https://api.github.com/repos/isak3233/SimpleBrowser/releases?per_page=30";
+const TAGGED: &str = "https://api.github.com/repos/isak3233/SimpleBrowser/releases/tags/v";
 const ASSET: &str = "SimpleBrowser-Setup.exe";
 const LIMIT: u64 = 200 * 1024 * 1024;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -58,6 +61,8 @@ struct Release {
     draft: bool,
     prerelease: bool,
     assets: Vec<Asset>,
+    #[serde(default)]
+    published_at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -74,18 +79,25 @@ struct Download {
     hash: [u8; 32],
 }
 
+/// The version of a published, stable release.
+fn finished(release: &Release) -> Option<String> {
+    let tag = release.tag_name.strip_prefix('v')?;
+    (!release.draft && !release.prerelease && version(tag).is_some()).then(|| tag.to_owned())
+}
+
 /// The release to move to, or `None` if it is not a newer, finished one.
 fn metadata(body: &[u8]) -> io::Result<Option<Download>> {
     let release: Release = serde_json::from_slice(body)
         .map_err(|_| failure("GitHub lämnade ett svar som inte går att läsa."))?;
-    let Some(tag) = release.tag_name.strip_prefix('v') else {
-        return Ok(None);
-    };
-    if release.draft || release.prerelease || version(tag) <= version(VERSION) {
-        return Ok(None);
+    match finished(&release) {
+        Some(tag) if version(&tag) > version(VERSION) => verified(tag, release.assets).map(Some),
+        _ => Ok(None),
     }
-    let asset = release
-        .assets
+}
+
+/// What every download needs: the setup file, a sane size and a SHA-256 digest.
+fn verified(tag: String, assets: Vec<Asset>) -> io::Result<Download> {
+    let asset = assets
         .into_iter()
         .find(|a| a.name == ASSET)
         .ok_or_else(|| failure("Installationsfilen saknas i utgåvan."))?;
@@ -102,11 +114,54 @@ fn metadata(body: &[u8]) -> io::Result<Option<Download>> {
     for (i, b) in hash.iter_mut().enumerate() {
         *b = u8::from_str_radix(&digest[i * 2..i * 2 + 2], 16).map_err(io::Error::other)?;
     }
-    Ok(Some(Download {
-        version: tag.into(),
+    Ok(Download {
+        version: tag,
         size: asset.size,
         hash,
-    }))
+    })
+}
+
+/// A release the user can choose on the settings page.
+#[derive(Debug, PartialEq)]
+pub struct Listed {
+    pub version: String,
+    /// `YYYY-MM-DD`, empty if GitHub gave none.
+    pub date: String,
+}
+
+/// The releases that pass the same checks as an update, newest version first.
+fn listing(body: &[u8]) -> io::Result<Vec<Listed>> {
+    let releases: Vec<serde_json::Value> = serde_json::from_slice(body)
+        .map_err(|_| failure("GitHub lämnade ett svar som inte går att läsa."))?;
+    let mut listed: Vec<Listed> = releases
+        .into_iter()
+        .filter_map(|value| {
+            let release: Release = serde_json::from_value(value).ok()?;
+            let tag = finished(&release)?;
+            let date = release
+                .published_at
+                .as_deref()
+                .and_then(|d| d.get(..10))
+                .unwrap_or_default()
+                .to_owned();
+            let download = verified(tag, release.assets).ok()?;
+            Some(Listed {
+                version: download.version,
+                date,
+            })
+        })
+        .collect();
+    listed.sort_by_key(|l| std::cmp::Reverse(version(&l.version)));
+    Ok(listed)
+}
+
+fn read_body(response: Response, limit: u64) -> io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    response.body.take(limit + 1).read_to_end(&mut body)?;
+    if body.len() as u64 > limit {
+        return Err(failure("Utgåvans information är för stor."));
+    }
+    Ok(body)
 }
 
 struct Response {
@@ -211,6 +266,18 @@ impl Download {
         dir.join(format!("v{}-setup.exe", self.version))
     }
 
+    /// Downloads from the fixed address; the file appears only if size and hash are right.
+    fn fetch_into(&self, http: &impl Http, dir: &Path) -> io::Result<()> {
+        let response = fetch(
+            http,
+            &format!("{REPO}/releases/download/v{}/{ASSET}", self.version),
+        )?;
+        if response.status != 200 {
+            return Err(failure("Kunde inte hämta installationsfilen."));
+        }
+        self.save(dir, response.body)
+    }
+
     /// Checks the file and returns it open, so that nobody can change or replace it meanwhile.
     fn verify(&self, path: &Path) -> io::Result<File> {
         // FILE_SHARE_READ only: no writing, renaming or deleting while the handle lives.
@@ -305,6 +372,19 @@ enum Outcome {
     /// The setup program is still at work.
     Pending,
     Failed(String),
+    /// A chosen older version did not get installed.
+    DowngradeFailed { version: String, restore_auto: bool },
+}
+
+/// Written beside `attempt` for a deliberate downgrade: the version that was left and whether
+/// automatic updates were on. Older versions ignore it.
+const DOWNGRADE: &str = "downgrade";
+
+fn read_downgrade(dir: &Path) -> Option<(String, bool)> {
+    let text = fs::read_to_string(dir.join(DOWNGRADE)).ok()?;
+    let (from, auto) = text.split_once('\n')?;
+    version(from)?;
+    Some((from.into(), auto == "1"))
 }
 
 /// What became of the last install started from here. A failure is returned once and the
@@ -316,14 +396,21 @@ fn settle(dir: &Path) -> Outcome {
     }
     let attempt = dir.join("attempt");
     let Some(tried) = read_version(&attempt) else {
+        // An older version has settled the attempt that this belonged to.
+        let _ = fs::remove_file(dir.join(DOWNGRADE));
         return Outcome::Settled;
     };
+    let downgrade = read_downgrade(dir).filter(|(from, _)| version(from) > version(&tried));
     // Written by the setup program when it is done (see crates/setup/src/main.rs).
     let result = dir.join(format!("v{tried}-setup.result"));
     let code = fs::read_to_string(&result)
         .ok()
         .and_then(|s| s.trim().parse::<i32>().ok());
-    let installed = version(&tried) <= version(VERSION);
+    // Going down, "not newer than this one" says nothing: we must no longer be the one we left.
+    let installed = match &downgrade {
+        Some((from, _)) => from != VERSION,
+        None => version(&tried) <= version(VERSION),
+    };
     // The browser was opened again before the setup was done: try again at the next close.
     let postponed = matches!(
         code,
@@ -333,11 +420,22 @@ fn settle(dir: &Path) -> Outcome {
         if code.is_none() && !running_from(dir).is_empty() {
             return Outcome::Pending;
         }
-        let _ = fs::write(&failed, &tried);
+        if downgrade.is_none() {
+            let _ = fs::write(&failed, &tried);
+        }
     }
     let _ = fs::remove_file(attempt);
     let _ = fs::remove_file(result);
-    if installed || postponed {
+    let _ = fs::remove_file(dir.join(DOWNGRADE));
+    if let Some((_, restore_auto)) = downgrade
+        && !installed
+    {
+        // Also when postponed: a chosen version is not tried again by itself.
+        Outcome::DowngradeFailed {
+            version: tried,
+            restore_auto,
+        }
+    } else if installed || postponed {
         Outcome::Settled
     } else {
         Outcome::Failed(tried)
@@ -365,6 +463,17 @@ fn launch(dir: &Path, install: &Path, asset: &Download, relaunch: bool) -> io::R
     }
     setup.spawn()?;
     Ok(())
+}
+
+/// What concerns the version list, apart from the state of the normal update.
+pub enum VersionEvent {
+    List(Vec<Listed>),
+    Busy(String),
+    Failed(String),
+    /// The chosen version is verified: restart to install it.
+    Ready,
+    /// A downgrade failed: turn automatic updates on again.
+    RestoreAuto,
 }
 
 #[derive(Clone)]
@@ -407,10 +516,40 @@ pub fn show_status(ui: &crate::MainWindow, status: &Status) -> Option<String> {
     }
 }
 
+/// Puts the fetched versions in an open list.
+pub fn show_versions(view: &crate::UpdateView, list: &[Listed]) {
+    let rows: Vec<crate::VersionRow> = list
+        .iter()
+        .map(|l| crate::VersionRow {
+            version: l.version.as_str().into(),
+            date: l.date.as_str().into(),
+            installed: l.version == VERSION,
+            older: version(&l.version) < version(VERSION),
+        })
+        .collect();
+    view.set_versions_message(if rows.is_empty() {
+        "Det finns inga versioner att välja mellan.".into()
+    } else {
+        Default::default()
+    });
+    view.set_versions(slint::ModelRc::new(slint::VecModel::from(rows)));
+    view.set_versions_busy(false);
+}
+
+/// Closes the list and frees it.
+pub fn close_versions(view: &crate::UpdateView) {
+    view.set_versions_open(false);
+    view.set_versions_busy(false);
+    view.set_versions_message(Default::default());
+    view.set_versions(Default::default());
+}
+
 enum Action {
     Check,
     Download,
     Auto(bool),
+    List,
+    Switch(String),
 }
 
 #[derive(Clone)]
@@ -423,7 +562,10 @@ struct Ready {
 pub struct Updater {
     actions: mpsc::Sender<Action>,
     pub events: mpsc::Receiver<Status>,
+    pub versions: mpsc::Receiver<VersionEvent>,
     ready: Arc<Mutex<Option<Ready>>>,
+    /// The version chosen by the user, to be installed by the next restart.
+    switch: Arc<Mutex<Option<Download>>>,
     dir: PathBuf,
     install: PathBuf,
 }
@@ -432,11 +574,14 @@ impl Updater {
     pub fn new(data: &Path, disabled: bool, auto: bool) -> Self {
         let (actions, inbox) = mpsc::channel();
         let (events, receiver) = mpsc::channel();
+        let (version_events, versions) = mpsc::channel();
         let exe = std::env::current_exe().unwrap_or_default();
         let updater = Self {
             actions,
             events: receiver,
+            versions,
             ready: Default::default(),
+            switch: Default::default(),
             dir: data.join("updates"),
             install: exe.parent().unwrap_or(Path::new("")).into(),
         };
@@ -448,7 +593,9 @@ impl Updater {
             ));
             return updater;
         }
-        let worker = Worker::new(updater.dir.clone(), updater.ready.clone(), events, auto);
+        let mut worker = Worker::new(updater.dir.clone(), updater.ready.clone(), events, auto);
+        worker.switch = updater.switch.clone();
+        worker.versions = version_events;
         std::thread::spawn(move || worker.run(&agent(), &inbox));
         updater
     }
@@ -465,6 +612,21 @@ impl Updater {
         let _ = self.actions.send(Action::Download);
     }
 
+    /// Fetches the releases that can be chosen.
+    pub fn list_versions(&self) {
+        let _ = self.actions.send(Action::List);
+    }
+
+    /// Downloads and verifies a chosen release; `VersionEvent::Ready` follows.
+    pub fn switch_to(&self, version: &str) {
+        let _ = self.actions.send(Action::Switch(version.into()));
+    }
+
+    /// The restart that would have installed the chosen version is off.
+    pub fn cancel_switch(&self) {
+        *self.switch.lock().unwrap() = None;
+    }
+
     /// Why nothing can be installed right now.
     pub fn blocker(&self) -> Option<&'static str> {
         (!running_from(&self.install).is_empty()).then_some(
@@ -473,15 +635,24 @@ impl Updater {
     }
 
     /// Call when everything else is closed and saved, right before the process ends.
-    pub fn install(&self, relaunch: bool, auto: bool) -> io::Result<()> {
+    /// `set_auto` saves the automatic update setting at once.
+    pub fn install(
+        &self,
+        relaunch: bool,
+        auto: bool,
+        set_auto: impl Fn(bool) -> io::Result<()>,
+    ) -> io::Result<()> {
         // Held while starting, so that the worker does not judge an attempt half made.
         let ready = self.ready.lock().unwrap();
-        let result = match ready.as_ref() {
-            Some(ready)
-                if (relaunch || auto || ready.requested)
-                    && self.blocker().is_none()
-                    && running_from(&self.dir).is_empty() =>
-            {
+        // A chosen version is only installed by the restart it asked for.
+        let chosen = self.switch.lock().unwrap().take().filter(|_| relaunch);
+        let free = self.blocker().is_none() && running_from(&self.dir).is_empty();
+        let result = match (chosen, ready.as_ref()) {
+            (Some(asset), _) if free => self
+                .launch_chosen(&asset, auto, set_auto)
+                .map(|()| true),
+            (None, Some(ready)) if (relaunch || auto || ready.requested) && free => {
+                let _ = fs::remove_file(self.dir.join(DOWNGRADE));
                 launch(&self.dir, &self.install, &ready.asset, relaunch).map(|()| true)
             }
             _ => Ok(false),
@@ -496,6 +667,31 @@ impl Updater {
         }
         result.map(drop)
     }
+
+    /// Going to an older version turns automatic updates off first, so that it stays.
+    fn launch_chosen(
+        &self,
+        asset: &Download,
+        auto: bool,
+        set_auto: impl Fn(bool) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let marker = self.dir.join(DOWNGRADE);
+        let _ = fs::remove_file(&marker);
+        if version(&asset.version) > version(VERSION) {
+            return launch(&self.dir, &self.install, asset, true);
+        }
+        fs::write(&marker, format!("{VERSION}\n{}", u8::from(auto)))?;
+        let off = if auto { set_auto(false) } else { Ok(()) };
+        let result = off.and_then(|()| launch(&self.dir, &self.install, asset, true));
+        if result.is_err() {
+            // So that the next start says what happened.
+            let _ = fs::write(self.dir.join("attempt"), &asset.version);
+            if auto {
+                let _ = set_auto(true);
+            }
+        }
+        result
+    }
 }
 
 struct Worker {
@@ -507,6 +703,8 @@ struct Worker {
     /// Held so that only one running browser handles the folder.
     lock: Option<File>,
     pending: bool,
+    switch: Arc<Mutex<Option<Download>>>,
+    versions: mpsc::Sender<VersionEvent>,
 }
 
 impl Worker {
@@ -524,6 +722,8 @@ impl Worker {
             offered: None,
             lock: None,
             pending: false,
+            switch: Default::default(),
+            versions: mpsc::channel().0,
         }
     }
 
@@ -550,6 +750,25 @@ impl Worker {
     /// `None` is the timer.
     fn handle(&mut self, http: &impl Http, action: Option<Action>) {
         self.pending = false;
+        match &action {
+            Some(Action::List) => {
+                let event = match self.fetch_list(http) {
+                    Ok(list) => VersionEvent::List(list),
+                    Err(e) => VersionEvent::Failed(format!("Kunde inte hämta versionerna. {e}")),
+                };
+                let _ = self.versions.send(event);
+                return;
+            }
+            Some(Action::Switch(to)) => {
+                let event = match self.prepare_switch(http, to) {
+                    Ok(()) => VersionEvent::Ready,
+                    Err(e) => VersionEvent::Failed(format!("Kunde inte byta version. {e}")),
+                };
+                let _ = self.versions.send(event);
+                return;
+            }
+            _ => {}
+        }
         if let Some(Action::Auto(on)) = action {
             self.auto = on;
             if !on {
@@ -570,13 +789,72 @@ impl Worker {
             Some(Action::Check) => self.check(http, true),
             _ if self.auto => self.check(http, false),
             _ => {
-                clean(&self.dir, None, |v| Some(v) <= version(VERSION));
+                // Also without automatic updates: an install may still be waiting for an answer.
+                self.settle();
+                self.sweep(None, |v| Some(v) <= version(VERSION));
                 Ok(())
             }
         };
         if let Err(e) = result {
             self.report(&e, manual);
         }
+    }
+
+    fn fetch_list(&self, http: &impl Http) -> io::Result<Vec<Listed>> {
+        let response = fetch(http, RELEASES)?;
+        match response.status {
+            200 => listing(&read_body(response, 4 * 1024 * 1024)?),
+            404 => Ok(Vec::new()),
+            status => Err(failure(format!("GitHub svarade med HTTP {status}."))),
+        }
+    }
+
+    /// Looks the release up again, checks it like an update and fetches its setup file.
+    fn prepare_switch(&mut self, http: &impl Http, to: &str) -> io::Result<()> {
+        *self.switch.lock().unwrap() = None;
+        if version(to).is_none() || to == VERSION {
+            return Err(failure("Versionen går inte att välja."));
+        }
+        if !self.acquire() {
+            return Err(failure(
+                "En annan SimpleBrowser sköter uppdateringen just nu.",
+            ));
+        }
+        if !self.settle() {
+            return Err(failure("En uppdatering installeras."));
+        }
+        let _ = self
+            .versions
+            .send(VersionEvent::Busy(format!("Laddar ner version {to}…")));
+        let response = fetch(http, &format!("{TAGGED}{to}"))?;
+        let unavailable = || failure("Versionen finns inte längre.");
+        match response.status {
+            200 => {}
+            404 => return Err(unavailable()),
+            status => return Err(failure(format!("GitHub svarade med HTTP {status}."))),
+        }
+        let release: Release = serde_json::from_slice(&read_body(response, 1024 * 1024)?)
+            .map_err(|_| failure("GitHub lämnade ett svar som inte går att läsa."))?;
+        if finished(&release).as_deref() != Some(to) {
+            return Err(unavailable());
+        }
+        let asset = verified(to.into(), release.assets)?;
+        let path = asset.path(&self.dir);
+        if asset.verify(&path).is_err() {
+            if path.exists() {
+                fs::remove_file(&path)?;
+            }
+            asset.fetch_into(http, &self.dir)?;
+        }
+        *self.switch.lock().unwrap() = Some(asset);
+        Ok(())
+    }
+
+    /// `clean`, but never the version the user has just chosen.
+    fn sweep(&self, keep: Option<&Path>, unwanted: impl Fn([u64; 3]) -> bool) {
+        let chosen = self.switch.lock().unwrap();
+        let chosen = chosen.as_ref().and_then(|a| version(&a.version));
+        clean(&self.dir, keep, |v| Some(v) != chosen && unwanted(v));
     }
 
     fn acquire(&mut self) -> bool {
@@ -621,6 +899,20 @@ impl Worker {
                 )));
                 true
             }
+            Outcome::DowngradeFailed {
+                version,
+                restore_auto,
+            } => {
+                let mut message = format!(
+                    "Version {version} kunde inte installeras. Den tidigare versionen används."
+                );
+                if restore_auto {
+                    message.push_str(" Automatiska uppdateringar är på igen.");
+                    let _ = self.versions.send(VersionEvent::RestoreAuto);
+                }
+                self.send(Status::InstallFailed(message));
+                true
+            }
         }
     }
 
@@ -660,12 +952,7 @@ impl Worker {
             // No release has been published yet.
             404 => None,
             200 => {
-                let mut body = Vec::new();
-                response.body.take(1024 * 1024 + 1).read_to_end(&mut body)?;
-                if body.len() > 1024 * 1024 {
-                    return Err(failure("Utgåvans information är för stor."));
-                }
-                metadata(&body)?
+                metadata(&read_body(response, 1024 * 1024)?)?
             }
             status => return Err(failure(format!("GitHub svarade med HTTP {status}."))),
         };
@@ -693,7 +980,7 @@ impl Worker {
         }
         // Superseded.
         *self.ready.lock().unwrap() = None;
-        clean(&self.dir, None, |_| true);
+        self.sweep(None, |_| true);
         self.send(Status::Available(format!(
             "Version {} finns att ladda ner.",
             asset.version
@@ -704,7 +991,7 @@ impl Worker {
     fn discard(&mut self) {
         self.offered = None;
         *self.ready.lock().unwrap() = None;
-        clean(&self.dir, None, |_| true);
+        self.sweep(None, |_| true);
     }
 
     /// Makes the offered release ready, fetching it unless it is already here. An older ready
@@ -722,14 +1009,7 @@ impl Worker {
                 "Laddar ner version {}…",
                 asset.version
             )));
-            let response = fetch(
-                http,
-                &format!("{REPO}/releases/download/v{}/{ASSET}", asset.version),
-            )?;
-            if response.status != 200 {
-                return Err(failure("Kunde inte hämta installationsfilen."));
-            }
-            asset.save(&self.dir, response.body)?;
+            asset.fetch_into(http, &self.dir)?;
         }
         let version = asset.version.clone();
         {
@@ -737,7 +1017,7 @@ impl Worker {
             let requested = requested || ready.as_ref().is_some_and(|r| r.requested);
             *ready = Some(Ready { asset, requested });
         }
-        clean(&self.dir, Some(&path), |_| true);
+        self.sweep(Some(&path), |_| true);
         self.send(Status::Ready(format!(
             "Version {version} är klar att installeras"
         )));
@@ -1201,21 +1481,219 @@ mod tests {
         let asset = parse(&release()).unwrap().unwrap();
         asset.save(&dir.0, &b"abc"[..]).unwrap();
         let (actions, _inbox) = mpsc::channel();
-        let (_events, events) = mpsc::channel();
-        let updater = Updater {
-            actions,
-            events,
-            ready: Arc::new(Mutex::new(Some(Ready {
-                asset,
-                requested: false,
-            }))),
-            dir: dir.0.clone(),
-            install: dir.0.join("app"),
-        };
-        updater.install(false, false).unwrap();
+        let updater = updater(&dir.0, actions);
+        *updater.ready.lock().unwrap() = Some(Ready {
+            asset,
+            requested: false,
+        });
+        let keep = |_| panic!("the setting is left alone");
+        updater.install(false, false, keep).unwrap();
         assert!(!dir.0.join("attempt").exists());
         // Not a program, so starting it fails; that it was tried is what counts here.
-        assert!(updater.install(false, true).is_err());
+        assert!(updater.install(false, true, keep).is_err());
         assert!(dir.0.join("attempt").exists());
+    }
+
+    fn updater(dir: &Path, actions: mpsc::Sender<Action>) -> Updater {
+        Updater {
+            actions,
+            events: mpsc::channel().1,
+            versions: mpsc::channel().1,
+            ready: Default::default(),
+            switch: Default::default(),
+            dir: dir.into(),
+            install: dir.join("app"),
+        }
+    }
+
+    const OLD: &str = "0.0.2";
+
+    /// A GitHub where every tag asked for has a setup file with the given content.
+    fn tagged(content: &'static [u8]) -> Fake<impl Fn(&str) -> io::Result<Response> + use<>> {
+        fake(move |url| match url.strip_prefix(TAGGED) {
+            Some(tag) => reply(200, release_of(&format!("v{tag}"), content).to_string()),
+            None => reply(200, content),
+        })
+    }
+
+    fn switching(dir: &Path) -> (Worker, mpsc::Receiver<VersionEvent>) {
+        let (mut worker, _events) = worker(dir, true);
+        let (versions, receiver) = mpsc::channel();
+        worker.versions = versions;
+        (worker, receiver)
+    }
+
+    fn chosen(worker: &Worker) -> Option<String> {
+        worker.switch.lock().unwrap().as_ref().map(|a| a.version.clone())
+    }
+
+    #[test]
+    fn lists_only_releases_that_could_be_installed() {
+        let mut dated = release_of("v0.3.0", b"abc");
+        dated["published_at"] = json!("2026-10-02T12:00:00Z");
+        let mut draft = release_of("v0.5.0", b"abc");
+        draft["draft"] = json!(true);
+        let mut pre = release_of("v0.6.0", b"abc");
+        pre["prerelease"] = json!(true);
+        let mut no_asset = release_of("v0.7.0", b"abc");
+        no_asset["assets"] = json!([]);
+        let mut no_digest = release_of("v0.8.0", b"abc");
+        no_digest["assets"][0]["digest"] = Value::Null;
+        let mut huge = release_of("v0.9.0", b"abc");
+        huge["assets"][0]["size"] = json!(LIMIT + 1);
+        let body = json!([
+            release_of("v0.2.0", b"abc"),
+            dated,
+            draft,
+            pre,
+            no_asset,
+            no_digest,
+            huge,
+            release_of("nightly", b"abc"),
+            {"unexpected": true},
+            release_of("v0.10.0", b"abc"),
+        ])
+        .to_string();
+        let list = listing(body.as_bytes()).unwrap();
+        let versions: Vec<&str> = list.iter().map(|l| l.version.as_str()).collect();
+        assert_eq!(versions, ["0.10.0", "0.3.0", "0.2.0"]);
+        assert_eq!(list[1].date, "2026-10-02");
+        assert!(listing(b"<html>").is_err());
+
+        let dir = Temp::new();
+        let (mut worker, events) = switching(&dir.0);
+        let http = fake(move |_| reply(200, body.clone()));
+        worker.handle(&http, Some(Action::List));
+        assert_eq!(*http.asked.borrow(), [RELEASES]);
+        assert!(matches!(events.try_recv(), Ok(VersionEvent::List(l)) if l.len() == 3));
+        worker.handle(&fake(|_| reply(403, "")), Some(Action::List));
+        assert!(matches!(events.try_recv(), Ok(VersionEvent::Failed(m)) if m.contains("senare")));
+    }
+
+    #[test]
+    fn a_chosen_older_version_is_downloaded_verified_and_kept() {
+        let dir = Temp::new();
+        let (mut worker, events) = switching(&dir.0);
+        let http = tagged(b"abc");
+        worker.handle(&http, Some(Action::Switch(OLD.into())));
+        assert_eq!(
+            *http.asked.borrow(),
+            [
+                format!("{TAGGED}{OLD}"),
+                format!("{REPO}/releases/download/v{OLD}/{ASSET}")
+            ]
+        );
+        assert!(matches!(events.try_iter().last(), Some(VersionEvent::Ready)));
+        assert_eq!(chosen(&worker), Some(OLD.into()));
+        // The cleaning of old downloads spares it.
+        worker.auto = false;
+        worker.handle(&http, None);
+        assert_eq!(files(&dir.0), [format!("v{OLD}-setup.exe")]);
+        // Once it is no longer chosen it is a leftover like any other: removed, never ready.
+        *worker.switch.lock().unwrap() = None;
+        worker.handle(&http, None);
+        assert!(files(&dir.0).is_empty());
+        assert_eq!(ready(&worker), None);
+    }
+
+    #[test]
+    fn a_chosen_version_with_the_wrong_hash_is_rejected() {
+        let dir = Temp::new();
+        let (mut worker, events) = switching(&dir.0);
+        let latest = release_of(&format!("v{OLD}"), b"abc").to_string();
+        let http = fake(move |url| match url.starts_with(TAGGED) {
+            true => reply(200, latest.clone()),
+            false => reply(200, "xyz"),
+        });
+        worker.handle(&http, Some(Action::Switch(OLD.into())));
+        assert!(matches!(
+            events.try_iter().last(),
+            Some(VersionEvent::Failed(m)) if m.contains("kontrollsumma")
+        ));
+        assert_eq!(chosen(&worker), None);
+        assert!(files(&dir.0).is_empty());
+    }
+
+    #[test]
+    fn the_automatic_path_never_goes_down() {
+        let dir = Temp::new();
+        let (mut worker, _events) = worker(&dir.0, true);
+        // A leftover from a downgrade that never happened.
+        fs::write(dir.0.join(format!("v{OLD}-setup.exe")), "abc").unwrap();
+        let http = github(&format!("v{OLD}"), b"abc");
+        worker.handle(&http, None);
+        worker.handle(&http, Some(Action::Check));
+        worker.handle(&http, Some(Action::Download));
+        assert_eq!(ready(&worker), None);
+        assert!(files(&dir.0).is_empty());
+        assert!(http.asked.borrow().iter().all(|u| u == LATEST));
+    }
+
+    /// The setting as it was saved, call by call.
+    fn choose_and_install(dir: &Path, content: &[u8], auto: bool) -> (io::Result<()>, Vec<bool>) {
+        let asset = verified(
+            OLD.into(),
+            vec![Asset {
+                name: ASSET.into(),
+                size: content.len() as u64,
+                digest: Some(format!(
+                    "sha256:{}",
+                    sb_setup::payload::hex(&Sha256::digest(content))
+                )),
+            }],
+        )
+        .unwrap();
+        asset.save(dir, content).unwrap();
+        let updater = updater(dir, mpsc::channel().0);
+        *updater.switch.lock().unwrap() = Some(asset);
+        let saved = RefCell::new(Vec::new());
+        let result = updater.install(true, auto, |on| {
+            saved.borrow_mut().push(on);
+            Ok(())
+        });
+        (result, saved.into_inner())
+    }
+
+    #[test]
+    fn automatic_updates_are_off_after_a_downgrade_and_on_again_if_it_fails() {
+        // Starting it fails. `install` also tries to relaunch, which fails here too.
+        let dir = Temp::new();
+        let (result, saved) = choose_and_install(&dir.0, b"abc", true);
+        assert!(result.is_err());
+        assert_eq!(saved, [false, true]);
+
+        // It starts, so the setting stays off.
+        let dir = Temp::new();
+        let (_, saved) = choose_and_install(&dir.0, &program(), true);
+        assert_eq!(saved, [false]);
+        assert_eq!(read_version(&dir.0.join("attempt")), Some(OLD.into()));
+        // Started again, still as the newer version: the setup program did not do it.
+        for code in ["1", "7", "0"] {
+            fs::write(dir.0.join("attempt"), OLD).unwrap();
+            fs::write(dir.0.join(DOWNGRADE), format!("{VERSION}\n1")).unwrap();
+            fs::write(dir.0.join(format!("v{OLD}-setup.result")), code).unwrap();
+            let (mut worker, versions) = switching(&dir.0);
+            // The stand-in may still be running.
+            while !running_from(&dir.0).is_empty() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert!(worker.acquire());
+            assert!(matches!(versions.try_recv(), Ok(VersionEvent::RestoreAuto)));
+            assert!(!dir.0.join("failed").exists() && !dir.0.join(DOWNGRADE).exists());
+        }
+    }
+
+    #[test]
+    fn a_downgrade_that_worked_leaves_nothing_behind() {
+        let dir = Temp::new();
+        // The running version is the one that was asked for.
+        fs::write(dir.0.join("attempt"), VERSION).unwrap();
+        fs::write(dir.0.join(DOWNGRADE), "999.0.0\n1").unwrap();
+        assert_eq!(settle(&dir.0), Outcome::Settled);
+        assert!(files(&dir.0).is_empty());
+        // The older version has settled the attempt itself and left the marker.
+        fs::write(dir.0.join(DOWNGRADE), "999.0.0\n1").unwrap();
+        assert_eq!(settle(&dir.0), Outcome::Settled);
+        assert!(files(&dir.0).is_empty());
     }
 }

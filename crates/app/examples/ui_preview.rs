@@ -110,6 +110,7 @@ impl PreviewConfig {
                 "new-tab" | "newtab" => Some(PageKind::NewTab),
                 "video" => Some(PageKind::Video),
                 "error" => Some(PageKind::Error),
+                "settings" => Some(PageKind::Settings),
                 _ => None,
             });
 
@@ -374,6 +375,38 @@ fn refresh_tab_model(model: &Rc<VecModel<TabInfo>>, tabs: &[MockTabState]) {
     model.set_vec(items);
 }
 
+/// The settings page with an open version list, all made up.
+fn fill_settings_page(ui: &MainWindow, light: bool) {
+    ui.global::<Theme>().set_light(light);
+    ui.set_settings_data(SettingsData {
+        search_engine: "google".into(),
+        app_version: "0.4.1".into(),
+        light_theme: light,
+        ..Default::default()
+    });
+    let view = ui.global::<UpdateView>();
+    view.set_installed(true);
+    view.set_automatic(true);
+    view.set_status("Du har den senaste versionen".into());
+    view.set_versions_open(true);
+    let rows: Vec<VersionRow> = [
+        ("0.4.1", "2026-12-20"),
+        ("0.4.0", "2026-12-02"),
+        ("0.3.3", "2026-11-14"),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, (version, date))| VersionRow {
+        version: (*version).into(),
+        date: (*date).into(),
+        installed: i == 0,
+        older: i > 0,
+    })
+    .collect();
+    view.set_versions(Rc::new(VecModel::from(rows)).into());
+    view.on_action(|action| println!("update action: {action}"));
+}
+
 fn main() {
     let cfg = PreviewConfig::from_env();
     let init_pos = cfg.window_pos;
@@ -436,6 +469,10 @@ fn main() {
 
     if cfg.max_hover {
         ui.set_max_button_hovered(true);
+    }
+
+    if cfg.page_override == Some(PageKind::Settings) {
+        fill_settings_page(&ui, env_flag("SIMPLEBROWSER_PREVIEW_LIGHT"));
     }
 
     let hwnd_cell: Rc<Cell<Option<isize>>> = Rc::new(Cell::new(None));

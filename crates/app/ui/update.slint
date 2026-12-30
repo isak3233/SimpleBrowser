@@ -1,6 +1,13 @@
 // Updates: the state shown in the settings page, and a one-line notice below the toolbar.
 import { Theme } from "theme.slint";
 
+export struct VersionRow {
+    version: string,
+    date: string,
+    installed: bool,
+    older: bool,
+}
+
 export global UpdateView {
     in property <bool> automatic;
     // False in development builds and portable copies.
@@ -10,6 +17,11 @@ export global UpdateView {
     in property <bool> ready;
     in property <string> status;
     in property <string> notice;
+    // The list of released versions; empty while it is closed.
+    in-out property <bool> versions-open;
+    in-out property <bool> versions-busy;
+    in-out property <string> versions-message;
+    in-out property <[VersionRow]> versions;
     callback action(string);
 }
 
