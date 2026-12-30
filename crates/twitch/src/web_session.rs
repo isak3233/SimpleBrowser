@@ -410,7 +410,11 @@ impl TwitchClient {
             if edges.is_none_or(Vec::is_empty)
                 && let Some(error) = gql_failure(&resp.errors)
             {
-                return Err(error.into());
+                // Without an integrity token Twitch refuses these lists with only this.
+                let refused = integrity.is_none()
+                    && user.is_some_and(Value::is_object)
+                    && matches!(&error, TwitchError::Protocol(m) if m.ends_with("service error"));
+                return Err(if refused { WebError::IntegrityRequired } else { error.into() });
             }
             let Some(edges) = edges else {
                 if user.is_some_and(Value::is_null) {

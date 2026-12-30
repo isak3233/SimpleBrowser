@@ -1735,7 +1735,7 @@ fn a_failed_follow_list_is_an_error_not_an_empty_list() {
             "data": {"currentUser": {
                 "follows": {"edges": []}, "followedLiveUsers": {"edges": []}
             }},
-            "errors": [{"message": "service error"}]
+            "errors": [{"message": "service timeout"}]
         }),
     ];
     for body in cases {
@@ -1771,6 +1771,24 @@ fn an_error_about_one_channel_keeps_the_rest_of_the_list() {
         )
     });
     assert_eq!(client.web_follows().unwrap().len(), 1);
+}
+
+#[test]
+fn a_service_error_without_integrity_asks_for_a_token() {
+    let (_server, client, _) = web_setup(|_| {
+        MockResponse::json(
+            200,
+            json!({
+                "data": {"currentUser": {"follows": null, "followedLiveUsers": null}},
+                "errors": [{"message": "service error"}]
+            }),
+        )
+    });
+    assert_eq!(client.web_follows(), Err(WebError::IntegrityRequired));
+    assert_eq!(client.web_followed_live(), Err(WebError::IntegrityRequired));
+    // With a token it is an ordinary failure, not another renewal.
+    client.set_integrity(Some(integrity()));
+    assert!(matches!(client.web_follows(), Err(WebError::Twitch(_))));
 }
 
 #[test]

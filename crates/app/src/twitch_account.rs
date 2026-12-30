@@ -1928,11 +1928,13 @@ impl TwitchAccount {
         if !offline {
             i.followed_loaded = true;
             i.followed_error = message;
-        } else if message == MSG_INTEGRITY {
-            i.follows_error = MSG_FOLLOWS_FAILED.to_string();
         } else {
             i.next_follows = Some(Instant::now() + FOLLOWS_RETRY);
-            i.follows_error = message;
+            i.follows_error = if message == MSG_INTEGRITY {
+                MSG_FOLLOWS_FAILED.to_string()
+            } else {
+                message
+            };
         }
         i.version += 1;
     }
@@ -2140,6 +2142,7 @@ impl TwitchAccount {
                 i.version += 1;
             }
             if follows {
+                i.next_follows = Some(Instant::now() + FOLLOWS_RETRY);
                 i.follows_error = MSG_FOLLOWS_FAILED.to_string();
                 i.version += 1;
             }
