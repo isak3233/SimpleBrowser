@@ -703,19 +703,18 @@ impl HlsAdProxy {
             .and_then(|map| map.get(token).cloned());
         if let Some(state) = entry
             && let Ok(mut st) = state.lock()
+            && (st.main_url != main_url || st.quality_id != quality_id)
         {
-            if st.main_url != main_url || st.quality_id != quality_id {
-                st.quality_id = quality_id;
-                st.main_url = main_url;
-                st.in_break = false;
-                st.break_started = None;
-                st.main_clean_polls = 0;
-                st.opens_in_break = 0;
-                st.active_backup = None;
-                st.fallback_active = false;
-                st.last_main_poll = None;
-                st.stitcher = PlaylistStitcher::new();
-            }
+            st.quality_id = quality_id;
+            st.main_url = main_url;
+            st.in_break = false;
+            st.break_started = None;
+            st.main_clean_polls = 0;
+            st.opens_in_break = 0;
+            st.active_backup = None;
+            st.fallback_active = false;
+            st.last_main_poll = None;
+            st.stitcher = PlaylistStitcher::new();
         }
     }
 

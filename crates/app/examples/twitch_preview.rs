@@ -1461,6 +1461,7 @@ fn build_sidebar_channels() -> (Vec<SidebarChannel>, Vec<SidebarChannel>) {
         ("kaffelasse", "KaffeLasse", "Bara chatta", "1,9 tn", true),
         ("retroarkaden", "RetroArkaden", "", "", false),
     ];
+    let offline_names = ["Bergakungen", "Dalaspelar", "Granskogen", "Norrsken", "Skargarden"];
     let rec_entries: [(&str, &str, &str, &str, bool); 10] = [
         ("dota_norden", "DotaNorden", "Dota 2", "15,2 tn", true),
         ("fjordracing", "FjordRacing", "iRacing", "8,9 tn", true),
@@ -1489,6 +1490,13 @@ fn build_sidebar_channels() -> (Vec<SidebarChannel>, Vec<SidebarChannel>) {
             has_hype_train: i == 0,
             shared_count: if i == 1 { 1 } else { 0 },
         })
+        .chain(offline_names.iter().enumerate().map(|(i, name)| SidebarChannel {
+            login: name.to_lowercase().into(),
+            name: (*name).into(),
+            avatar: make_avatar_image(i + 2),
+            has_avatar: true,
+            ..Default::default()
+        }))
         .collect();
 
     let recommended = rec_entries
@@ -1603,6 +1611,17 @@ fn apply_shell(
         shell.set_followed(ModelRc::new(VecModel::from(assets.followed.clone())));
         shell.set_recommended(ModelRc::new(VecModel::from(assets.recommended.clone())));
     }
+    // The Following page's offline channels; the live fake data has one in its list too.
+    let offline: Vec<SidebarChannel> = assets
+        .followed
+        .iter()
+        .filter(|c| logged_in && !empty_shell && !c.live)
+        .cloned()
+        .collect();
+    shell.set_followed_total(if empty_shell { 0 } else { 40 });
+    let home = ui.global::<TwitchHome>();
+    home.set_offline_more(!offline.is_empty());
+    home.set_offline(ModelRc::new(VecModel::from(offline)));
     if logged_in {
         shell.set_user_name("SvenskTittare".into());
         shell.set_user_avatar(assets.user_avatar.clone());

@@ -242,6 +242,11 @@ impl TwitchController {
         }
     }
 
+    /// The token for another client of the same web session.
+    pub fn core_integrity(&self) -> Option<sb_twitch::Integrity> {
+        self.integrity.borrow().as_ref().and_then(CachedIntegrity::to_core)
+    }
+
     pub fn set_integrity(&self, integrity: CachedIntegrity) {
         if let Some(client) = self.client() {
             client.set_integrity(integrity.to_core());

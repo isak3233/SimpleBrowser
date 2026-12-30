@@ -1654,3 +1654,126 @@ fn base64_decode(input: &str) -> String {
     }
     String::from_utf8(out).unwrap()
 }
+
+fn follow_node(login: &str) -> Value {
+    json!({
+        "id": "1", "login": login, "displayName": login.to_uppercase(),
+        "profileImageURL": "https://static-cdn.jtvnw.net/a.png",
+        "stream": {"id": "2", "viewersCount": 5}
+    })
+}
+
+fn connection(field: &str, edges: Value, has_next: bool) -> MockResponse {
+    MockResponse::json(
+        200,
+        json!({"data": {"currentUser": {field: {
+            "edges": edges, "pageInfo": {"hasNextPage": has_next}
+        }}}}),
+    )
+}
+
+fn after(req: &MockRequest) -> Option<String> {
+    let body: Value = serde_json::from_str(&req.body).unwrap();
+    body["variables"]["after"].as_str().map(str::to_string)
+}
+
+#[test]
+fn follow_lists_are_paged_thirty_at_a_time() {
+    let (_server, client, seen) = web_setup(|req| {
+        let field = if req.body.contains("followedLiveUsers") {
+            "followedLiveUsers"
+        } else {
+            "follows"
+        };
+        match after(req).as_deref() {
+            None => connection(
+                field,
+                json!([{"cursor": "c1", "node": follow_node("alpha")}, null,
+                       {"cursor": "c2", "node": null}]),
+                true,
+            ),
+            Some("c2") => connection(
+                field,
+                json!([{"cursor": "c3", "node": follow_node("Alpha")},
+                       {"cursor": "c3", "node": follow_node("beta")}]),
+                false,
+            ),
+            other => panic!("unexpected cursor {other:?}"),
+        }
+    });
+    let follows = client.web_follows().unwrap();
+    let names: Vec<&str> = follows.iter().map(|f| f.login.as_str()).collect();
+    assert_eq!(names, ["alpha", "beta"]);
+    assert_eq!(client.web_followed_live().unwrap().len(), 2);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 4);
+    assert!(seen.iter().all(|r| r.body.contains("first: 30")));
+    assert_eq!(after(&seen[1]).as_deref(), Some("c2"));
+    assert_eq!(after(&seen[3]).as_deref(), Some("c2"));
+}
+
+#[test]
+fn a_repeated_or_missing_cursor_ends_the_paging() {
+    for edges in [json!([{"cursor": "same", "node": follow_node("a")}]), json!([])] {
+        let calls = edges.as_array().unwrap().len() + 1;
+        let (_server, client, seen) =
+            web_setup(move |_| connection("follows", edges.clone(), true));
+        assert!(client.web_follows().is_ok());
+        assert_eq!(seen.lock().unwrap().len(), calls);
+    }
+}
+
+#[test]
+fn a_failed_follow_list_is_an_error_not_an_empty_list() {
+    let cases = [
+        json!({"data": {"currentUser": {"follows": null, "followedLiveUsers": null}}}),
+        json!({"data": {"currentUser": {}}}),
+        json!({"data": {}}),
+        json!({"errors": [{"message": "service error"}]}),
+        json!({"data": {"currentUser": null}, "errors": [{"message": "service timeout"}]}),
+        json!({
+            "data": {"currentUser": {
+                "follows": {"edges": []}, "followedLiveUsers": {"edges": []}
+            }},
+            "errors": [{"message": "service error"}]
+        }),
+    ];
+    for body in cases {
+        let answer = body.clone();
+        let (_server, client, _) = web_setup(move |_| MockResponse::json(200, answer.clone()));
+        for failed in [client.web_follows().err(), client.web_followed_live().err()] {
+            assert!(matches!(failed, Some(WebError::Twitch(_))), "{body}: {failed:?}");
+        }
+    }
+
+    let (_server, client, _) =
+        web_setup(|_| MockResponse::json(200, json!({"data": {"currentUser": null}})));
+    assert_eq!(client.web_follows(), Err(WebError::AuthRejected));
+    assert_eq!(client.web_followed_live(), Err(WebError::AuthRejected));
+
+    let (_server, client, _) = web_setup(|_| connection("follows", json!([]), false));
+    assert_eq!(client.web_follows(), Ok(Vec::new()));
+}
+
+#[test]
+fn follow_lists_send_integrity_and_report_when_it_fails() {
+    let (_server, client, seen) = web_setup(|req| {
+        if req.header("client-integrity").is_some() {
+            connection("follows", json!([]), false)
+        } else {
+            MockResponse::json(
+                200,
+                json!({"errors": [{
+                    "message": "failed integrity check",
+                    "extensions": {"code": "IntegrityCheckFailed"}
+                }]}),
+            )
+        }
+    });
+    assert_eq!(client.web_follows(), Err(WebError::IntegrityRequired));
+    // The retry, with a renewed token.
+    client.set_integrity(Some(integrity()));
+    assert_eq!(client.web_follows(), Ok(Vec::new()));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[1].header("client-integrity"), Some("integritytoken"));
+}
