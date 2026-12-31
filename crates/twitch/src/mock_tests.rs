@@ -1664,9 +1664,11 @@ fn follow_node(login: &str) -> Value {
 }
 
 fn connection(field: &str, edges: Value, has_next: bool) -> MockResponse {
+    // `ChannelFollows` answers under `user`, the live query under `currentUser`.
+    let user = if field == "follows" { "user" } else { "currentUser" };
     MockResponse::json(
         200,
-        json!({"data": {"currentUser": {field: {
+        json!({"data": {user: {field: {
             "edges": edges, "pageInfo": {"hasNextPage": has_next}
         }}}}),
     )
@@ -1674,13 +1676,13 @@ fn connection(field: &str, edges: Value, has_next: bool) -> MockResponse {
 
 fn after(req: &MockRequest) -> Option<String> {
     let body: Value = serde_json::from_str(&req.body).unwrap();
-    body["variables"]["after"].as_str().map(str::to_string)
+    body["variables"]["cursor"].as_str().map(str::to_string)
 }
 
 #[test]
-fn follow_lists_are_paged_thirty_at_a_time() {
+fn follow_lists_are_paged_with_the_sites_queries() {
     let (_server, client, seen) = web_setup(|req| {
-        let field = if req.body.contains("followedLiveUsers") {
+        let field = if req.body.contains("FollowingLive_CurrentUser") {
             "followedLiveUsers"
         } else {
             "follows"
@@ -1707,7 +1709,7 @@ fn follow_lists_are_paged_thirty_at_a_time() {
     assert_eq!(client.web_followed_live().unwrap().len(), 2);
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 4);
-    assert!(seen.iter().all(|r| r.body.contains("first: 30")));
+    assert!(seen.iter().all(|r| r.body.contains("sha256Hash") && r.body.contains("\"limit\":100")));
     assert_eq!(after(&seen[1]).as_deref(), Some("c2"));
     assert_eq!(after(&seen[3]).as_deref(), Some("c2"));
 }
@@ -1725,17 +1727,18 @@ fn a_repeated_or_missing_cursor_ends_the_paging() {
 
 #[test]
 fn a_failed_follow_list_is_an_error_not_an_empty_list() {
+    let empty = json!({"edges": []});
     let cases = [
-        json!({"data": {"currentUser": {"follows": null, "followedLiveUsers": null}}}),
-        json!({"data": {"currentUser": {}}}),
+        json!({"data": {"user": {"follows": null}, "currentUser": {"followedLiveUsers": null}}}),
+        json!({"data": {"user": {}, "currentUser": {}}}),
         json!({"data": {}}),
         json!({"errors": [{"message": "service error"}]}),
-        json!({"data": {"currentUser": null}, "errors": [{"message": "service timeout"}]}),
+        json!({"data": {"user": null, "currentUser": null},
+               "errors": [{"message": "service timeout"}]}),
         json!({
-            "data": {"currentUser": {
-                "follows": {"edges": []}, "followedLiveUsers": {"edges": []}
-            }},
-            "errors": [{"message": "service timeout"}]
+            "data": {"user": {"follows": empty},
+                     "currentUser": {"followedLiveUsers": empty}},
+            "errors": [{"message": "service error"}]
         }),
     ];
     for body in cases {
@@ -1747,7 +1750,7 @@ fn a_failed_follow_list_is_an_error_not_an_empty_list() {
     }
 
     let (_server, client, _) =
-        web_setup(|_| MockResponse::json(200, json!({"data": {"currentUser": null}})));
+        web_setup(|_| MockResponse::json(200, json!({"data": {"user": null, "currentUser": null}})));
     assert_eq!(client.web_follows(), Err(WebError::AuthRejected));
     assert_eq!(client.web_followed_live(), Err(WebError::AuthRejected));
 
@@ -1761,7 +1764,7 @@ fn an_error_about_one_channel_keeps_the_rest_of_the_list() {
         MockResponse::json(
             200,
             json!({
-                "data": {"currentUser": {"follows": {
+                "data": {"user": {"follows": {
                     "edges": [{"cursor": "c1", "node": null},
                               {"cursor": "c2", "node": follow_node("beta")}],
                     "pageInfo": {"hasNextPage": false}
@@ -1771,24 +1774,6 @@ fn an_error_about_one_channel_keeps_the_rest_of_the_list() {
         )
     });
     assert_eq!(client.web_follows().unwrap().len(), 1);
-}
-
-#[test]
-fn a_service_error_without_integrity_asks_for_a_token() {
-    let (_server, client, _) = web_setup(|_| {
-        MockResponse::json(
-            200,
-            json!({
-                "data": {"currentUser": {"follows": null, "followedLiveUsers": null}},
-                "errors": [{"message": "service error"}]
-            }),
-        )
-    });
-    assert_eq!(client.web_follows(), Err(WebError::IntegrityRequired));
-    assert_eq!(client.web_followed_live(), Err(WebError::IntegrityRequired));
-    // With a token it is an ordinary failure, not another renewal.
-    client.set_integrity(Some(integrity()));
-    assert!(matches!(client.web_follows(), Err(WebError::Twitch(_))));
 }
 
 #[test]

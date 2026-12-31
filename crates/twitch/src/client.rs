@@ -1392,6 +1392,15 @@ impl TwitchClient {
             "query": query,
             "variables": variables,
         });
+        self.send_gql_payload(payload, headers)
+    }
+
+    /// As [`Self::send_gql`], with the whole request body given.
+    pub(crate) fn send_gql_payload(
+        &self,
+        payload: Value,
+        headers: &[(&str, String)],
+    ) -> Result<(u16, Vec<u8>), TwitchError> {
         let body_bytes = serde_json::to_vec(&payload)
             .map_err(|e| TwitchError::Protocol(format!("serialize gql: {e}")))?;
 

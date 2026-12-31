@@ -34,6 +34,32 @@ const ICON_PREFIX: &str = "https://static-cdn.jtvnw.net/";
 const MAX_WEB_FOLLOWED_PAGES: usize = 20;
 const MAX_WEB_FOLLOWED_LIVE: usize = 500;
 const MAX_WEB_FOLLOWS_PAGES: usize = 100;
+/// The most Twitch gives in one page. Pages after the first need an integrity token.
+const WEB_FOLLOWS_PAGE: usize = 100;
+
+/// A query registered by twitch.tv, sent by name and hash. Twitch refuses our own query text
+/// for the follow lists (`service error`). A new hash is needed if Twitch drops one of these.
+struct Persisted {
+    name: &'static str,
+    hash: &'static str,
+    /// Where the list is in `data`.
+    user: &'static str,
+    list: &'static str,
+}
+
+const CHANNEL_FOLLOWS: Persisted = Persisted {
+    name: "ChannelFollows",
+    hash: "eecf815273d3d949e5cf0085cc5084cd8a1b5b7b6f7990cf43cb0beadf546907",
+    user: "user",
+    list: "follows",
+};
+
+const FOLLOWING_LIVE: Persisted = Persisted {
+    name: "FollowingLive_CurrentUser",
+    hash: "bbfa83064e90280dce3eaa9de3a18eb6647505546336313241afdf569b6b34b6",
+    user: "currentUser",
+    list: "followedLiveUsers",
+};
 const MAX_WEB_USER_EMOTES: usize = 1000;
 const MAX_WEB_CHAT_CHARS: usize = 500;
 
@@ -323,31 +349,11 @@ impl TwitchClient {
     /// Sends the cached `Client-Integrity` token when there is one; returns
     /// [`WebError::IntegrityRequired`] if Twitch demands a fresh one.
     pub fn web_followed_live(&self) -> Result<Vec<StreamCard>, WebError> {
-        const QUERY: &str = "query($after: Cursor) { \
-            currentUser { \
-                followedLiveUsers(first: 30, after: $after) { \
-                    edges { \
-                        cursor \
-                        node { \
-                            id login displayName profileImageURL(width: 300) \
-                            roles { isPartner } \
-                            stream { \
-                                id title viewersCount createdAt \
-                                previewImageURL(width: 640, height: 360) \
-                                freeformTags { name } \
-                                game { name displayName slug } \
-                            } \
-                        } \
-                    } \
-                    pageInfo { hasNextPage } \
-                } \
-            } \
-        }";
         let mut out: Vec<StreamCard> = Vec::new();
         let mut seen = HashSet::new();
         self.web_pages(
-            QUERY,
-            "followedLiveUsers",
+            &FOLLOWING_LIVE,
+            json!({ "imageWidth": 300, "limit": WEB_FOLLOWS_PAGE, "includeCostreaming": true }),
             MAX_WEB_FOLLOWED_PAGES,
             |node| {
                 if let Some(card) = parse_web_followed_node(node)
@@ -365,17 +371,10 @@ impl TwitchClient {
     /// All channels the user follows (`currentUser.follows`), in Twitch's order. Errors and
     /// integrity work as for [`Self::web_followed_live`].
     pub fn web_follows(&self) -> Result<Vec<WebFollow>, WebError> {
-        const QUERY: &str = "query($after: Cursor) { \
-            currentUser { \
-                follows(first: 30, after: $after) { \
-                    edges { cursor node { id login displayName profileImageURL(width: 70) } } \
-                    pageInfo { hasNextPage } \
-                } \
-            } \
-        }";
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        self.web_pages(QUERY, "follows", MAX_WEB_FOLLOWS_PAGES, |node| {
+        let variables = json!({ "limit": WEB_FOLLOWS_PAGE, "order": "DESC" });
+        self.web_pages(&CHANNEL_FOLLOWS, variables, MAX_WEB_FOLLOWS_PAGES, |node| {
             if let Some(follow) = parse_web_follow(node)
                 && seen.insert(follow.login.clone())
             {
@@ -386,12 +385,12 @@ impl TwitchClient {
         Ok(out)
     }
 
-    /// Walks the connection `currentUser.<field>`, handing every node to `take` until it
+    /// Walks the list of `query`, handing every node to `take` until it
     /// returns false. A failed or incomplete answer is an error, never a shorter list.
     fn web_pages(
         &self,
-        query: &str,
-        field: &str,
+        query: &Persisted,
+        mut variables: Value,
         max_pages: usize,
         mut take: impl FnMut(&Value) -> bool,
     ) -> Result<(), WebError> {
@@ -400,21 +399,25 @@ impl TwitchClient {
         let mut cursor: Option<String> = None;
         let mut seen_cursors = HashSet::new();
         for _ in 0..max_pages {
-            let vars = json!({ "after": cursor });
+            if let Some(cursor) = &cursor {
+                variables["cursor"] = json!(cursor);
+            }
+            let payload = json!({
+                "operationName": query.name,
+                "variables": variables,
+                "extensions": { "persistedQuery": { "version": 1, "sha256Hash": query.hash } },
+            });
             let resp: GqlResponse<Value> =
-                self.authed_query(&auth, integrity.as_deref(), query, vars)?;
-            let user = resp.data.as_ref().and_then(|d| d.get("currentUser"));
+                self.authed_request(&auth, integrity.as_deref(), payload)?;
+            let field = query.list;
+            let user = resp.data.as_ref().and_then(|d| d.get(query.user));
             let conn = user.and_then(|u| u.get(field));
             // An error about a single channel comes with a usable list, which is kept.
             let edges = conn.and_then(|c| c.get("edges")).and_then(Value::as_array);
             if edges.is_none_or(Vec::is_empty)
                 && let Some(error) = gql_failure(&resp.errors)
             {
-                // Without an integrity token Twitch refuses these lists with only this.
-                let refused = integrity.is_none()
-                    && user.is_some_and(Value::is_object)
-                    && matches!(&error, TwitchError::Protocol(m) if m.ends_with("service error"));
-                return Err(if refused { WebError::IntegrityRequired } else { error.into() });
+                return Err(error.into());
             }
             let Some(edges) = edges else {
                 if user.is_some_and(Value::is_null) {
@@ -756,6 +759,16 @@ impl TwitchClient {
         query: &str,
         variables: Value,
     ) -> Result<GqlResponse<T>, WebError> {
+        let payload = json!({ "query": query, "variables": variables });
+        self.authed_request(auth, integrity, payload)
+    }
+
+    fn authed_request<T: for<'de> Deserialize<'de>>(
+        &self,
+        auth: &WebAuth,
+        integrity: Option<&Integrity>,
+        payload: Value,
+    ) -> Result<GqlResponse<T>, WebError> {
         let mut headers = vec![("Authorization", format!("OAuth {}", auth.token))];
         let device_id = match integrity {
             Some(i) => {
@@ -770,7 +783,7 @@ impl TwitchClient {
             headers.push(("X-Device-Id", id.clone()));
         }
 
-        let sent = self.send_gql(query, variables, &headers);
+        let sent = self.send_gql_payload(payload, &headers);
         for (_, value) in &mut headers {
             wipe(value);
         }
@@ -962,12 +975,11 @@ fn parse_web_followed_node(node: &Value) -> Option<StreamCard> {
         .and_then(Value::as_str)
         .filter(|u| !u.is_empty())
         .map(str::to_string);
-    let partner = node
-        .get("roles")
-        .and_then(|r| r.get("isPartner"))
+    let stream = node.get("stream").filter(|s| !s.is_null())?;
+    let partner = stream
+        .pointer("/broadcaster/roles/isPartner")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let stream = node.get("stream").filter(|s| !s.is_null())?;
     let title = stream
         .get("title")
         .and_then(Value::as_str)
@@ -1239,10 +1251,10 @@ mod tests {
                 let body_str = String::from_utf8_lossy(&body).into_owned();
                 req_log.lock().unwrap().push((auth, body_str.clone()));
 
-                let (status, resp) = if body_str.contains("profileImageURL") && !body_str.contains("followedLiveUsers") {
+                let (status, resp) = if body_str.contains("profileImageURL") && !body_str.contains("FollowingLive_CurrentUser") {
                     (200, r#"{"data":{"currentUser":{"id":"42","login":"me","displayName":"Me","profileImageURL":"https://static-cdn.jtvnw.net/me.png"}}}"#)
-                } else if body_str.contains("followedLiveUsers") {
-                    (200, r#"{"data":{"currentUser":{"followedLiveUsers":{"edges":[{"cursor":"c1","node":{"id":"7","login":"alice","displayName":"Alice","profileImageURL":"https://static-cdn.jtvnw.net/a.png","roles":{"isPartner":true},"stream":{"id":"99","title":"Hej!","viewersCount":123,"createdAt":"2026-01-01T00:00:00Z","previewImageURL":"https://static-cdn.jtvnw.net/p.jpg","freeformTags":[{"name":"Svenska"}],"game":{"name":"Just Chatting","displayName":"Just Chatting","slug":"just-chatting"}}}}],"pageInfo":{"hasNextPage":false}}}}}"#)
+                } else if body_str.contains("FollowingLive_CurrentUser") {
+                    (200, r#"{"data":{"currentUser":{"followedLiveUsers":{"edges":[{"cursor":"c1","node":{"id":"7","login":"alice","displayName":"Alice","profileImageURL":"https://static-cdn.jtvnw.net/a.png","stream":{"broadcaster":{"roles":{"isPartner":true}},"id":"99","title":"Hej!","viewersCount":123,"createdAt":"2026-01-01T00:00:00Z","previewImageURL":"https://static-cdn.jtvnw.net/p.jpg","freeformTags":[{"name":"Svenska"}],"game":{"name":"Just Chatting","displayName":"Just Chatting","slug":"just-chatting"}}}}],"pageInfo":{"hasNextPage":false}}}}}"#)
                 } else if body_str.contains("followedAt") {
                     (200, r#"{"data":{"user":{"id":"7","self":{"follower":{"followedAt":"2025-05-01T12:00:00Z"}}}}}"#)
                 } else if body_str.contains("emoteSets") {

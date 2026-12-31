@@ -3056,10 +3056,10 @@ mod tests {
             return (401, r#"{"status":401,"message":"invalid access token"}"#.into());
         }
         if path == "/gql" {
-            if body.contains("followedLiveUsers") {
+            if body.contains("FollowingLive_CurrentUser") {
                 return (
                     200,
-                    r#"{"data":{"currentUser":{"followedLiveUsers":{"edges":[{"cursor":"c1","node":{"id":"7","login":"friend","displayName":"Friend","profileImageURL":"https://static-cdn.jtvnw.net/f.png","roles":{"isPartner":false},"stream":{"id":"1","title":"hej","viewersCount":3,"createdAt":"2026-01-01T00:00:00Z","previewImageURL":"https://static-cdn.jtvnw.net/p.jpg","freeformTags":[],"game":{"name":"Spel","displayName":"Spel","slug":"spel"}}}}],"pageInfo":{"hasNextPage":false}}}}}"#
+                    r#"{"data":{"currentUser":{"followedLiveUsers":{"edges":[{"cursor":"c1","node":{"id":"7","login":"friend","displayName":"Friend","profileImageURL":"https://static-cdn.jtvnw.net/f.png","stream":{"broadcaster":{"roles":{"isPartner":false}},"id":"1","title":"hej","viewersCount":3,"createdAt":"2026-01-01T00:00:00Z","previewImageURL":"https://static-cdn.jtvnw.net/p.jpg","freeformTags":[],"game":{"name":"Spel","displayName":"Spel","slug":"spel"}}}}],"pageInfo":{"hasNextPage":false}}}}}"#
                         .into(),
                 );
             }
