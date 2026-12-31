@@ -23,6 +23,9 @@ pub enum ParseError {
 
 pub struct Segment<'a> {
     pub uri: &'a str,
+    /// The attributes of the `#EXT-X-MAP` in force: where the init section is that fMP4
+    /// segments cannot be decoded without. MPEG-TS has none.
+    pub map: Option<&'a str>,
     pub duration: Option<Duration>,
     pub title: &'a str,
     /// UTC Unix milliseconds, inferred from adjacent durations when possible.
@@ -150,6 +153,8 @@ pub fn parse_media_playlist(text: &str) -> Result<MediaPlaylist<'_>, ParseError>
         end_list: false,
     };
     let mut pending = Pending::default();
+    // Unlike the pending tags it applies to every segment until the next one.
+    let mut map = None;
     for line in lines {
         if line.len() > 16 * 1024 {
             return Err(ParseError::LimitExceeded);
@@ -167,6 +172,8 @@ pub fn parse_media_playlist(text: &str) -> Result<MediaPlaylist<'_>, ParseError>
             pending.time = timestamp(value);
         } else if let Some(value) = line.strip_prefix("#EXT-X-DATERANGE:") {
             update_range(&mut list.date_ranges, value, list.segments.len())?;
+        } else if let Some(value) = line.strip_prefix("#EXT-X-MAP:") {
+            map = Some(value);
         } else if line == "#EXT-X-DISCONTINUITY" {
             pending.discontinuity = true;
         } else if line == "#EXT-X-ENDLIST" {
@@ -184,6 +191,7 @@ pub fn parse_media_playlist(text: &str) -> Result<MediaPlaylist<'_>, ParseError>
             }
             list.segments.push(Segment {
                 uri: prefetch.unwrap_or(line),
+                map,
                 prefetch: prefetch.is_some(),
                 duration: pending.duration,
                 title: pending.title,

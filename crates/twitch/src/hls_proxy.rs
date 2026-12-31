@@ -17,7 +17,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::client::{BackupPlayerType, TwitchClient, next_random_u32};
-use crate::hls::{Quality, is_allowed_stream_url};
+use crate::hls::{Quality, is_allowed_stream_url, parse_attr_list};
 use crate::http;
 use crate::media_playlist::{Content, MAX_BYTES, MediaPlaylist, parse_media_playlist};
 
@@ -38,6 +38,8 @@ const MAX_REQUEST_LINE: usize = 4096;
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StitchedSegment {
     uri: String,
+    /// `#EXT-X-MAP` attributes, for fMP4 segments.
+    map: Option<String>,
     duration: Duration,
     discontinuity: bool,
     source_id: u64,
@@ -114,6 +116,12 @@ impl PlaylistStitcher {
             if seg.content != Content::Live || !allow_uri(seg.uri) {
                 continue;
             }
+            // The player fetches the init section too, so its host is held to the same rule.
+            if let Some(map) = seg.map
+                && !parse_attr_list(map).get("URI").is_some_and(|uri| allow_uri(uri))
+            {
+                continue;
+            }
             live_candidates.push(seg);
         }
 
@@ -163,6 +171,7 @@ impl PlaylistStitcher {
             self.seen_uris.push_back(uri.clone());
             self.window.push_back(StitchedSegment {
                 uri,
+                map: seg.map.map(str::to_string),
                 duration,
                 discontinuity: disc,
                 source_id,
@@ -182,8 +191,10 @@ impl PlaylistStitcher {
             return None;
         }
         let mut out = String::with_capacity(self.window.len() * 192 + 128);
+        // `#EXT-X-MAP` needs version 6.
+        let version = if self.window.iter().any(|s| s.map.is_some()) { 6 } else { 3 };
         let _ = writeln!(out, "#EXTM3U");
-        let _ = writeln!(out, "#EXT-X-VERSION:3");
+        let _ = writeln!(out, "#EXT-X-VERSION:{version}");
         let _ = writeln!(out, "#EXT-X-TARGETDURATION:{}", self.target_duration_secs.max(1));
         let _ = writeln!(out, "#EXT-X-MEDIA-SEQUENCE:{}", self.media_sequence);
         let _ = writeln!(
@@ -191,9 +202,16 @@ impl PlaylistStitcher {
             "#EXT-X-DISCONTINUITY-SEQUENCE:{}",
             self.discontinuity_sequence
         );
+        let mut map_in_force = None;
         for seg in &self.window {
             if seg.discontinuity {
                 let _ = writeln!(out, "#EXT-X-DISCONTINUITY");
+            }
+            if let Some(map) = seg.map.as_deref()
+                && map_in_force != Some(map)
+            {
+                let _ = writeln!(out, "#EXT-X-MAP:{map}");
+                map_in_force = Some(map);
             }
             let _ = writeln!(out, "#EXTINF:{:.3},live", seg.duration.as_secs_f64());
             let _ = writeln!(out, "{}", seg.uri);
@@ -942,6 +960,43 @@ mod tests {
         assert_eq!(st.ingest_live(1, &p_bak2), 4);
         assert!(st.discontinuity_sequence() >= 1);
         assert_eq!(st.media_sequence(), 6);
+    }
+
+    /// Some channels send fMP4 in every quality; without the init section nothing plays.
+    #[test]
+    fn stitcher_keeps_the_init_section_of_fmp4_segments() {
+        let fmp4 = |map_url: &str, names: &[&str]| {
+            let mut s = format!("#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-MAP:URI=\"{map_url}\"\n");
+            for n in names {
+                let _ = writeln!(s, "#EXTINF:2.000,live\n{}", seg_url(n));
+            }
+            s
+        };
+        let init = |n: &str| format!("https://a.j.cloudfront.hls.ttvnw.net/{n}.mp4");
+        let mut st = PlaylistStitcher::new();
+
+        let main = fmp4(&init("init-main"), &["m1", "m2", "m3", "m4", "m5", "m6"]);
+        assert_eq!(st.ingest_live(0, &parse_media_playlist(&main).unwrap()), 6);
+        let out = st.render().unwrap();
+        assert!(out.contains("#EXT-X-VERSION:6\n"));
+        assert_eq!(out.matches("#EXT-X-MAP:").count(), 1);
+        assert!(out.find("init-main").unwrap() < out.find("m1.ts").unwrap());
+
+        // The tag is still there once the segment it first came with has left the window, and
+        // another source brings its own.
+        let backup = fmp4(&init("init-backup"), &["b1", "b2"]);
+        assert_eq!(st.ingest_live(1, &parse_media_playlist(&backup).unwrap()), 2);
+        let out = st.render().unwrap();
+        assert!(!out.contains("m1.ts"));
+        assert!(out.find("init-main").unwrap() < out.find("m3.ts").unwrap());
+        assert!(out.contains(&format!(
+            "#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"{}\"\n",
+            init("init-backup")
+        )));
+
+        // An init section on a foreign host is never handed to the player.
+        let foreign = fmp4("https://example.com/init.mp4", &["x1"]);
+        assert_eq!(st.ingest_live(1, &parse_media_playlist(&foreign).unwrap()), 0);
     }
 
     struct MockBackend {
